@@ -515,15 +515,14 @@ impl TasteProfile {
     }
 
     /// Serializes `TasteProfile` into compact JSON guaranteed `< 40 KB`.
-    pub fn to_json_bytes(&mut self, now_unix: u64) -> Result<Vec<u8>, String> {
-        self.prune(now_unix);
-
+    pub fn to_json_bytes(&self, now_unix: u64) -> Result<Vec<u8>, String> {
         let mut artists: Vec<ArtistTaste> = self.artists.values().cloned().collect();
         artists.sort_by(|a, b| {
             b.salience(now_unix)
                 .total_cmp(&a.salience(now_unix))
                 .then_with(|| a.artist_key.cmp(&b.artist_key))
         });
+        artists.truncate(MAX_ARTIST_STATS);
 
         let mut tracks: Vec<TrackTaste> = self.tracks.values().cloned().collect();
         tracks.sort_by(|a, b| {
@@ -531,6 +530,7 @@ impl TasteProfile {
                 .total_cmp(&a.salience(now_unix))
                 .then_with(|| a.track_id.cmp(&b.track_id))
         });
+        tracks.truncate(MAX_TRACK_STATS);
 
         let mut tokens: Vec<TokenTaste> = self
             .tokens
@@ -544,6 +544,7 @@ impl TasteProfile {
                 .total_cmp(&a.decayed_weight(now_unix).abs())
                 .then_with(|| a.token.cmp(&b.token))
         });
+        tokens.truncate(MAX_TOKEN_STATS);
 
         loop {
             let payload = PersistedTaste {
@@ -574,6 +575,7 @@ impl TasteProfile {
         if path.as_os_str().is_empty() {
             return Ok(());
         }
+        self.prune(now_unix);
         let bytes = self.to_json_bytes(now_unix)?;
         write_atomic(path, &bytes)
     }
