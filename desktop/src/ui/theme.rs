@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{
     Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Stroke,
@@ -98,16 +98,31 @@ pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: b
     1.0 + 0.06 * h - 0.11 * p
 }
 
+static SEMIBOLD_FAMILY: OnceLock<FontFamily> = OnceLock::new();
+static BOLD_FAMILY: OnceLock<FontFamily> = OnceLock::new();
+
+fn semibold_family() -> FontFamily {
+    SEMIBOLD_FAMILY
+        .get_or_init(|| FontFamily::Name(Arc::from("semibold")))
+        .clone()
+}
+
+fn bold_family() -> FontFamily {
+    BOLD_FAMILY
+        .get_or_init(|| FontFamily::Name(Arc::from("bold")))
+        .clone()
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
 pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("semibold")))
+    FontId::new(size, semibold_family())
 }
 
 pub fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("bold")))
+    FontId::new(size, bold_family())
 }
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -249,10 +264,8 @@ fn load_system_fonts(ctx: &egui::Context) {
 
         defs.families.insert(FontFamily::Proportional, reg_chain.clone());
         defs.families.insert(FontFamily::Monospace, reg_chain);
-        defs.families
-            .insert(FontFamily::Name(Arc::from("semibold")), semi_chain);
-        defs.families
-            .insert(FontFamily::Name(Arc::from("bold")), bold_chain);
+        defs.families.insert(semibold_family(), semi_chain);
+        defs.families.insert(bold_family(), bold_chain);
     } else {
         let default_prop = defs
             .families
@@ -260,9 +273,8 @@ fn load_system_fonts(ctx: &egui::Context) {
             .cloned()
             .unwrap_or_default();
         defs.families
-            .insert(FontFamily::Name(Arc::from("semibold")), default_prop.clone());
-        defs.families
-            .insert(FontFamily::Name(Arc::from("bold")), default_prop);
+            .insert(semibold_family(), default_prop.clone());
+        defs.families.insert(bold_family(), default_prop);
     }
 
     ctx.set_fonts(defs);
@@ -302,5 +314,28 @@ mod tests {
             }
         }
         assert_eq!(cur, target, "lerp_color must never stall before reaching target");
+    }
+
+    #[test]
+    fn semibold_and_bold_reuse_cached_arc_str() {
+        let s1 = semibold(13.0);
+        let s2 = semibold(18.0);
+        match (&s1.family, &s2.family) {
+            (FontFamily::Name(a), FontFamily::Name(b)) => {
+                assert!(Arc::ptr_eq(a, b), "semibold() must reuse the cached Arc<str>");
+                assert_eq!(&**a, "semibold");
+            }
+            _ => panic!("expected FontFamily::Name for semibold"),
+        }
+
+        let b1 = bold(14.0);
+        let b2 = bold(22.0);
+        match (&b1.family, &b2.family) {
+            (FontFamily::Name(a), FontFamily::Name(b)) => {
+                assert!(Arc::ptr_eq(a, b), "bold() must reuse the cached Arc<str>");
+                assert_eq!(&**a, "bold");
+            }
+            _ => panic!("expected FontFamily::Name for bold"),
+        }
     }
 }

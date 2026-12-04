@@ -6,9 +6,11 @@
 //! - Click any timestamped lyric line to seek directly to that verse
 //! - Graceful plain-lyrics, instrumental, loading, and retry states
 
+use std::sync::Arc;
+
 use egui::{
-    pos2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::api::lyrics::{active_lyric_index, LyricLine, LyricsPayload};
@@ -148,28 +150,7 @@ pub fn render_lyrics_pane(
                 });
             }
             LyricsPayload::Plain(lines) => {
-                ScrollArea::vertical()
-                    .id_salt(("motly_lyrics_plain", track_id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(8.0);
-                        for line in lines {
-                            if line.is_empty() {
-                                ui.add_space(12.0);
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(line)
-                                            .font(regular(15.0))
-                                            .color(TEXT_PRIMARY),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(4.0);
-                            }
-                        }
-                        ui.add_space(24.0);
-                    });
+                render_plain_lines(ui, track_id, lines);
             }
             LyricsPayload::Synced(lines) => {
                 render_synced_lines(
@@ -186,6 +167,86 @@ pub fn render_lyrics_pane(
     }
 
     action
+}
+
+#[derive(Clone)]
+struct LyricsHeightCache {
+    track_id: u64,
+    width_key: i32,
+    len: usize,
+    heights: Arc<[f32]>,
+}
+
+fn render_plain_lines(ui: &mut Ui, track_id: u64, lines: &[String]) {
+    let cache_id = Id::new("motly_lyrics_plain_heights");
+    ScrollArea::vertical()
+        .id_salt(("motly_lyrics_plain", track_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(8.0);
+            let wrap_w = ui.available_width().max(120.0);
+            let width_key = (wrap_w * 2.0).round() as i32;
+            let cached: Option<Arc<[f32]>> = ui.ctx().data(|d| {
+                d.get_temp::<LyricsHeightCache>(cache_id)
+                    .filter(|c| {
+                        c.track_id == track_id && c.width_key == width_key && c.len == lines.len()
+                    })
+                    .map(|c| c.heights)
+            });
+            let mut updated_heights: Option<Vec<f32>> = None;
+
+            for (idx, line) in lines.iter().enumerate() {
+                if line.is_empty() {
+                    ui.add_space(12.0);
+                    continue;
+                }
+                let known_h = cached
+                    .as_ref()
+                    .and_then(|h| h.get(idx))
+                    .copied()
+                    .unwrap_or(0.0);
+                let est_h = if known_h > 0.0 { known_h } else { 22.0 };
+                let est_rect = Rect::from_min_size(ui.cursor().min, vec2(wrap_w, est_h));
+                if known_h > 0.0 && !ui.is_rect_visible(est_rect.expand2(vec2(0.0, 24.0))) {
+                    let _ = ui.allocate_space(vec2(wrap_w, known_h));
+                    ui.add_space(4.0);
+                    continue;
+                }
+
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(line)
+                            .font(regular(15.0))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .wrap(),
+                );
+                let measured_h = resp.rect.height();
+                if (known_h - measured_h).abs() > 0.1 {
+                    let vec = updated_heights.get_or_insert_with(|| match &cached {
+                        Some(c) => c.to_vec(),
+                        None => vec![0.0; lines.len()],
+                    });
+                    vec[idx] = measured_h;
+                }
+                ui.add_space(4.0);
+            }
+
+            if let Some(heights) = updated_heights {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        cache_id,
+                        LyricsHeightCache {
+                            track_id,
+                            width_key,
+                            len: lines.len(),
+                            heights: heights.into(),
+                        },
+                    );
+                });
+            }
+            ui.add_space(24.0);
+        });
 }
 
 fn render_synced_lines(
@@ -209,6 +270,7 @@ fn render_synced_lines(
             false
         }
     });
+    let height_cache_id = Id::new("motly_lyrics_synced_heights");
 
     ScrollArea::vertical()
         .id_salt(("motly_lyrics_synced", track_id))
@@ -216,9 +278,37 @@ fn render_synced_lines(
         .show(ui, |ui| {
             ui.add_space(12.0);
             let row_w = (ui.available_width() - 6.0).max(140.0);
+            let width_key = (row_w * 2.0).round() as i32;
+            let cached: Option<Arc<[f32]>> = ui.ctx().data(|d| {
+                d.get_temp::<LyricsHeightCache>(height_cache_id)
+                    .filter(|c| {
+                        c.track_id == track_id && c.width_key == width_key && c.len == lines.len()
+                    })
+                    .map(|c| c.heights)
+            });
+            let mut updated_heights: Option<Vec<f32>> = None;
 
             for (idx, line) in lines.iter().enumerate() {
                 let is_active = active_idx == Some(idx);
+                let is_autoscroll_target = is_active && should_autoscroll;
+                let known_h = cached
+                    .as_ref()
+                    .and_then(|h| h.get(idx))
+                    .copied()
+                    .unwrap_or(0.0);
+                let est_h = if known_h > 0.0 { known_h } else { 36.0 };
+                let est_rect = Rect::from_min_size(ui.cursor().min, vec2(row_w, est_h));
+
+                if !is_active
+                    && !is_autoscroll_target
+                    && known_h > 0.0
+                    && !ui.is_rect_visible(est_rect.expand2(vec2(0.0, 32.0)))
+                {
+                    let _ = ui.allocate_space(vec2(row_w, known_h));
+                    ui.add_space(2.0);
+                    continue;
+                }
+
                 let is_past = active_idx.is_some_and(|a| idx < a);
                 let row_id = Id::new(("motly_lyric_line", track_id, idx));
 
@@ -235,7 +325,10 @@ fn render_synced_lines(
                     TEXT_SECONDARY
                 };
 
-                let bg_slot = ui.painter().add(Shape::Noop);
+                let maybe_bg_slot = ui
+                    .is_rect_visible(est_rect.expand2(vec2(0.0, 48.0)))
+                    .then(|| ui.painter().add(Shape::Noop));
+
                 let frame_resp = egui::Frame::NONE
                     .inner_margin(Margin {
                         left: 14,
@@ -256,14 +349,36 @@ fn render_synced_lines(
                     });
 
                 let rect = frame_resp.response.rect;
-                let click_resp = ui
+                if !is_active {
+                    let measured_h = rect.height();
+                    if (known_h - measured_h).abs() > 0.1 {
+                        let vec = updated_heights.get_or_insert_with(|| match &cached {
+                            Some(c) => c.to_vec(),
+                            None => vec![0.0; lines.len()],
+                        });
+                        vec[idx] = measured_h;
+                    }
+                }
+
+                if is_autoscroll_target {
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                }
+
+                if !ui.is_rect_visible(rect) {
+                    ui.add_space(2.0);
+                    continue;
+                }
+
+                let mut click_resp = ui
                     .interact(rect, row_id, Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(format!(
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if click_resp.hovered() {
+                    click_resp = click_resp.on_hover_text(format!(
                         "{}  ·  {}",
                         format_duration_secs(line.time_secs),
                         seek_tip
                     ));
+                }
 
                 let h = ease_out_cubic(anim_bool(
                     ui.ctx(),
@@ -273,43 +388,56 @@ fn render_synced_lines(
                 ));
                 let a = ease_out_cubic(anim_bool(ui.ctx(), row_id.with("a"), is_active, 0.20));
 
-                if a > 0.01 || h > 0.01 {
-                    let fill = lerp_color(
-                        glass(0.06 * h),
-                        with_alpha(accent, 0.16 + 0.05 * h),
-                        a,
-                    );
-                    let border = lerp_color(glass(0.10 * h), with_alpha(accent, 0.42), a);
-                    let mut shapes = vec![
-                        Shape::rect_filled(rect, CornerRadius::same(11), fill),
-                        Shape::rect_stroke(
-                            rect,
-                            CornerRadius::same(11),
-                            Stroke::new(1.0_f32, border),
-                            StrokeKind::Inside,
-                        ),
-                    ];
-                    if a > 0.02 {
-                        let bar = Rect::from_min_max(
-                            pos2(rect.left() + 4.0, rect.top() + 7.0),
-                            pos2(rect.left() + 7.0, rect.bottom() - 7.0),
+                if let Some(bg_slot) = maybe_bg_slot {
+                    if a > 0.01 || h > 0.01 {
+                        let fill = lerp_color(
+                            glass(0.06 * h),
+                            with_alpha(accent, 0.16 + 0.05 * h),
+                            a,
                         );
-                        shapes.push(Shape::rect_filled(
-                            bar,
-                            CornerRadius::same(2),
-                            with_alpha(accent, a),
-                        ));
+                        let border = lerp_color(glass(0.10 * h), with_alpha(accent, 0.42), a);
+                        let mut shapes = vec![
+                            Shape::rect_filled(rect, CornerRadius::same(11), fill),
+                            Shape::rect_stroke(
+                                rect,
+                                CornerRadius::same(11),
+                                Stroke::new(1.0_f32, border),
+                                StrokeKind::Inside,
+                            ),
+                        ];
+                        if a > 0.02 {
+                            let bar = Rect::from_min_max(
+                                pos2(rect.left() + 4.0, rect.top() + 7.0),
+                                pos2(rect.left() + 7.0, rect.bottom() - 7.0),
+                            );
+                            shapes.push(Shape::rect_filled(
+                                bar,
+                                CornerRadius::same(2),
+                                with_alpha(accent, a),
+                            ));
+                        }
+                        ui.painter().set(bg_slot, Shape::Vec(shapes));
                     }
-                    ui.painter().set(bg_slot, Shape::Vec(shapes));
                 }
 
                 if click_resp.clicked() {
                     action.seek_secs = Some(line.time_secs);
                 }
-                if is_active && should_autoscroll {
-                    click_resp.scroll_to_me(Some(egui::Align::Center));
-                }
                 ui.add_space(2.0);
+            }
+
+            if let Some(heights) = updated_heights {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        height_cache_id,
+                        LyricsHeightCache {
+                            track_id,
+                            width_key,
+                            len: lines.len(),
+                            heights: heights.into(),
+                        },
+                    );
+                });
             }
             ui.add_space(36.0);
         });
