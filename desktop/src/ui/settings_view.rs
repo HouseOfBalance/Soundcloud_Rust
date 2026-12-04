@@ -1199,7 +1199,12 @@ fn render_storage_tab(
         .data(|d| d.get_temp::<CachedOfflineSnapshot>(snap_cache_id))
         .filter(|c| c.revision == cur_rev)
         .unwrap_or_else(|| {
-            let (entries_vec, total_bytes) = crate::library::offline::snapshot();
+            let (count, total_bytes) = crate::library::offline::stats();
+            let entries_vec = if count == 0 {
+                Vec::new()
+            } else {
+                crate::library::offline::snapshot().0
+            };
             let dir_str = crate::library::offline::dir().display().to_string();
             let fresh = CachedOfflineSnapshot {
                 revision: cur_rev,
@@ -1320,7 +1325,7 @@ fn render_storage_tab(
                                 TEXT_SECONDARY
                             },
                         );
-                        if xresp.clicked() {
+                        if xresp.clicked() && crate::library::offline::is_pinned(e.track.id) {
                             crate::library::push_ui_action(
                                 crate::library::LibraryUiAction::Unpin(e.track.id),
                             );
