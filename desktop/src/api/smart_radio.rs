@@ -628,6 +628,20 @@ fn is_version_or_promo_segment(seg: &str) -> bool {
             }))
 }
 
+fn is_pure_version_header(seg: &str) -> bool {
+    let folded = fold_ascii_alnum(seg);
+    if folded.is_empty() {
+        return true;
+    }
+    folded.split_whitespace().all(|w| {
+        STRONG_VERSION_TOKENS.contains(&w)
+            || matches!(
+                w,
+                "beat" | "live" | "video" | "audio" | "full" | "edit" | "mix" | "vip" | "chuan" | "goc" | "nhac" | "song" | "chuong"
+            )
+    })
+}
+
 fn fold_punctuation_keep_unicode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
@@ -722,14 +736,17 @@ pub fn canonical_song_signature(title: &str, artist: &str) -> String {
         segments.push(no_brackets);
     }
 
-    // Drop version/promo clauses (e.g. `| Lofi Ver`, `- Cover by X`, `- Official MV`) while preserving >= 1 segment.
-    let mut i = 0;
-    while i < segments.len() && segments.len() > 1 {
-        if is_version_or_promo_segment(&segments[i]) {
-            segments.remove(i);
-        } else {
-            i += 1;
+    // Drop trailing version/promo clauses first (e.g. `| Lofi Ver`, `- Cover by X`, `- Nhạc Sống`),
+    // and drop a leading promo header only when every word in `segments[0]` is a version/media tag.
+    let mut idx = segments.len();
+    while idx > 1 && segments.len() > 1 {
+        idx -= 1;
+        if is_version_or_promo_segment(&segments[idx]) {
+            segments.remove(idx);
         }
+    }
+    while segments.len() > 1 && is_pure_version_header(&segments[0]) {
+        segments.remove(0);
     }
 
     // Strip leading `{artist} - ...` or trailing `... - {artist}` (with SoundCloud `Artist - Title` fallback).
