@@ -19,13 +19,14 @@ use std::sync::Arc;
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
-    let decoded = image::load_from_memory(APP_ICON_PNG).ok()?;
-    let small = image::imageops::resize(
-        &decoded.to_rgba8(),
-        64,
-        64,
-        image::imageops::FilterType::Triangle,
-    );
+    let rgba =
+        image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+    if rgba.dimensions() == (64, 64) {
+        return Some((rgba.into_raw(), 64, 64));
+    }
+    let small = image::imageops::resize(&rgba, 64, 64, image::imageops::FilterType::Triangle);
     Some((small.into_raw(), 64, 64))
 }
 
@@ -73,10 +74,13 @@ fn main() -> Result<(), String> {
 
     let cfg = config::AppConfig::load_from(&cfg_path);
 
-    // Compact Tokio pools (512 KB thread stack saves ~8 MB virtual/RSS overhead).
+    // Compact Tokio pools (512 KB thread stack saves ~8 MB virtual/RSS overhead;
+    // up to 6 elastic blocking threads with 12 s keep-alive exit to 0 when idle while
+    // preventing artwork/probe/crossfade scans from starving play_track or seek_async).
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(2)
+        .max_blocking_threads(6)
+        .thread_keep_alive(std::time::Duration::from_secs(12))
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()

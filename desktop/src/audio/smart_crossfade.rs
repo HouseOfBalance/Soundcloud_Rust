@@ -10,16 +10,19 @@
 //!    (bit-exact bypass, 100% full punchy bass).
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rodio::source::SeekError;
-use rodio::Source;
+use rodio::{Decoder, Source};
 
-use crate::audio::decode::open_raw_cached_source;
+use crate::audio::decode::{is_ogg_opus, open_raw_cached_source, OpusSource, PanicSafeSource};
 use crate::audio::dsp::DspParams;
 
 /// Minimum track length eligible for automatic outro silence/fade trimming.
@@ -41,7 +44,15 @@ const MAX_OUTRO_TRIM_SECS: f64 = 11.0;
 const MIN_OUTRO_TRIM_SECS: f64 = 0.25;
 const OUTRO_POSTROLL_SECS: f64 = 0.08;
 const MIN_REMAINING_BODY_SECS: f64 = 30.0;
-const MAX_FALLBACK_SCAN_SECS: f64 = 15.0 * 60.0;
+/// Maximum track duration & scan window allowed for byte-0 full-decode fallback (`<= 3.5 min`).
+const MAX_FALLBACK_SCAN_SECS: f64 = 210.0;
+/// Maximum file size allowed for byte-0 full-decode fallback (`<= 3 MiB`).
+const MAX_FALLBACK_SCAN_BYTES: u64 = 3 * 1024 * 1024;
+/// Final byte window decoded during raw byte-tail seeking on streamable frame formats (~20 s @ 256 kbps).
+const TAIL_SLICE_BYTES: u64 = 640 * 1024;
+const TAIL_READ_BUF_BYTES: usize = 32 * 1024;
+const OGG_PROBE_BYTES: usize = 64 * 1024;
+const FRAME_SYNC_PROBE_BYTES: usize = 16 * 1024;
 
 const BASS_SWAP_FREQ_HZ: f64 = 170.0;
 const BASS_SWAP_MAX_CUT_DB: f32 = -14.0;
@@ -74,7 +85,11 @@ pub fn effective_end_secs(duration_secs: f64, outro_trim_secs: f64) -> f64 {
 
 /// Scans up to the first ~5 s of `source` in 50 ms RMS windows to find the musical onset
 /// (`> -40 dBFS`), backing off by a 40 ms pre-roll margin so attacks are never clipped.
-pub fn analyze_intro_skip<S: Source>(mut source: S) -> f64 {
+/// Immediately returns `0.0` if `is_cancelled()` fires before or during the scan.
+pub fn analyze_intro_skip<S: Source>(mut source: S, is_cancelled: &dyn Fn() -> bool) -> f64 {
+    if is_cancelled() {
+        return 0.0;
+    }
     let known_dur = source.total_duration().map(|d| d.as_secs_f64());
     if known_dur.is_some_and(|d| d > 0.0 && d < MIN_INTRO_TRACK_SECS) {
         return 0.0;
@@ -94,6 +109,9 @@ pub fn analyze_intro_skip<S: Source>(mut source: S) -> f64 {
     let mut scanned_windows = 0usize;
 
     for w_idx in 0..max_windows {
+        if is_cancelled() {
+            return 0.0;
+        }
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
         for _ in 0..win_samples {
@@ -115,6 +133,9 @@ pub fn analyze_intro_skip<S: Source>(mut source: S) -> f64 {
             max_seen_ms = mean_sq;
         }
         if mean_sq > onset_ms {
+            if is_cancelled() {
+                return 0.0;
+            }
             let onset_secs = w_idx as f64 * win_secs;
             let mut skip = (onset_secs - INTRO_PREROLL_SECS).max(0.0);
             if let Some(d) = known_dur.filter(|&d| d > 0.0) {
@@ -131,6 +152,10 @@ pub fn analyze_intro_skip<S: Source>(mut source: S) -> f64 {
         }
     }
 
+    if is_cancelled() {
+        return 0.0;
+    }
+
     // If the entire 5 s scan window was pure dead silence (< -55 dBFS) and did not hit EOF,
     // skip up to the end of the scanned dead air; if quiet ambient audio was present, keep 0.0.
     if scanned_windows == max_windows && max_seen_ms <= dead_ms {
@@ -145,21 +170,41 @@ pub fn analyze_intro_skip<S: Source>(mut source: S) -> f64 {
     0.0
 }
 
+struct TailRing {
+    ring: Vec<f64>,
+    write_idx: usize,
+    ring_count: usize,
+    eof_reached: bool,
+    cancelled: bool,
+}
+
 fn collect_tail_ring<S: Source>(
     source: &mut S,
     win_samples: usize,
     tail_windows: usize,
     max_scan_windows: usize,
-) -> (Vec<f64>, usize, usize) {
+    is_cancelled: &dyn Fn() -> bool,
+) -> TailRing {
     let mut ring = vec![0.0f64; tail_windows];
     let mut write_idx = 0usize;
     let mut ring_count = 0usize;
+    let mut eof_reached = false;
 
     for _ in 0..max_scan_windows {
+        if is_cancelled() {
+            return TailRing {
+                ring,
+                write_idx,
+                ring_count: 0,
+                eof_reached: false,
+                cancelled: true,
+            };
+        }
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
         for _ in 0..win_samples {
             let Some(s) = source.next() else {
+                eof_reached = true;
                 break;
             };
             if s.is_finite() {
@@ -169,6 +214,7 @@ fn collect_tail_ring<S: Source>(
             count += 1;
         }
         if count == 0 {
+            eof_reached = true;
             break;
         }
         // Ignore tiny sub-half-window codec padding fragments at EOF.
@@ -179,11 +225,54 @@ fn collect_tail_ring<S: Source>(
                 ring_count += 1;
             }
         }
-        if count < win_samples {
+        if eof_reached {
             break;
         }
     }
-    (ring, write_idx, ring_count)
+
+    if !eof_reached {
+        if is_cancelled() {
+            return TailRing {
+                ring,
+                write_idx,
+                ring_count: 0,
+                eof_reached: false,
+                cancelled: true,
+            };
+        }
+        // Distinguish an exact `max_scan_windows` track length (or tiny trailing codec padding
+        // `< win_samples / 2`) from a truncated mid-song cap hit on a long mix.
+        let pad_limit = win_samples / 2;
+        let mut extra = 0usize;
+        loop {
+            if source.next().is_none() {
+                eof_reached = true;
+                break;
+            }
+            extra += 1;
+            if extra >= pad_limit {
+                break;
+            }
+        }
+    }
+
+    if is_cancelled() {
+        return TailRing {
+            ring,
+            write_idx,
+            ring_count: 0,
+            eof_reached: false,
+            cancelled: true,
+        };
+    }
+
+    TailRing {
+        ring,
+        write_idx,
+        ring_count,
+        eof_reached,
+        cancelled: false,
+    }
 }
 
 fn compute_outro_trim_from_ring(
@@ -218,15 +307,440 @@ fn compute_outro_trim_from_ring(
         .min((dur - MIN_REMAINING_BODY_SECS).max(0.0))
 }
 
-fn analyze_outro_trim_reopenable<S, F>(
+enum TailScanResult {
+    Cancelled,
+    Empty,
+    CapHitBeforeEof,
+    Trim(f64),
+}
+
+fn scan_source_tail<S: Source>(
+    source: &mut S,
+    dur: f64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> TailScanResult {
+    let channels = source.channels().get().max(1) as usize;
+    let rate = source.sample_rate().get().max(1);
+    let win_frames = ((rate as f64 * RMS_WINDOW_SECS).round() as usize).max(1);
+    let win_samples = win_frames.saturating_mul(channels).max(1);
+    let win_secs = win_frames as f64 / rate as f64;
+    let tail_windows = ((OUTRO_SCAN_TAIL_SECS / win_secs).round() as usize).max(1);
+    let max_scan_windows = ((MAX_FALLBACK_SCAN_SECS / win_secs).round() as usize).max(tail_windows);
+
+    let outcome = collect_tail_ring(
+        source,
+        win_samples,
+        tail_windows,
+        max_scan_windows,
+        is_cancelled,
+    );
+    if outcome.cancelled {
+        return TailScanResult::Cancelled;
+    }
+    if outcome.ring_count == 0 {
+        return TailScanResult::Empty;
+    }
+    // NEVER treat a mid-song scan cap point as the track's outro!
+    if !outcome.eof_reached {
+        return TailScanResult::CapHitBeforeEof;
+    }
+    TailScanResult::Trim(compute_outro_trim_from_ring(
+        &outcome.ring,
+        outcome.write_idx,
+        outcome.ring_count,
+        win_secs,
+        dur,
+    ))
+}
+
+/// Returns `true` when `head` begins with an ISO BMFF `ftyp` or `moov` box.
+#[inline]
+fn is_iso_bmff(head: &[u8]) -> bool {
+    head.len() >= 8 && (&head[4..8] == b"ftyp" || &head[4..8] == b"moov")
+}
+
+/// Virtual `Read + Seek` view presenting an optional header `prefix` (e.g. Ogg BOS/setup pages)
+/// followed directly by the final `tail_len` bytes of `file` starting at `tail_start`.
+struct TailWindowReader {
+    prefix: Vec<u8>,
+    file: File,
+    tail_start: u64,
+    tail_len: u64,
+    pos: u64,
+    file_pos: u64,
+}
+
+impl TailWindowReader {
+    fn new(mut file: File, prefix: Vec<u8>, tail_start: u64, tail_len: u64) -> std::io::Result<Self> {
+        file.seek(SeekFrom::Start(tail_start))?;
+        Ok(Self {
+            prefix,
+            file,
+            tail_start,
+            tail_len,
+            pos: 0,
+            file_pos: tail_start,
+        })
+    }
+
+    #[inline]
+    fn total_len(&self) -> u64 {
+        (self.prefix.len() as u64).saturating_add(self.tail_len)
+    }
+}
+
+impl Read for TailWindowReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let prefix_len = self.prefix.len() as u64;
+        if self.pos < prefix_len {
+            let off = self.pos as usize;
+            let avail = (self.prefix.len() - off).min(buf.len());
+            buf[..avail].copy_from_slice(&self.prefix[off..off + avail]);
+            self.pos += avail as u64;
+            return Ok(avail);
+        }
+        let rel = self.pos - prefix_len;
+        if rel >= self.tail_len {
+            return Ok(0);
+        }
+        let want_file_pos = self.tail_start + rel;
+        if self.file_pos != want_file_pos {
+            self.file.seek(SeekFrom::Start(want_file_pos))?;
+            self.file_pos = want_file_pos;
+        }
+        let rem = (self.tail_len - rel).min(buf.len() as u64) as usize;
+        let n = self.file.read(&mut buf[..rem])?;
+        self.pos += n as u64;
+        self.file_pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for TailWindowReader {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let total = self.total_len();
+        let next: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => total as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek in TailWindowReader",
+            ));
+        }
+        self.pos = (next as u64).min(total);
+        Ok(self.pos)
+    }
+}
+
+enum TailSliceSource {
+    Opus(Box<PanicSafeSource<OpusSource<BufReader<TailWindowReader>>>>),
+    Standard(Box<PanicSafeSource<Decoder<BufReader<TailWindowReader>>>>),
+}
+
+impl Iterator for TailSliceSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            Self::Opus(s) => s.next(),
+            Self::Standard(s) => s.next(),
+        }
+    }
+}
+
+impl Source for TailSliceSource {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            Self::Opus(s) => s.current_span_len(),
+            Self::Standard(s) => s.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        match self {
+            Self::Opus(s) => s.channels(),
+            Self::Standard(s) => s.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        match self {
+            Self::Opus(s) => s.sample_rate(),
+            Self::Standard(s) => s.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Opus(s) => s.total_duration(),
+            Self::Standard(s) => s.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Opus(s) => s.try_seek(pos),
+            Self::Standard(s) => s.try_seek(pos),
+        }
+    }
+}
+
+/// Extracts initial Ogg BOS & codec setup header pages (`granule_pos == 0`, allowing intermediate
+/// `u64::MAX` continued header pages for multi-page Vorbis codebooks) from the start of an Ogg file.
+fn extract_ogg_header_prefix(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut end_headers = 0usize;
+    while pos + 27 <= buf.len() && &buf[pos..pos + 4] == b"OggS" {
+        let gp = u64::from_le_bytes(buf[pos + 6..pos + 14].try_into().ok()?);
+        let nsegs = buf[pos + 26] as usize;
+        let table_end = pos + 27 + nsegs;
+        if table_end > buf.len() {
+            break;
+        }
+        let body_len: usize = buf[pos + 27..table_end].iter().map(|&b| b as usize).sum();
+        let page_end = table_end + body_len;
+        if page_end > buf.len() {
+            break;
+        }
+        if gp == 0 {
+            end_headers = page_end;
+            pos = page_end;
+        } else if gp == u64::MAX {
+            pos = page_end;
+        } else {
+            break;
+        }
+    }
+    (end_headers > 0).then(|| buf[..end_headers].to_vec())
+}
+
+/// Locates the first clean non-continued `OggS` page boundary inside `buf`.
+fn find_ogg_page_sync(buf: &[u8], abs_start: u64, file_len: u64) -> Option<usize> {
+    if buf.len() < 27 {
+        return None;
+    }
+    for i in 0..=buf.len() - 27 {
+        if &buf[i..i + 4] != b"OggS" || buf[i + 4] != 0 {
+            continue;
+        }
+        let hdr_type = buf[i + 5];
+        if (hdr_type & 0xF8) != 0 || (hdr_type & 0x01) != 0 {
+            continue;
+        }
+        let nsegs = buf[i + 26] as usize;
+        let table_end = i + 27 + nsegs;
+        if table_end > buf.len() {
+            continue;
+        }
+        let body_len: usize = buf[i + 27..table_end].iter().map(|&b| b as usize).sum();
+        let page_end = table_end + body_len;
+        let next_is_ogg = page_end + 4 <= buf.len() && &buf[page_end..page_end + 4] == b"OggS";
+        let reaches_eof = abs_start + page_end as u64 == file_len;
+        if next_is_ogg || reaches_eof {
+            return Some(i);
+        }
+    }
+    (0..=buf.len() - 6).find(|&i| &buf[i..i + 5] == b"OggS\x00" && (buf[i + 5] & 0xF9) == 0)
+}
+
+#[inline]
+fn adts_frame_len(b: &[u8]) -> Option<usize> {
+    if b.len() < 7 || b[0] != 0xFF || (b[1] & 0xF6) != 0xF0 {
+        return None;
+    }
+    let sf_idx = (b[2] >> 2) & 0x0F;
+    if sf_idx >= 13 {
+        return None;
+    }
+    let len = ((b[3] as usize & 0x03) << 11) | ((b[4] as usize) << 3) | ((b[5] as usize) >> 5);
+    (7..=8192).contains(&len).then_some(len)
+}
+
+#[inline]
+fn mpeg_frame_len(b: &[u8]) -> Option<usize> {
+    const MPEG1_L1: [usize; 16] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+    ];
+    const MPEG1_L2: [usize; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+    ];
+    const MPEG1_L3: [usize; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_L1: [usize; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+    ];
+    const MPEG2_L23: [usize; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+
+    if b.len() < 4 || b[0] != 0xFF || (b[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version_id = (b[1] >> 3) & 0x03;
+    let layer_id = (b[1] >> 1) & 0x03;
+    if version_id == 0x01 || layer_id == 0x00 {
+        return None;
+    }
+    let br_idx = ((b[2] >> 4) & 0x0F) as usize;
+    let sr_idx = ((b[2] >> 2) & 0x03) as usize;
+    if br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    let padding = ((b[2] >> 1) & 0x01) as usize;
+    let sample_rate: usize = match version_id {
+        0x03 => [44_100, 48_000, 32_000][sr_idx],
+        0x02 => [22_050, 24_000, 16_000][sr_idx],
+        _ => [11_025, 12_000, 8_000][sr_idx],
+    };
+
+    let bitrate_kbps = match (version_id, layer_id) {
+        (0x03, 0x03) => MPEG1_L1[br_idx],
+        (0x03, 0x02) => MPEG1_L2[br_idx],
+        (0x03, 0x01) => MPEG1_L3[br_idx],
+        (_, 0x03) => MPEG2_L1[br_idx],
+        _ => MPEG2_L23[br_idx],
+    };
+    if bitrate_kbps == 0 {
+        return None;
+    }
+    let len = if layer_id == 0x03 {
+        ((12_000 * bitrate_kbps) / sample_rate + padding) * 4
+    } else if layer_id == 0x01 && version_id != 0x03 {
+        (72_000 * bitrate_kbps) / sample_rate + padding
+    } else {
+        (144_000 * bitrate_kbps) / sample_rate + padding
+    };
+    (len >= 24).then_some(len)
+}
+
+/// Finds a two-frame-verified ADTS AAC or MPEG audio sync offset inside `buf`
+/// (falling back to single syncword or `0` so Symphonia's probe can resync).
+fn find_stream_frame_sync(buf: &[u8]) -> usize {
+    if buf.len() < 8 {
+        return 0;
+    }
+    for i in 0..buf.len() - 7 {
+        if buf[i] != 0xFF {
+            continue;
+        }
+        if adts_frame_len(&buf[i..]).is_some_and(|flen| {
+            i + flen + 2 <= buf.len()
+                && buf[i + flen] == 0xFF
+                && (buf[i + flen + 1] & 0xF6) == (buf[i + 1] & 0xF6)
+        }) {
+            return i;
+        }
+        if mpeg_frame_len(&buf[i..]).is_some_and(|flen| {
+            i + flen + 2 <= buf.len()
+                && buf[i + flen] == 0xFF
+                && (buf[i + flen + 1] & 0xFE) == (buf[i + 1] & 0xFE)
+        }) {
+            return i;
+        }
+    }
+    (0..buf.len() - 3)
+        .find(|&i| buf[i] == 0xFF && (buf[i + 1] & 0xE0) == 0xE0 && (buf[i + 2] >> 4) != 0x0F)
+        .unwrap_or(0)
+}
+
+/// Seeks directly to the final ~640 KB of a streamable frame file (ADTS AAC, MP3, Ogg) so
+/// outro analysis completes in `< 25 ms` even when container `try_seek` is unsupported.
+fn open_tail_slice_source(path: &Path, byte_len: u64, head: &[u8]) -> Option<TailSliceSource> {
+    if is_iso_bmff(head) || byte_len <= TAIL_SLICE_BYTES {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let raw_start = byte_len.saturating_sub(TAIL_SLICE_BYTES);
+
+    if head.starts_with(b"OggS") {
+        let hdr_cap = (byte_len as usize).min(OGG_PROBE_BYTES);
+        let mut hdr_buf = vec![0u8; hdr_cap];
+        let hdr_n = read_up_to(&mut file, &mut hdr_buf).ok()?;
+        let prefix = extract_ogg_header_prefix(&hdr_buf[..hdr_n])?;
+
+        file.seek(SeekFrom::Start(raw_start)).ok()?;
+        let probe_cap = ((byte_len - raw_start) as usize).min(OGG_PROBE_BYTES + 1024);
+        let mut probe_buf = vec![0u8; probe_cap];
+        let probe_n = read_up_to(&mut file, &mut probe_buf).ok()?;
+        let sync_off = find_ogg_page_sync(&probe_buf[..probe_n], raw_start, byte_len)?;
+
+        let tail_start = raw_start + sync_off as u64;
+        let tail_len = byte_len.saturating_sub(tail_start);
+        if tail_len == 0 {
+            return None;
+        }
+        let reader = TailWindowReader::new(file, prefix, tail_start, tail_len).ok()?;
+        let total_len = reader.total_len();
+        let buffered = BufReader::with_capacity(TAIL_READ_BUF_BYTES, reader);
+
+        if is_ogg_opus(head) {
+            let source =
+                catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered))).ok()?.ok()?;
+            let safe = PanicSafeSource::try_new(source).ok()?;
+            Some(TailSliceSource::Opus(Box::new(safe)))
+        } else {
+            let builder = Decoder::builder()
+                .with_data(buffered)
+                .with_seekable(false)
+                .with_byte_len(total_len);
+            let source = catch_unwind(AssertUnwindSafe(|| builder.build())).ok()?.ok()?;
+            let safe = PanicSafeSource::try_new(source).ok()?;
+            Some(TailSliceSource::Standard(Box::new(safe)))
+        }
+    } else {
+        file.seek(SeekFrom::Start(raw_start)).ok()?;
+        let probe_cap = ((byte_len - raw_start) as usize).min(FRAME_SYNC_PROBE_BYTES);
+        let mut probe_buf = vec![0u8; probe_cap];
+        let probe_n = read_up_to(&mut file, &mut probe_buf).ok()?;
+        let sync_off = find_stream_frame_sync(&probe_buf[..probe_n]);
+
+        let tail_start = raw_start + sync_off as u64;
+        let tail_len = byte_len.saturating_sub(tail_start);
+        if tail_len == 0 {
+            return None;
+        }
+        let reader = TailWindowReader::new(file, Vec::new(), tail_start, tail_len).ok()?;
+        let buffered = BufReader::with_capacity(TAIL_READ_BUF_BYTES, reader);
+        let builder = Decoder::builder()
+            .with_data(buffered)
+            .with_seekable(false)
+            .with_byte_len(tail_len);
+        let source = catch_unwind(AssertUnwindSafe(|| builder.build())).ok()?.ok()?;
+        let safe = PanicSafeSource::try_new(source).ok()?;
+        Some(TailSliceSource::Standard(Box::new(safe)))
+    }
+}
+
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(test)]
+pub fn analyze_outro_trim<S: Source>(
     mut source: S,
     known_duration_secs: f64,
-    mut reopen: F,
-) -> f64
-where
-    S: Source,
-    F: FnMut() -> Option<S>,
-{
+    is_cancelled: &dyn Fn() -> bool,
+) -> f64 {
+    if is_cancelled() {
+        return 0.0;
+    }
     let src_dur = source
         .total_duration()
         .map(|d| d.as_secs_f64())
@@ -236,58 +750,117 @@ where
         return 0.0;
     }
 
-    let channels = source.channels().get().max(1) as usize;
-    let rate = source.sample_rate().get().max(1);
-    let win_frames = ((rate as f64 * RMS_WINDOW_SECS).round() as usize).max(1);
-    let win_samples = win_frames.saturating_mul(channels).max(1);
-    let win_secs = win_frames as f64 / rate as f64;
-    let tail_windows = ((OUTRO_SCAN_TAIL_SECS / win_secs).round() as usize).max(1);
-    let max_scan_windows = ((MAX_FALLBACK_SCAN_SECS / win_secs).round() as usize).max(tail_windows);
-
     let seek_target = (dur - OUTRO_SCAN_TAIL_SECS - 1.0).max(0.0);
-    if seek_target > 1.0 {
-        if source.try_seek(Duration::from_secs_f64(seek_target)).is_err() {
-            if let Some(reopened) = reopen() {
-                source = reopened;
+    if seek_target > 1.0 && source.try_seek(Duration::from_secs_f64(seek_target)).is_ok() {
+        return match scan_source_tail(&mut source, dur, is_cancelled) {
+            TailScanResult::Trim(t) => t,
+            TailScanResult::Cancelled | TailScanResult::CapHitBeforeEof | TailScanResult::Empty => {
+                0.0
             }
-        } else {
-            let (ring, write_idx, ring_count) =
-                collect_tail_ring(&mut source, win_samples, tail_windows, max_scan_windows);
-            if ring_count > 0 {
-                return compute_outro_trim_from_ring(&ring, write_idx, ring_count, win_secs, dur);
-            }
-            let Some(reopened) = reopen() else {
-                return 0.0;
-            };
-            source = reopened;
-        }
+        };
     }
 
-    let (ring, write_idx, ring_count) =
-        collect_tail_ring(&mut source, win_samples, tail_windows, max_scan_windows);
-    compute_outro_trim_from_ring(&ring, write_idx, ring_count, win_secs, dur)
-}
-
-#[cfg(test)]
-pub fn analyze_outro_trim<S: Source>(source: S, known_duration_secs: f64) -> f64 {
-    analyze_outro_trim_reopenable(source, known_duration_secs, || None)
+    if known_duration_secs > MAX_FALLBACK_SCAN_SECS || dur > MAX_FALLBACK_SCAN_SECS {
+        return 0.0;
+    }
+    match scan_source_tail(&mut source, dur, is_cancelled) {
+        TailScanResult::Trim(t) => t,
+        TailScanResult::Cancelled | TailScanResult::CapHitBeforeEof | TailScanResult::Empty => 0.0,
+    }
 }
 
 /// Analyzes leading silence on a cached audio file on disk (call from `spawn_blocking`).
-pub fn analyze_file_intro_skip(path: &Path) -> f64 {
+pub fn analyze_file_intro_skip(path: &Path, is_cancelled: &dyn Fn() -> bool) -> f64 {
+    if is_cancelled() {
+        return 0.0;
+    }
     let Ok(raw) = open_raw_cached_source(path) else {
         return 0.0;
     };
-    analyze_intro_skip(raw)
+    analyze_intro_skip(raw, is_cancelled)
 }
 
 /// Analyzes trailing low-energy/silence tail on a cached audio file on disk (call from `spawn_blocking`).
-/// Falls back cleanly to streaming from 0.0 s if container seeking is unsupported or overshoots.
-pub fn analyze_file_outro_trim(path: &Path, known_duration_secs: f64) -> f64 {
-    let Ok(raw) = open_raw_cached_source(path) else {
+///
+/// Strategy:
+/// 1. Container `try_seek` to `dur - 16 s`.
+/// 2. If `try_seek` fails or overshoots on a non-ISO-BMFF streamable frame file (ADTS AAC, MP3, Ogg),
+///    raw byte-tail seek directly to the final ~640 KB (`< 25 ms`).
+/// 3. Byte-0 full-decode fallback ONLY when `byte_len <= 3 MiB` AND `duration <= 210 s`,
+///    strictly verifying actual `eof_reached` and checking `is_cancelled` every 50 ms window.
+pub fn analyze_file_outro_trim(
+    path: &Path,
+    known_duration_secs: f64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> f64 {
+    if is_cancelled() {
+        return 0.0;
+    }
+    let (byte_len, head, head_len) = {
+        let Ok(mut f) = File::open(path) else {
+            return 0.0;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len == 0 {
+            return 0.0;
+        }
+        let mut buf = [0u8; 64];
+        let n = read_up_to(&mut f, &mut buf).unwrap_or(0);
+        (len, buf, n)
+    };
+    if is_cancelled() {
+        return 0.0;
+    }
+
+    let Ok(mut raw) = open_raw_cached_source(path) else {
         return 0.0;
     };
-    analyze_outro_trim_reopenable(raw, known_duration_secs, || open_raw_cached_source(path).ok())
+    let src_dur = raw
+        .total_duration()
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let dur = known_duration_secs.max(src_dur);
+    if !dur.is_finite() || dur < MIN_TRACK_DURATION_SECS {
+        return 0.0;
+    }
+
+    let seek_target = (dur - OUTRO_SCAN_TAIL_SECS - 1.0).max(0.0);
+    if seek_target > 1.0 && raw.try_seek(Duration::from_secs_f64(seek_target)).is_ok() {
+        match scan_source_tail(&mut raw, dur, is_cancelled) {
+            TailScanResult::Trim(t) => return t,
+            TailScanResult::Cancelled | TailScanResult::CapHitBeforeEof => return 0.0,
+            TailScanResult::Empty => {}
+        }
+    }
+    drop(raw);
+
+    if is_cancelled() {
+        return 0.0;
+    }
+
+    if let Some(mut tail_src) = open_tail_slice_source(path, byte_len, &head[..head_len]) {
+        match scan_source_tail(&mut tail_src, dur, is_cancelled) {
+            TailScanResult::Trim(t) => return t,
+            TailScanResult::Cancelled | TailScanResult::CapHitBeforeEof => return 0.0,
+            TailScanResult::Empty => {}
+        }
+    }
+
+    if is_cancelled()
+        || byte_len > MAX_FALLBACK_SCAN_BYTES
+        || known_duration_secs > MAX_FALLBACK_SCAN_SECS
+        || dur > MAX_FALLBACK_SCAN_SECS
+    {
+        return 0.0;
+    }
+
+    let Ok(mut reopened) = open_raw_cached_source(path) else {
+        return 0.0;
+    };
+    match scan_source_tail(&mut reopened, dur, is_cancelled) {
+        TailScanResult::Trim(t) => t,
+        TailScanResult::Cancelled | TailScanResult::CapHitBeforeEof | TailScanResult::Empty => 0.0,
+    }
 }
 
 // ── Real-Time Per-Player Outgoing Bass-Swap Filter ───────────────────────────
@@ -729,7 +1302,7 @@ mod tests {
             vec![(1.25, 60.0, 0.28, 440.0)],
             true,
         );
-        let skip = analyze_intro_skip(track);
+        let skip = analyze_intro_skip(track, &|| false);
         let expected = 1.25 - INTRO_PREROLL_SECS; // 1.21 s
         assert!(
             (skip - expected).abs() < 0.02,
@@ -740,19 +1313,19 @@ mod tests {
 
         // Immediate music at 0.0 s must return 0.0 s.
         let instant = SyntheticTrack::new(48_000, 2, 60.0, vec![(0.0, 60.0, 0.3, 440.0)], true);
-        assert_eq!(analyze_intro_skip(instant), 0.0);
+        assert_eq!(analyze_intro_skip(instant, &|| false), 0.0);
 
         // Quiet intentional ambient fade-in (-46 dBFS, amp ~0.007) must NOT be treated as dead air.
         let quiet_ambient =
             SyntheticTrack::new(48_000, 2, 60.0, vec![(0.0, 60.0, 0.007, 220.0)], true);
-        assert_eq!(analyze_intro_skip(quiet_ambient), 0.0);
+        assert_eq!(analyze_intro_skip(quiet_ambient, &|| false), 0.0);
     }
 
     #[test]
     fn outro_trim_detects_silent_tail_and_caps_ambient_fadeouts() {
         // 60 s track: active music 0..54.0 s, silent tail 54.0..60.0 s (6.0 s silent tail).
         let seekable = SyntheticTrack::new(48_000, 2, 60.0, vec![(0.0, 54.0, 0.25, 220.0)], true);
-        let trim = analyze_outro_trim(seekable, 60.0);
+        let trim = analyze_outro_trim(seekable, 60.0, &|| false);
         let expected = 6.0 - OUTRO_POSTROLL_SECS; // ~5.92 s
         assert!(
             (trim - expected).abs() < 0.1,
@@ -761,10 +1334,10 @@ mod tests {
         let eff = effective_end_secs(60.0, trim);
         assert!((eff - (60.0 - trim)).abs() < 1e-6);
 
-        // Unseekable fallback path produces identical outro trim via the ring buffer.
+        // Unseekable fallback path on small <=210s track produces identical outro trim via the ring buffer.
         let unseekable =
             SyntheticTrack::new(48_000, 2, 60.0, vec![(0.0, 54.0, 0.25, 220.0)], false);
-        let trim_unseek = analyze_outro_trim(unseekable, 60.0);
+        let trim_unseek = analyze_outro_trim(unseekable, 60.0, &|| false);
         assert!((trim_unseek - trim).abs() < 0.06);
 
         // Dramatic pause at 64..66 s followed by final chord 66..68.5 s and 1.5 s tail (total 70 s):
@@ -776,7 +1349,7 @@ mod tests {
             vec![(0.0, 64.0, 0.25, 220.0), (66.0, 68.5, 0.25, 330.0)],
             true,
         );
-        let trim_dramatic = analyze_outro_trim(dramatic, 70.0);
+        let trim_dramatic = analyze_outro_trim(dramatic, 70.0, &|| false);
         assert!(
             (trim_dramatic - (1.5 - OUTRO_POSTROLL_SECS)).abs() < 0.1,
             "final chord must not be cut, got trim={trim_dramatic:.2}s"
@@ -784,7 +1357,7 @@ mod tests {
 
         // Very long quiet fade-out (entire last 15 s < -38 dBFS on a 90 s track) is capped at MAX_OUTRO_TRIM_SECS.
         let long_fade = SyntheticTrack::new(48_000, 2, 90.0, vec![(0.0, 72.0, 0.25, 220.0)], true);
-        let capped = analyze_outro_trim(long_fade, 90.0);
+        let capped = analyze_outro_trim(long_fade, 90.0, &|| false);
         assert!(
             (capped - MAX_OUTRO_TRIM_SECS).abs() < 1e-6,
             "expected cap at {MAX_OUTRO_TRIM_SECS}s, got {capped}"
@@ -795,9 +1368,256 @@ mod tests {
     fn short_tracks_under_45s_are_never_outro_trimmed() {
         let short_track =
             SyntheticTrack::new(48_000, 2, 32.0, vec![(0.0, 20.0, 0.3, 440.0)], true);
-        assert_eq!(analyze_outro_trim(short_track, 32.0), 0.0);
+        assert_eq!(analyze_outro_trim(short_track, 32.0, &|| false), 0.0);
         assert_eq!(effective_end_secs(32.0, 8.0), 32.0);
         assert_eq!(effective_end_secs(44.9, 5.0), 44.9);
+    }
+
+    /// Wraps a `Source` to count pulled samples and optionally hide `total_duration()` (mimicking ADTS/Opus).
+    struct CountingSource<S> {
+        inner: S,
+        pulled_samples: Arc<std::sync::atomic::AtomicUsize>,
+        hide_duration: bool,
+    }
+
+    impl<S: Source> Iterator for CountingSource<S> {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            let v = self.inner.next()?;
+            self.pulled_samples.fetch_add(1, Ordering::Relaxed);
+            Some(v)
+        }
+    }
+
+    impl<S: Source> Source for CountingSource<S> {
+        fn current_span_len(&self) -> Option<usize> {
+            self.inner.current_span_len()
+        }
+
+        fn channels(&self) -> NonZero<u16> {
+            self.inner.channels()
+        }
+
+        fn sample_rate(&self) -> NonZero<u32> {
+            self.inner.sample_rate()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            if self.hide_duration {
+                None
+            } else {
+                self.inner.total_duration()
+            }
+        }
+
+        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            self.inner.try_seek(pos)
+        }
+    }
+
+    #[test]
+    fn cancellation_mid_scan_aborts_immediately_and_returns_zero() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 60 s stereo track at 16 kHz (800 frames = 1600 samples per 50 ms window).
+        let pulled_intro = Arc::new(AtomicUsize::new(0));
+        let intro_src = CountingSource {
+            inner: SyntheticTrack::new(16_000, 2, 60.0, vec![(4.0, 60.0, 0.3, 440.0)], false),
+            pulled_samples: pulled_intro.clone(),
+            hide_duration: false,
+        };
+        let checks_intro = AtomicUsize::new(0);
+        let skip = analyze_intro_skip(intro_src, &|| {
+            checks_intro.fetch_add(1, Ordering::Relaxed) >= 6
+        });
+        assert_eq!(skip, 0.0);
+        // 5 windows * 1600 samples = 8000 samples (0.25 s), far below 4.0 s onset!
+        assert!(
+            pulled_intro.load(Ordering::Relaxed) <= 6 * 1600,
+            "intro scan failed to abort early on cancellation"
+        );
+
+        // Unseekable 120 s track with 8 s silent outro: cancel after 8 windows (~0.4 s).
+        let pulled_outro = Arc::new(AtomicUsize::new(0));
+        let outro_src = CountingSource {
+            inner: SyntheticTrack::new(16_000, 2, 120.0, vec![(0.0, 112.0, 0.3, 440.0)], false),
+            pulled_samples: pulled_outro.clone(),
+            hide_duration: false,
+        };
+        let checks_outro = AtomicUsize::new(0);
+        let trim = analyze_outro_trim(outro_src, 120.0, &|| {
+            checks_outro.fetch_add(1, Ordering::Relaxed) >= 9
+        });
+        assert_eq!(trim, 0.0);
+        assert!(
+            pulled_outro.load(Ordering::Relaxed) <= 9 * 1600,
+            "outro scan failed to abort early on cancellation"
+        );
+    }
+
+    #[test]
+    fn long_60min_dj_mix_truncated_cap_hit_without_eof_returns_zero() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1) Unseekable 60-min (3600 s) DJ mix with silent breakdowns at 195..210 s and 885..900 s:
+        //    must reject byte-0 fallback immediately in 0 samples and return 0.0!
+        let pulled_known = Arc::new(AtomicUsize::new(0));
+        let mix_known = CountingSource {
+            inner: SyntheticTrack::new(
+                8_000,
+                1,
+                3600.0,
+                vec![
+                    (0.0, 195.0, 0.3, 220.0),
+                    (210.0, 885.0, 0.3, 220.0),
+                    (900.0, 3592.0, 0.3, 220.0),
+                ],
+                false,
+            ),
+            pulled_samples: pulled_known.clone(),
+            hide_duration: false,
+        };
+        assert_eq!(analyze_outro_trim(mix_known, 3600.0, &|| false), 0.0);
+        assert_eq!(pulled_known.load(Ordering::Relaxed), 0);
+
+        // 2) Regression for `!eof_reached` inside `collect_tail_ring`:
+        //    60-min unseekable stream with unknown container duration (`None`) and under-reported
+        //    metadata hint (`180 s <= 210 s`), containing dead silence right at the 210 s cap
+        //    (`196..210 s`) followed by 56.5 more minutes of active DJ mix!
+        //    Hits `max_scan_windows` BEFORE actual EOF (`!eof_reached`) -> MUST return 0.0!
+        let pulled_cap = Arc::new(AtomicUsize::new(0));
+        let mix_cap_hit = CountingSource {
+            inner: SyntheticTrack::new(
+                8_000,
+                1,
+                3600.0,
+                vec![(0.0, 196.0, 0.3, 220.0), (210.0, 3600.0, 0.3, 220.0)],
+                false,
+            ),
+            pulled_samples: pulled_cap.clone(),
+            hide_duration: true,
+        };
+        let trim = analyze_outro_trim(mix_cap_hit, 180.0, &|| false);
+        assert_eq!(
+            trim, 0.0,
+            "mid-mix silence at scan cap (!eof_reached) must NEVER be treated as track outro"
+        );
+        // Must stop right at ~210 s (`210 * 8000 = 1_680_000` + half-window probe), never decoding 60 min!
+        let read = pulled_cap.load(Ordering::Relaxed);
+        assert!(
+            (210 * 8_000..=211 * 8_000).contains(&read),
+            "expected scan to cap near 210s, read={read} samples"
+        );
+    }
+
+    #[test]
+    fn fast_tail_slice_scanner_decodes_large_streamable_tail_and_skips_oversized_isomp4() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "motly_opt01_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1) Build 2,000 valid silent MPEG-1 Layer 3 frames (44.1 kHz, 128 kbps, Mono => 417 B/frame,
+        //    total 834 KB > TAIL_SLICE_BYTES 640 KB, ~52.24 s >= 45 s).
+        //    `raw_start = 834_000 - 655_360 = 178_640` lands mid-frame (`178_640 % 417 == 164`),
+        //    exercising `find_stream_frame_sync` + `TailWindowReader` + `scan_source_tail`!
+        let mp3_path = tmp_dir.join("tail_scan_test.mp3");
+        let mut mp3_bytes = Vec::with_capacity(2_000 * 417);
+        for _ in 0..2_000 {
+            mp3_bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+            mp3_bytes.resize(mp3_bytes.len() + 413, 0);
+        }
+        std::fs::write(&mp3_path, &mp3_bytes).unwrap();
+
+        let head = &mp3_bytes[..64];
+        let t0 = std::time::Instant::now();
+        let mut tail_src =
+            open_tail_slice_source(&mp3_path, mp3_bytes.len() as u64, head)
+                .expect("open_tail_slice_source must sync mid-stream MP3 frames");
+        let tail_res = scan_source_tail(&mut tail_src, 52.24, &|| false);
+        let tail_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match tail_res {
+            TailScanResult::Trim(t) => assert!(
+                (t - MAX_OUTRO_TRIM_SECS).abs() < 1e-6,
+                "expected {MAX_OUTRO_TRIM_SECS}s trim on silent MP3 tail, got {t}"
+            ),
+            _ => panic!("expected TailScanResult::Trim from raw byte-tail slice"),
+        }
+        // End-to-end file API must also succeed rapidly.
+        let file_trim = analyze_file_outro_trim(&mp3_path, 52.24, &|| false);
+        assert!((file_trim - MAX_OUTRO_TRIM_SECS).abs() < 1e-6);
+        assert!(
+            tail_ms < 500.0,
+            "tail slice scan took unexpectedly long in debug test ({tail_ms:.1} ms)"
+        );
+
+        // 2) Verify ADTS two-frame sync skips false 0xFF 0xF1 bytes inside mid-frame payload.
+        let mut adts_probe = vec![0x11, 0x22, 0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC, 0xAA];
+        let true_off = adts_probe.len();
+        // Valid 16-byte ADTS frame header (44.1 kHz, stereo, frame_len = 16 -> 0x02, 0x00) x 2:
+        let frame_len = 16usize;
+        let b3 = 0x80 | ((frame_len >> 11) & 0x03) as u8;
+        let b4 = ((frame_len >> 3) & 0xFF) as u8;
+        let b5 = (((frame_len & 0x07) << 5) | 0x1F) as u8;
+        for _ in 0..2 {
+            adts_probe.extend_from_slice(&[0xFF, 0xF1, 0x50, b3, b4, b5, 0xFC]);
+            adts_probe.resize(adts_probe.len() + (frame_len - 7), 0x55);
+        }
+        assert_eq!(find_stream_frame_sync(&adts_probe), true_off);
+
+        // 3) Oversized (>3 MiB) ISO BMFF `ftyp` file must NEVER trigger byte-0 fallback or raw tail slice.
+        let mp4_path = tmp_dir.join("oversized_mix.m4a");
+        let mut mp4_stub = vec![0u8; (MAX_FALLBACK_SCAN_BYTES as usize) + 4096];
+        mp4_stub[0..4].copy_from_slice(&24u32.to_be_bytes());
+        mp4_stub[4..8].copy_from_slice(b"ftyp");
+        mp4_stub[8..16].copy_from_slice(b"iso5mp41");
+        std::fs::write(&mp4_path, &mp4_stub).unwrap();
+        assert!(open_tail_slice_source(&mp4_path, mp4_stub.len() as u64, &mp4_stub[..64]).is_none());
+        assert_eq!(analyze_file_outro_trim(&mp4_path, 3600.0, &|| false), 0.0);
+
+        // 4) Ogg BOS header extraction (`granule_pos == 0`) & fresh-packet `OggS` page sync.
+        let make_ogg_page = |hdr_type: u8, gp: u64, payload: &[u8]| -> Vec<u8> {
+            let mut p = Vec::with_capacity(28 + payload.len());
+            p.extend_from_slice(b"OggS");
+            p.push(0); // version
+            p.push(hdr_type);
+            p.extend_from_slice(&gp.to_le_bytes());
+            p.extend_from_slice(&1u32.to_le_bytes()); // serial
+            p.extend_from_slice(&0u32.to_le_bytes()); // seq
+            p.extend_from_slice(&0u32.to_le_bytes()); // crc
+            p.push(1); // 1 segment
+            p.push(payload.len() as u8);
+            p.extend_from_slice(payload);
+            p
+        };
+        let bos = make_ogg_page(0x02, 0, b"OpusHead01234567890");
+        let tags = make_ogg_page(0x00, 0, b"OpusTags0000");
+        let audio1 = make_ogg_page(0x00, 960, &[1, 2, 3, 4]);
+        let mut ogg_head = Vec::new();
+        ogg_head.extend_from_slice(&bos);
+        ogg_head.extend_from_slice(&tags);
+        let expected_hdr_len = ogg_head.len();
+        ogg_head.extend_from_slice(&audio1);
+        let extracted = extract_ogg_header_prefix(&ogg_head).unwrap();
+        assert_eq!(extracted.len(), expected_hdr_len);
+
+        let mut tail_probe = vec![0xAA, 0xBB, b'O', b'g', b'g', b'S', 0x00, 0x01]; // continued / fake
+        tail_probe.extend_from_slice(&make_ogg_page(0x01, 2000, &[9, 9])); // continued flag 0x01 -> skip!
+        let clean_off = tail_probe.len();
+        tail_probe.extend_from_slice(&make_ogg_page(0x00, 3000, &[7, 7, 7]));
+        tail_probe.extend_from_slice(&make_ogg_page(0x04, 4000, &[8, 8]));
+        assert_eq!(
+            find_ogg_page_sync(&tail_probe, 1000, 1000 + tail_probe.len() as u64),
+            Some(clean_off)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

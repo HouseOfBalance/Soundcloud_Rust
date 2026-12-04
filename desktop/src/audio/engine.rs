@@ -1591,6 +1591,10 @@ impl AudioEngine {
     }
 
     fn maybe_spawn_outro_analysis(&self, track_id: u64) {
+        if !self.eq_params.dsp().smart_crossfade() {
+            return;
+        }
+        let expected_gen = self.load_gen.load(Ordering::Acquire);
         let job = {
             let mut act_guard = lock_unpoisoned(&self.active);
             let Some(ref mut act) = *act_guard else {
@@ -1616,14 +1620,27 @@ impl AudioEngine {
         let (path, dur) = job;
         let engine = self.clone();
         self.rt.spawn(async move {
-            let Ok(trim) =
-                tokio::task::spawn_blocking(move || analyze_file_outro_trim(&path, dur)).await
+            let cancel_gen = engine.load_gen.clone();
+            let cancel_dsp = engine.eq_params.dsp().clone();
+            let Ok((trim, cancelled)) = tokio::task::spawn_blocking(move || {
+                let is_cancelled = || {
+                    cancel_gen.load(Ordering::Acquire) != expected_gen
+                        || !cancel_dsp.smart_crossfade()
+                };
+                let trim = analyze_file_outro_trim(&path, dur, &is_cancelled);
+                (trim, is_cancelled())
+            })
+            .await
             else {
                 return;
             };
             if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
                 if act.track_id == track_id {
-                    act.outro_trim_secs = trim;
+                    if cancelled {
+                        act.outro_analyzed = false;
+                    } else if engine.load_gen.load(Ordering::Acquire) == expected_gen {
+                        act.outro_trim_secs = trim;
+                    }
                 }
             }
         });
@@ -1972,6 +1989,19 @@ impl AudioEngine {
         if let Some(cached) = self.cache.resolve_valid_cached(hint.track_id) {
             let next_id = hint.track_id;
             let quality = self.cache.read_quality(next_id);
+            if !self.eq_params.dsp().smart_crossfade() {
+                lock_unpoisoned(&self.transition).next = NextState::Ready {
+                    for_track,
+                    next: PreparedNext {
+                        hint,
+                        path: cached,
+                        quality,
+                        intro_skip_secs: 0.0,
+                    },
+                };
+                return;
+            }
+            let expected_gen = self.load_gen.load(Ordering::Acquire);
             lock_unpoisoned(&self.transition).next = NextState::Analyzing {
                 for_track,
                 next_id,
@@ -1979,10 +2009,27 @@ impl AudioEngine {
             let engine = self.clone();
             let scan_path = cached.clone();
             self.rt.spawn(async move {
-                let intro_skip_secs =
-                    tokio::task::spawn_blocking(move || analyze_file_intro_skip(&scan_path))
-                        .await
-                        .unwrap_or(0.0);
+                let cancel_gen = engine.load_gen.clone();
+                let cancel_dsp = engine.eq_params.dsp().clone();
+                let cancel_tr = engine.transition.clone();
+                let intro_skip_secs = tokio::task::spawn_blocking(move || {
+                    let is_cancelled = || {
+                        cancel_gen.load(Ordering::Acquire) != expected_gen
+                            || !cancel_dsp.smart_crossfade()
+                            || cancel_tr.try_lock().is_ok_and(|tr| {
+                                !matches!(
+                                    tr.next,
+                                    NextState::Analyzing {
+                                        for_track: ft,
+                                        next_id: nid,
+                                    } if ft == for_track && nid == next_id
+                                )
+                            })
+                    };
+                    analyze_file_intro_skip(&scan_path, &is_cancelled)
+                })
+                .await
+                .unwrap_or(0.0);
                 let mut tr = lock_unpoisoned(&engine.transition);
                 if matches!(
                     tr.next,
@@ -2057,8 +2104,25 @@ impl AudioEngine {
                         let cache = engine.cache.clone();
                         let limit_mb = hint.cache_limit_mb;
                         let scan_path = final_path.clone();
+                        let expected_gen = engine.load_gen.load(Ordering::Acquire);
+                        let smart_xf = engine.eq_params.dsp().smart_crossfade();
+                        let cancel_gen = engine.load_gen.clone();
+                        let cancel_dsp = engine.eq_params.dsp().clone();
+                        let cancel_live = live_ref.clone();
                         let intro_skip_secs = tokio::task::spawn_blocking(move || {
-                            let skip = analyze_file_intro_skip(&scan_path);
+                            let skip = if smart_xf
+                                && cancel_gen.load(Ordering::Acquire) == expected_gen
+                                && !cancel_live.is_aborted()
+                            {
+                                let is_cancelled = || {
+                                    cancel_gen.load(Ordering::Acquire) != expected_gen
+                                        || cancel_live.is_aborted()
+                                        || !cancel_dsp.smart_crossfade()
+                                };
+                                analyze_file_intro_skip(&scan_path, &is_cancelled)
+                            } else {
+                                0.0
+                            };
                             cache.enforce_limit(limit_mb, Some(for_track));
                             skip
                         })
