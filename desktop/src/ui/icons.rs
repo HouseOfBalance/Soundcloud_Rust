@@ -401,6 +401,25 @@ pub fn clear_icon_cache(ctx: &egui::Context) {
     }
 }
 
+/// Quantizes a requested logical icon size + DPI scale into coarse canonical physical pixel
+/// buckets (multiples of `8` in `16..=96`) so hover/press spring animations reuse 1 cached
+/// GPU texture via bilinear UV scaling with zero mid-animation CPU SVG rasterizations.
+#[inline]
+pub fn quantize_icon_px(size: f32, ppp: f32) -> usize {
+    // [opt-07] Group interactive icon sizes (including ±12% spring hover/press scales) into
+    // stable logical tiers before physical 8px rounding so DPI scaling never splits an animation.
+    let canonical_pt = if size <= 11.0 {
+        11.0
+    } else if size <= 22.5 {
+        20.0
+    } else if size <= 34.0 {
+        32.0
+    } else {
+        48.0
+    };
+    (((canonical_pt * ppp.max(0.5)).ceil() as usize + 7) & !7).clamp(16, 96)
+}
+
 /// Paints a razor-sharp cached Lucide 24×24 SVG icon centered at `center`.
 pub fn paint_lucide(
     ctx: &egui::Context,
@@ -411,7 +430,7 @@ pub fn paint_lucide(
     color: Color32,
 ) {
     let ppp = ctx.pixels_per_point();
-    let px = (((size * ppp) as usize + 1) & !1).clamp(12, 160);
+    let px = quantize_icon_px(size, ppp);
     let key = Id::new(("motly_lucide", d.as_ptr() as usize, px));
     let tex = ctx
         .data(|data| data.get_temp::<TextureHandle>(key))
@@ -422,8 +441,7 @@ pub fn paint_lucide(
             record_icon_key(ctx, key);
             t
         });
-    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
-    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    let rect = Rect::from_center_size(center, Vec2::splat(size.max(1.0)));
     painter.image(
         tex.id(),
         rect,
@@ -479,20 +497,20 @@ pub fn paint_heart(
     color: Color32,
 ) {
     let ppp = ctx.pixels_per_point();
-    let side = size * 1.25;
-    let px = (((side * ppp) as usize + 1) & !1).clamp(12, 160);
-    let key = Id::new(("motly_heart", filled, px, (ppp * 100.0) as u32));
+    let side = (size * 1.25).max(1.0);
+    let px = quantize_icon_px(side, ppp);
+    let key = Id::new(("motly_heart", filled, px));
     let tex = ctx
         .data(|data| data.get_temp::<TextureHandle>(key))
         .unwrap_or_else(|| {
-            let img = rasterize_heart(px, filled, 1.8 * ppp);
+            let stroke_px = (px as f32 * 0.10).max(1.4);
+            let img = rasterize_heart(px, filled, stroke_px);
             let t = ctx.load_texture(format!("heart-{filled}-{px}"), img, TextureOptions::LINEAR);
             ctx.data_mut(|data| data.insert_temp(key, t.clone()));
             record_icon_key(ctx, key);
             t
         });
-    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
-    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    let rect = Rect::from_center_size(center, Vec2::splat(side));
     painter.image(
         tex.id(),
         rect,
@@ -581,4 +599,64 @@ pub fn paint_music_placeholder(
         icon_sz,
         crate::ui::theme::TEXT_MUTED,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_icon_px_stays_aligned_and_bounded() {
+        for ppp in [0.75_f32, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for sz in [1.0_f32, 9.5, 13.0, 16.0, 19.0, 28.0, 48.0, 140.0] {
+                let px = quantize_icon_px(sz, ppp);
+                assert!((16..=96).contains(&px), "px={px} out of 16..=96 for sz={sz}, ppp={ppp}");
+                assert_eq!(px % 8, 0, "px={px} must be a multiple of 8");
+            }
+        }
+    }
+
+    #[test]
+    fn hover_and_press_spring_scales_never_cross_raster_buckets() {
+        // Every interactive Lucide icon size used across player_bar.rs & widgets.rs
+        let base_sizes = [13.0_f32, 13.5, 14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.5, 18.0, 19.0];
+        let dpis = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+        for ppp in dpis {
+            for base in base_sizes {
+                let rest_px = quantize_icon_px(base, ppp);
+                // spring_scale spans [0.89, 1.06] from full press to full hover lift
+                for step in 0..=34 {
+                    let sc = 0.89 + (step as f32 / 34.0) * (1.06 - 0.89);
+                    let anim_px = quantize_icon_px(base * sc, ppp);
+                    assert_eq!(
+                        anim_px, rest_px,
+                        "bucket thrash for icon base={base} at sc={sc:.3}, ppp={ppp}"
+                    );
+                }
+            }
+
+            // Heart animations: track_row (12.5 press .. 15.5 hover) & player_bar (15.5 * sc)
+            let heart_rest = quantize_icon_px(14.0 * 1.25, ppp);
+            for step in 0..=40 {
+                let heart_sz = 12.5 + (step as f32 / 40.0) * (15.5 * 1.06 - 12.5);
+                assert_eq!(
+                    quantize_icon_px(heart_sz * 1.25, ppp),
+                    heart_rest,
+                    "heart bucket thrash at heart_sz={heart_sz:.3}, ppp={ppp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rasterize_lucide_and_heart_produce_valid_coverage_at_canonical_buckets() {
+        let lucide = rasterize_lucide(LUCIDE_PLAYLISTS, 24, 1.9);
+        assert_eq!(lucide.size, [24, 24]);
+        assert!(lucide.pixels.iter().any(|c| c.a() > 0));
+
+        let heart_outline = rasterize_heart(24, false, 2.4);
+        assert_eq!(heart_outline.size, [24, 24]);
+        assert!(heart_outline.pixels.iter().any(|c| c.a() > 0));
+    }
 }

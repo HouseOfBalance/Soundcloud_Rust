@@ -2,6 +2,8 @@
 //! rounded specular glass panels with corner artwork refraction, frosted cards,
 //! spring-responsive buttons/toggles, pills, equalizer bars, and rounded track rows.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Mesh, Painter, Pos2, Rect,
     Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -19,6 +21,19 @@ use crate::ui::theme::{
     TEXT_SECONDARY,
 };
 
+// [opt-07] Global Low-Spec / Potato PC flag synced from `AppConfig::low_spec`.
+static LOW_SPEC_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn set_low_spec_enabled(enabled: bool) {
+    LOW_SPEC_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn low_spec_enabled() -> bool {
+    LOW_SPEC_ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn vgradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.left_top(), top);
@@ -31,7 +46,7 @@ pub fn vgradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
 }
 
 pub fn soft_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, alpha: f32) {
-    if alpha <= 0.005 {
+    if alpha <= 0.005 || low_spec_enabled() {
         return;
     }
     let shadow = egui::epaint::Shadow {
@@ -43,23 +58,30 @@ pub fn soft_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, alpha:
     painter.add(shadow.as_shape(rect, CornerRadius::same(radius.round() as u8)));
 }
 
-/// Generates perimeter points along a rounded rectangle inset by `inset`, so multi-color
-/// Liquid Glass gradients conform exactly to rounded corners with zero corner bleed.
-fn push_rounded_perimeter(rect: Rect, radius: f32, out: &mut Vec<Pos2>) {
-    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+/// Fills a 16-point stack buffer tracing the top `<= 48px` rounded-corner sheen band of `inner`
+/// (`bottom_left -> top_left_arc(7) -> top_right_arc(7) -> bottom_right`) with zero heap allocs.
+#[inline]
+fn fill_top_sheen_band(inner: Rect, radius: f32, out: &mut [Pos2; 16]) -> f32 {
+    let r_in = radius.clamp(0.0, inner.width().min(inner.height()) * 0.5);
+    let band_h = (inner.height() - r_in).min(48.0);
+    let r_top = r_in.min(band_h);
     const SEG: usize = 6;
-    let corners = [
-        (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI, std::f32::consts::FRAC_PI_2 * 3.0),
-        (pos2(rect.right() - r, rect.top() + r), std::f32::consts::FRAC_PI_2 * 3.0, std::f32::consts::TAU),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
-        (pos2(rect.left() + r, rect.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-    ];
-    for (c, a0, a1) in corners {
-        for i in 0..=SEG {
-            let a = a0 + (a1 - a0) * (i as f32 / SEG as f32);
-            out.push(pos2(c.x + a.cos() * r, c.y + a.sin() * r));
-        }
+
+    out[0] = pos2(inner.left(), inner.top() + band_h);
+    let tl_c = pos2(inner.left() + r_top, inner.top() + r_top);
+    for (i, slot) in out[1..=1 + SEG].iter_mut().enumerate() {
+        let a = std::f32::consts::PI
+            + std::f32::consts::FRAC_PI_2 * (i as f32 / SEG as f32);
+        *slot = pos2(tl_c.x + a.cos() * r_top, tl_c.y + a.sin() * r_top);
     }
+    let tr_c = pos2(inner.right() - r_top, inner.top() + r_top);
+    for (i, slot) in out[8..=8 + SEG].iter_mut().enumerate() {
+        let a = std::f32::consts::FRAC_PI_2 * 3.0
+            + std::f32::consts::FRAC_PI_2 * (i as f32 / SEG as f32);
+        *slot = pos2(tr_c.x + a.cos() * r_top, tr_c.y + a.sin() * r_top);
+    }
+    out[15] = pos2(inner.right(), inner.top() + band_h);
+    band_h
 }
 
 /// Paints a rounded Liquid Glass translucent island (`soundcloud_mod` material):
@@ -77,6 +99,18 @@ pub fn paint_liquid_glass_panel(
 ) {
     let cr = CornerRadius::same(radius);
     let r = radius as f32;
+
+    // [opt-07] Low-Spec fast path: single flat panel fill + 1px border (skips blur:24/32
+    // multi-pass shadows and inner sheen mesh, cutting full-screen iGPU overdraw to ~1.2×).
+    if low_spec_enabled() {
+        painter.rect_filled(
+            rect,
+            cr,
+            Color32::from_rgba_unmultiplied(13, 14, 20, base_alpha.max(236)),
+        );
+        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.11)), StrokeKind::Inside);
+        return;
+    }
 
     if draw_shadow {
         soft_shadow(painter, rect, r, 24.0, 0.36);
@@ -96,37 +130,42 @@ pub fn paint_liquid_glass_panel(
         Color32::from_rgba_unmultiplied(11, 12, 18, base_alpha),
     );
 
-    // Sub-pixel rounded-corner triangle fan for top-left artwork refraction + top sheen
-    let mut ring = Vec::with_capacity(28);
-    push_rounded_perimeter(rect.shrink(0.5), (r - 0.5).max(0.0), &mut ring);
-    if ring.len() >= 3 {
-        let mut mesh = Mesh::default();
-        let center_pt = rect.center();
-        mesh.colored_vertex(center_pt, glass(0.015));
+    // [opt-07] Stack-allocated 15-triangle top ~48px sheen + upper-left refraction strip
+    // (avoids filling the bottom ~90% of the screen a second time and does 0 Vec<Pos2> allocs).
+    let inner = rect.shrink(0.5);
+    if inner.width() >= 2.0 && inner.height() >= 2.0 {
+        let mut ring = [Pos2::ZERO; 16];
+        let band_h = fill_top_sheen_band(inner, (r - 0.5).max(0.0), &mut ring);
+        if band_h >= 1.0 {
+            let mut mesh = Mesh::default();
+            mesh.vertices.reserve(17);
+            mesh.indices.reserve(15 * 3);
+            mesh.colored_vertex(
+                pos2(inner.center().x, inner.top() + band_h),
+                Color32::TRANSPARENT,
+            );
 
-        let w = rect.width().max(1.0);
-        let h = rect.height().max(1.0);
-        let tint_rgb = [art_tint.r() as f32, art_tint.g() as f32, art_tint.b() as f32];
-        for &pt in &ring {
-            let nx = ((pt.x - rect.left()) / w).clamp(0.0, 1.0);
-            let ny = ((pt.y - rect.top()) / h).clamp(0.0, 1.0);
-            // Diagonal upper-left refraction glow (--lg-light) + top specular fade (--after)
-            let corner = ((1.0 - nx * 0.95) * (1.0 - ny * 1.15)).clamp(0.0, 1.0).powi(2);
-            let top_sheen = (1.0 - ny * 2.2).clamp(0.0, 1.0) * 0.055;
-            let bottom_shade = ((ny - 0.55) / 0.45).clamp(0.0, 1.0) * 0.10;
+            let w = inner.width().max(1.0);
+            let h_band = band_h.max(1.0);
+            let tint_rgb = [art_tint.r() as f32, art_tint.g() as f32, art_tint.b() as f32];
+            for &pt in &ring {
+                let nx = ((pt.x - inner.left()) / w).clamp(0.0, 1.0);
+                let fade = (1.0 - (pt.y - inner.top()) / h_band).clamp(0.0, 1.0);
+                let corner = ((1.0 - nx * 0.95) * fade).clamp(0.0, 1.0).powi(2);
+                let top_sheen = fade * fade * 0.055;
 
-            let alpha_tint = corner * 0.15;
-            let rr = (tint_rgb[0] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
-            let gg = (tint_rgb[1] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
-            let bb = (tint_rgb[2] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
-            let aa = ((alpha_tint + top_sheen + bottom_shade) * 255.0).clamp(0.0, 255.0) as u8;
-            mesh.colored_vertex(pt, Color32::from_rgba_unmultiplied(rr, gg, bb, aa));
+                let alpha_tint = corner * 0.15;
+                let rr = (tint_rgb[0] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
+                let gg = (tint_rgb[1] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
+                let bb = (tint_rgb[2] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
+                let aa = ((alpha_tint + top_sheen) * 255.0).clamp(0.0, 255.0) as u8;
+                mesh.colored_vertex(pt, Color32::from_rgba_unmultiplied(rr, gg, bb, aa));
+            }
+            for i in 0..15_u32 {
+                mesh.add_triangle(0, 1 + i, 2 + i);
+            }
+            painter.add(Shape::mesh(mesh));
         }
-        let n = ring.len() as u32;
-        for i in 0..n {
-            mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n));
-        }
-        painter.add(Shape::mesh(mesh));
     }
 
     // Crisp 1px outer glass rim + inner soft highlight + top bright edge chord
@@ -163,12 +202,14 @@ pub fn paint_liquid_glass_card(
         None => glass(0.11 + 0.08 * hover_t),
     };
     painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside);
-    let r = radius as f32;
-    if rect.width() > r * 2.2 {
-        painter.line_segment(
-            [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right() - r, rect.top() + 1.0)],
-            Stroke::new(1.0_f32, glass(0.18 + 0.08 * hover_t)),
-        );
+    if !low_spec_enabled() {
+        let r = radius as f32;
+        if rect.width() > r * 2.2 {
+            painter.line_segment(
+                [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right() - r, rect.top() + 1.0)],
+                Stroke::new(1.0_f32, glass(0.18 + 0.08 * hover_t)),
+            );
+        }
     }
 }
 
@@ -193,8 +234,11 @@ fn radial_glow(painter: &Painter, center: Pos2, rx: f32, ry: f32, color: Color32
 }
 
 pub fn ambient_backdrop(painter: &Painter, screen: Rect, accent: Color32, brightness: f32) {
-    let b = brightness.clamp(0.4, 1.6);
     painter.rect_filled(screen, 0.0, BG_BASE);
+    if low_spec_enabled() {
+        return;
+    }
+    let b = brightness.clamp(0.4, 1.6);
     radial_glow(
         painter,
         pos2(
@@ -294,6 +338,37 @@ pub fn paint_spinner(painter: &Painter, center: Pos2, radius: f32, time: f64, co
     painter.add(Shape::line(pts, Stroke::new(2.2_f32, color)));
 }
 
+/// Moves an owned `String` directly into `layout_no_wrap` without `Painter::text`'s extra `.to_string()` clone.
+#[inline]
+pub(crate) fn paint_text_owned(
+    painter: &Painter,
+    pos: Pos2,
+    align: Align2,
+    text: String,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = painter.layout_no_wrap(text, font, color);
+    let rect = align.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
+}
+
+#[inline]
+fn small_uint_string(mut n: usize) -> String {
+    if n == 0 {
+        return "0".to_owned();
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0").to_owned()
+}
+
 pub fn text_elided(
     ui: &Ui,
     pos: Pos2,
@@ -302,11 +377,22 @@ pub fn text_elided(
     color: Color32,
     max_width: f32,
 ) -> Rect {
+    let max_w = max_width.max(12.0);
+    // [opt-07] Fast-path when text clearly fits `max_w`: `layout_no_wrap` skips ellipsis
+    // solver and keeps egui's GalleyCache hit-rate stable even when `max_width` shifts on hover.
+    if !text.contains('\n') && (text.len() as f32) * font.size * 0.72 <= max_w {
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), color);
+        if galley.size().x <= max_w {
+            let rect = Rect::from_min_size(pos, galley.size());
+            ui.painter().galley(pos, galley, color);
+            return rect;
+        }
+    }
     let mut job = egui::text::LayoutJob::single_section(
-        text.to_string(),
+        text.to_owned(),
         egui::text::TextFormat::simple(font, color),
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(12.0));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let rect = Rect::from_min_size(pos, galley.size());
     ui.painter().galley(pos, galley, color);
@@ -554,10 +640,11 @@ pub fn track_row(
     } else if pointer_in_row {
         paint_play(ui.painter(), num_center, 6.2, Color32::WHITE);
     } else {
-        ui.painter().text(
+        paint_text_owned(
+            ui.painter(),
             num_center,
             Align2::CENTER_CENTER,
-            format!("{}", index + 1),
+            small_uint_string(index + 1),
             regular(12.5),
             if is_current { accent } else { TEXT_MUTED },
         );
@@ -596,8 +683,12 @@ pub fn track_row(
     let like_rect = Rect::from_center_size(like_center, vec2(30.0, 30.0));
     let like_resp = ui
         .interact(like_rect, id.with("like"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if track.liked { s.unlike_tip } else { s.like_tip });
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let like_resp = if like_resp.hovered() {
+        like_resp.on_hover_text(if track.liked { s.unlike_tip } else { s.like_tip })
+    } else {
+        like_resp
+    };
     let lh = ease_out_cubic(anim_bool(ui.ctx(), id.with("lh"), like_resp.hovered(), 0.12));
     if lh > 0.01 {
         ui.painter()
@@ -625,17 +716,21 @@ pub fn track_row(
     let mut consumed_click = like_resp.clicked();
     let ls = crate::library::strings::lib_tr(lang);
     if pointer_in_row || ui.rect_contains_pointer(extra_rect) {
-        let tip = if show_remove && offline_rows {
-            ls.remove_download
-        } else if show_remove {
-            s.remove_from_queue_tip
-        } else {
-            s.add_to_queue_tip
-        };
         let extra_resp = ui
             .interact(extra_rect, id.with("extra"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(tip);
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let extra_resp = if extra_resp.hovered() {
+            let tip = if show_remove && offline_rows {
+                ls.remove_download
+            } else if show_remove {
+                s.remove_from_queue_tip
+            } else {
+                s.add_to_queue_tip
+            };
+            extra_resp.on_hover_text(tip)
+        } else {
+            extra_resp
+        };
         let eh = ease_out_cubic(anim_bool(ui.ctx(), id.with("eh"), extra_resp.hovered(), 0.12));
         if eh > 0.01 {
             ui.painter()
@@ -668,8 +763,12 @@ pub fn track_row(
         leftmost_btn_x = pn_rect.left();
         let pn_resp = ui
             .interact(pn_rect, id.with("play_next"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(ls.play_next);
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let pn_resp = if pn_resp.hovered() {
+            pn_resp.on_hover_text(ls.play_next)
+        } else {
+            pn_resp
+        };
         let pnh = ease_out_cubic(anim_bool(ui.ctx(), id.with("pnh"), pn_resp.hovered(), 0.12));
         if pnh > 0.01 {
             ui.painter()
@@ -699,8 +798,12 @@ pub fn track_row(
 
         let dn_resp = ui
             .interact(dn_rect, id.with("q_dn"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(ls.move_down);
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let dn_resp = if dn_resp.hovered() {
+            dn_resp.on_hover_text(ls.move_down)
+        } else {
+            dn_resp
+        };
         if dn_resp.hovered() {
             ui.painter().circle_filled(dn_center, 11.5, glass(0.12));
         }
@@ -723,8 +826,12 @@ pub fn track_row(
         if index > 0 {
             let up_resp = ui
                 .interact(up_rect, id.with("q_up"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(ls.move_up);
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let up_resp = if up_resp.hovered() {
+                up_resp.on_hover_text(ls.move_up)
+            } else {
+                up_resp
+            };
             if up_resp.hovered() {
                 ui.painter().circle_filled(up_center, 11.5, glass(0.12));
             }
@@ -785,15 +892,38 @@ pub fn track_row(
         }
     }
 
-    // [library] Offline pin / download indicator before artist subtitle.
-    let pin_shown =
-        crate::library::offline::pin_state(track.id) != crate::library::offline::PinState::NotPinned;
-    let (artist_x, artist_max_w) = if pin_shown {
-        let badge_c = pos2(text_x + 6.5, artist_y + if compact { 7.5 } else { 8.0 });
-        crate::ui::playlist_picker::paint_pin_badge(ui, badge_c, track.id, accent, time, lang);
-        (text_x + 18.0, (text_max_w - 18.0).max(40.0))
-    } else {
-        (text_x, text_max_w)
+    // [opt-07] Query `offline::pin_state` once per row instead of twice (`track_row` + `paint_pin_badge`).
+    let (artist_x, artist_max_w) = match crate::library::offline::pin_state(track.id) {
+        crate::library::offline::PinState::NotPinned => (text_x, text_max_w),
+        crate::library::offline::PinState::Pinned => {
+            let badge_c = pos2(text_x + 6.5, artist_y + if compact { 7.5 } else { 8.0 });
+            ui.painter().circle_filled(badge_c, 6.5, with_alpha(GREEN_GO, 0.92));
+            paint_lucide(
+                ui.ctx(),
+                ui.painter(),
+                crate::ui::playlist_picker::LUCIDE_ARROW_DOWN,
+                badge_c,
+                9.5,
+                Color32::BLACK,
+            );
+            if pointer_in_row {
+                let pin_r = ui.interact(
+                    Rect::from_center_size(badge_c, Vec2::splat(16.0)),
+                    id.with(("motly_pin_badge", track.id)),
+                    Sense::hover(),
+                );
+                if pin_r.hovered() {
+                    pin_r.on_hover_text(ls.downloaded_tip);
+                }
+            }
+            (text_x + 18.0, (text_max_w - 18.0).max(40.0))
+        }
+        crate::library::offline::PinState::Queued
+        | crate::library::offline::PinState::Downloading(_) => {
+            let badge_c = pos2(text_x + 6.5, artist_y + if compact { 7.5 } else { 8.0 });
+            crate::ui::playlist_picker::paint_pin_badge(ui, badge_c, track.id, accent, time, lang);
+            (text_x + 18.0, (text_max_w - 18.0).max(40.0))
+        }
     };
 
     let artist_rect = text_elided(
@@ -808,8 +938,12 @@ pub fn track_row(
         let art_click_r = artist_rect.expand2(vec2(2.0, 2.0));
         let art_link = ui
             .interact(art_click_r, id.with("artist_link"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(view_artist_profile_tip(lang, &track.artist));
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let art_link = if art_link.hovered() {
+            art_link.on_hover_text(view_artist_profile_tip(lang, &track.artist))
+        } else {
+            art_link
+        };
         art_link.context_menu(|ui| {
             crate::ui::playlist_picker::track_context_menu(ui, track, index, in_queue, lang);
         });
@@ -974,9 +1108,12 @@ pub fn render_playlist_detail(
 
     ui.horizontal(|ui| {
         let (br, bresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-        let bresp = bresp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(back_to_tip(lang, back_label));
+        let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
+        let bresp = if bresp.hovered() {
+            bresp.on_hover_text(back_to_tip(lang, back_label))
+        } else {
+            bresp
+        };
         ui.painter().circle_filled(
             br.center(),
             15.0,
@@ -1034,8 +1171,12 @@ pub fn render_playlist_detail(
                             )
                             .sense(Sense::click()),
                         )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(view_artist_profile_tip(lang, &pl.creator));
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let cresp = if cresp.hovered() {
+                        cresp.on_hover_text(view_artist_profile_tip(lang, &pl.creator))
+                    } else {
+                        cresp
+                    };
                     if cresp.hovered() {
                         ui.painter().line_segment(
                             [
@@ -1144,4 +1285,40 @@ pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
                 .color(TEXT_SECONDARY),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_uint_string_formats_track_numbers_accurately() {
+        for n in [0_usize, 1, 9, 10, 42, 99, 100, 999, 1000, 65_535] {
+            assert_eq!(small_uint_string(n), n.to_string());
+        }
+    }
+
+    #[test]
+    fn top_sheen_band_stays_within_rounded_panel_bounds() {
+        let mut ring = [Pos2::ZERO; 16];
+        let tall = Rect::from_min_max(pos2(10.0, 20.0), pos2(810.0, 620.0));
+        let h_tall = fill_top_sheen_band(tall, 20.0, &mut ring);
+        assert!((h_tall - 48.0).abs() < 1e-4);
+        for pt in ring {
+            assert!(pt.x >= tall.left() - 1e-4 && pt.x <= tall.right() + 1e-4);
+            assert!(pt.y >= tall.top() - 1e-4 && pt.y <= tall.top() + 48.0 + 1e-4);
+        }
+
+        let short = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 50.0));
+        let h_short = fill_top_sheen_band(short, 20.0, &mut ring);
+        assert!(h_short <= 30.0 + 1e-4);
+    }
+
+    #[test]
+    fn low_spec_atomic_flag_roundtrips() {
+        set_low_spec_enabled(true);
+        assert!(low_spec_enabled());
+        set_low_spec_enabled(false);
+        assert!(!low_spec_enabled());
+    }
 }

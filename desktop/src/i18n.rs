@@ -298,6 +298,9 @@ pub struct Strings {
     pub smart_crossfade_sub: &'static str,
     pub xf_chip_off: &'static str,
     pub xf_chip_auto_smart: &'static str,
+    // [opt-07]
+    pub low_spec_title: &'static str,
+    pub low_spec_sub: &'static str,
 }
 
 static ENGLISH_STRINGS: Strings = Strings {
@@ -556,6 +559,9 @@ static ENGLISH_STRINGS: Strings = Strings {
     smart_crossfade_sub: "Apple Music-style transitions: skips dead intro/outro silence automatically and ducks outgoing bass so beats never clash.",
     xf_chip_off: "Off (Gapless 0s)",
     xf_chip_auto_smart: "Auto Smart 5s",
+    // [opt-07]
+    low_spec_title: "Low-Spec / Potato PC Mode",
+    low_spec_sub: "Disables blur shadows, glass meshes, animated backdrops, and high-rate repaints for smooth 60 FPS on old iGPUs.",
 };
 
 static VIETNAMESE_STRINGS: Strings = Strings {
@@ -814,6 +820,9 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     smart_crossfade_sub: "Chuyển bài chuẩn Apple Music: tự động bỏ khoảng lặng đầu/cuối bài và hạ dải trầm bài cũ để nhịp bass không chồng chéo.",
     xf_chip_off: "Tắt (Gapless 0s)",
     xf_chip_auto_smart: "Tự động Smart 5s",
+    // [opt-07]
+    low_spec_title: "Chế độ Máy yếu (Siêu mượt)",
+    low_spec_sub: "Tắt đổ bóng mờ, lớp kính đa giác, nền động và giảm tần suất vẽ lại để mượt 60 FPS trên iGPU đời cũ.",
 };
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -1228,5 +1237,17 @@ mod tests {
             smart_crossfade_label(Language::English, 3.0, false),
             crossfade_label(Language::English, 3.0)
         );
+    }
+
+    // [opt-07]
+    #[test]
+    fn low_spec_strings_are_bilingual() {
+        let en = tr(Language::English);
+        let vi = tr(Language::Vietnamese);
+        assert_eq!(en.low_spec_title, "Low-Spec / Potato PC Mode");
+        assert_eq!(vi.low_spec_title, "Chế độ Máy yếu (Siêu mượt)");
+        assert!(!en.low_spec_sub.is_empty());
+        assert!(!vi.low_spec_sub.is_empty());
+        assert_ne!(en.low_spec_sub, vi.low_spec_sub);
     }
 }

@@ -2463,21 +2463,41 @@ impl NativeApp for MotlyApp {
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
         // When the window is visible but not focused (user is in another app), nobody is
         // interacting with it: drop to a much slower cadence so weak PCs stay responsive.
+        crate::ui::widgets::set_low_spec_enabled(self.config.low_spec); // [opt-07]
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.is_buffering || crossfading || accent_shifting || sheet_animating {
-            let ms = if focused { 33 } else { 100 };
+            let ms = if !focused {
+                100
+            } else if self.config.low_spec {
+                66
+            } else {
+                33
+            };
             ctx.request_repaint_after(Duration::from_millis(ms));
         } else if snap.is_playing {
             if !focused {
                 // Progress bar / clock only need ~1 update per second.
                 ctx.request_repaint_after(Duration::from_millis(1000));
+            } else if self.config.low_spec {
+                // [opt-07] Match audio-watcher's 450ms clock tick in Low-Spec mode.
+                ctx.request_repaint_after(Duration::from_millis(450));
             } else if self.config.backdrop_style == BackdropStyle::Kawarp {
                 ctx.request_repaint_after(Duration::from_millis(66));
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
-        } else if toast_active || lib_downloading {
-            ctx.request_repaint_after(Duration::from_millis(66));
+        } else if toast_active {
+            ctx.request_repaint_after(Duration::from_millis(if self.config.low_spec {
+                100
+            } else {
+                66
+            }));
+        } else if lib_downloading {
+            ctx.request_repaint_after(Duration::from_millis(if self.config.low_spec {
+                250
+            } else {
+                66
+            }));
         } else if sleep_status.is_some() && focused {
             ctx.request_repaint_after(Duration::from_millis(1000)); // [audio]
         }
