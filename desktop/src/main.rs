@@ -12,7 +12,7 @@ mod ui;
 mod library;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -28,6 +28,63 @@ fn load_window_icon() -> Option<(Vec<u8>, u32, u32)> {
     }
     let small = image::imageops::resize(&rgba, 64, 64, image::imageops::FilterType::Triangle);
     Some((small.into_raw(), 64, 64))
+}
+
+fn append_crash_log(log_path: &Path, kind: &str, details: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(parent) = log_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = writeln!(file, "[{ts}] {kind}: {details}");
+    }
+}
+
+fn report_fatal_startup_error(log_path: &Path, err: &str) {
+    append_crash_log(log_path, "FATAL_STARTUP_ERROR", err);
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        let body = format!(
+            "MotlySCL could not initialize OpenGL graphics.\n\n\
+             {err}\n\n\
+             Tip: Install your GPU's OpenGL 2.0+ driver or place ANGLE (libEGL.dll + libGLESv2.dll) next to motly-scl.exe.\n\n\
+             Logged to: {}",
+            log_path.display()
+        );
+        let title_wide: Vec<u16> = "MotlySCL — Startup Error"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(
+                std::ptr::null_mut(),
+                body_wide.as_ptr(),
+                title_wide.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        eprintln!(
+            "MotlySCL fatal startup error: {err} (logged to {})",
+            log_path.display()
+        );
+    }
 }
 
 fn install_panic_logger(log_path: PathBuf) {
@@ -46,20 +103,11 @@ fn install_panic_logger(log_path: PathBuf) {
         } else {
             "non-string panic payload".to_string()
         };
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
-            let _ = writeln!(file, "[{ts}] PANIC on thread '{tname}' at {loc}: {msg}");
-        }
+        append_crash_log(
+            &log_path,
+            "PANIC",
+            &format!("on thread '{tname}' at {loc}: {msg}"),
+        );
         prev(info);
     }));
 }
@@ -72,27 +120,43 @@ fn main() -> Result<(), String> {
         .unwrap_or_else(|| PathBuf::from("crash.log"));
     install_panic_logger(log_path.clone());
 
-    let cfg = config::AppConfig::load_from(&cfg_path);
+    let explicit_low_spec = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| val.get("low_spec").and_then(|v| v.as_bool()))
+        .is_some();
+    let mut cfg = config::AppConfig::load_from(&cfg_path);
 
-    // Compact Tokio pools (512 KB thread stack saves ~8 MB virtual/RSS overhead;
-    // up to 6 elastic blocking threads with 12 s keep-alive exit to 0 when idle while
-    // preventing artwork/probe/crossfade scans from starving play_track or seek_async).
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    // Compact Tokio pools (1 MB thread stack reserves virtual address space with 0 extra
+    // physical RSS on 64-bit while preventing STATUS_STACK_OVERFLOW inside OEM Windows audio
+    // APO DLLs; up to 6 elastic blocking threads with 12 s keep-alive exit to 0 when idle).
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(6)
         .thread_keep_alive(std::time::Duration::from_secs(12))
-        .thread_stack_size(512 * 1024)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
-        .expect("failed to build Tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let msg = format!("Failed to build Tokio runtime: {err}");
+            report_fatal_startup_error(&log_path, &msg);
+            return Err(msg);
+        }
+    };
 
-    let frameless_win = cfg.frameless_titlebar
-        || (cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some());
+    let demo_capture =
+        cfg!(feature = "demo-capture") && std::env::var_os("MOTLY_DEMO_VIEW").is_some();
+    let frameless_win = cfg.frameless_titlebar || demo_capture;
 
     let win_cfg = platform::NativeWindowConfig {
         title: "MotlySCL".to_string(),
         inner_size: [1180.0, 760.0],
-        min_inner_size: [860.0, 540.0],
+        min_inner_size: [
+            platform::runner::MIN_WINDOW_WIDTH,
+            platform::runner::MIN_WINDOW_HEIGHT,
+        ],
         decorations: !frameless_win,
         icon_rgba: load_window_icon(),
     };
@@ -100,11 +164,18 @@ fn main() -> Result<(), String> {
     let rt_handle = rt.handle().clone();
     let window_hidden = Arc::new(AtomicBool::new(false));
     let hidden_flag = window_hidden.clone();
+    let startup_log_path = log_path.clone();
 
-    platform::run_native_app(
+    if let Err(err) = platform::run_native_app(
         win_cfg,
         window_hidden,
         Box::new(move |egui_ctx, window, wake_tray| {
+            if !demo_capture
+                && !explicit_low_spec
+                && platform::runner::is_detected_potato_hardware()
+            {
+                cfg.low_spec = true;
+            }
             Box::new(ui::MotlyApp::new(
                 egui_ctx,
                 window,
@@ -117,5 +188,9 @@ fn main() -> Result<(), String> {
                 cfg,
             ))
         }),
-    )
+    ) {
+        report_fatal_startup_error(&startup_log_path, &err);
+        return Err(err);
+    }
+    Ok(())
 }
