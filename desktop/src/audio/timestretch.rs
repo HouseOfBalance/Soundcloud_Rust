@@ -23,28 +23,50 @@ use rodio::Source;
 
 use crate::audio::dsp::DspParams;
 
-/// Standard WSOLA Hann window length in frames (>= 32 kHz).
-const WIN_FRAMES: usize = 2048;
-/// Low-sample-rate WSOLA Hann window length in frames (< 32 kHz).
-const LOW_RATE_WIN_FRAMES: usize = 1024;
+const WIN_512_FRAMES: usize = 512;
+const WIN_1024_FRAMES: usize = 1024;
+const WIN_2048_FRAMES: usize = 2048;
+const WIN_4096_FRAMES: usize = 4096;
+const WIN_8192_FRAMES: usize = 8192;
 /// Frames passed through between two tempo checks while bypassed.
 const CHECK_FRAMES: usize = 256;
 /// Tempo deviation from 1.0 below which the stretcher is bypassed.
 const UNITY_EPS: f32 = 0.005;
 
+/// Scales WSOLA Hann window length dynamically (`~43..64 ms`) from `8 kHz` Bluetooth HFP
+/// up to `192 kHz` studio DACs.
+fn win_frames_for_rate(rate: u32) -> usize {
+    if rate < 14_000 {
+        WIN_512_FRAMES
+    } else if rate < 28_000 {
+        WIN_1024_FRAMES
+    } else if rate < 64_000 {
+        WIN_2048_FRAMES
+    } else if rate < 128_000 {
+        WIN_4096_FRAMES
+    } else {
+        WIN_8192_FRAMES
+    }
+}
+
 fn hann_window(n: usize) -> &'static [f32] {
-    static WIN_2048: OnceLock<Box<[f32]>> = OnceLock::new();
+    static WIN_512: OnceLock<Box<[f32]>> = OnceLock::new();
     static WIN_1024: OnceLock<Box<[f32]>> = OnceLock::new();
+    static WIN_2048: OnceLock<Box<[f32]>> = OnceLock::new();
+    static WIN_4096: OnceLock<Box<[f32]>> = OnceLock::new();
+    static WIN_8192: OnceLock<Box<[f32]>> = OnceLock::new();
     let build = |len: usize| -> Box<[f32]> {
         (0..len)
             .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / len as f32).cos())
             .collect::<Vec<f32>>()
             .into_boxed_slice()
     };
-    if n == LOW_RATE_WIN_FRAMES {
-        WIN_1024.get_or_init(|| build(LOW_RATE_WIN_FRAMES))
-    } else {
-        WIN_2048.get_or_init(|| build(WIN_FRAMES))
+    match n {
+        WIN_512_FRAMES => WIN_512.get_or_init(|| build(WIN_512_FRAMES)),
+        WIN_1024_FRAMES => WIN_1024.get_or_init(|| build(WIN_1024_FRAMES)),
+        WIN_4096_FRAMES => WIN_4096.get_or_init(|| build(WIN_4096_FRAMES)),
+        WIN_8192_FRAMES => WIN_8192.get_or_init(|| build(WIN_8192_FRAMES)),
+        _ => WIN_2048.get_or_init(|| build(WIN_2048_FRAMES)),
     }
 }
 
@@ -244,24 +266,32 @@ impl WsolaState {
         }
         let range = range.min(span - self.hs);
 
+        // Scale decimated search strides with window length so CPU cost stays O(1) per hop
+        // across 8 kHz..192 kHz while keeping ~0.08 ms correlation time resolution.
+        let scale = (self.n / WIN_512_FRAMES).max(1);
+        let coarse_hop = scale;
+        let coarse_step = scale * 2;
+        let fine_rad = coarse_hop.max(2) - 1;
+        let fine_step = (scale / 2).max(1);
+
         // Coarse decimated search, ties keep the ideal (tempo-exact) position.
         let mut best_off = ((ideal.max(lo) - lo) as usize).min(range);
-        let mut best = self.score(best_off, 8);
+        let mut best = self.score(best_off, coarse_step);
         let mut off = 0usize;
         while off <= range {
-            let s = self.score(off, 8);
+            let s = self.score(off, coarse_step);
             if s > best {
                 best = s;
                 best_off = off;
             }
-            off += 4;
+            off += coarse_hop;
         }
         // Fine refinement around the coarse winner.
-        let r_lo = best_off.saturating_sub(3);
-        let r_hi = (best_off + 3).min(range);
-        let mut fine_best = self.score(best_off, 2);
+        let r_lo = best_off.saturating_sub(fine_rad);
+        let r_hi = (best_off + fine_rad).min(range);
+        let mut fine_best = self.score(best_off, fine_step);
         for cand in r_lo..=r_hi {
-            let s = self.score(cand, 2);
+            let s = self.score(cand, fine_step);
             if s > fine_best {
                 fine_best = s;
                 best_off = cand;
@@ -332,11 +362,7 @@ impl<S: Source> TimeStretchSource<S> {
     pub fn new(inner: S, params: Arc<DspParams>) -> Self {
         let ch = inner.channels().get().max(1) as usize;
         let rate = inner.sample_rate().get();
-        let n = if rate >= 32_000 {
-            WIN_FRAMES
-        } else {
-            LOW_RATE_WIN_FRAMES
-        };
+        let n = win_frames_for_rate(rate);
         let hs = n / 2;
         Self {
             inner,
@@ -349,6 +375,11 @@ impl<S: Source> TimeStretchSource<S> {
             finished: false,
             wsola: None,
         }
+    }
+
+    #[cfg(test)]
+    fn win_frames(&self) -> usize {
+        self.n
     }
 
     #[cfg(test)]
@@ -755,5 +786,124 @@ mod tests {
             actual_out_frames.abs_diff(expected_out_frames) <= 4_096,
             "expected ~{expected_out_frames} stretched frames, got {actual_out_frames}"
         );
+    }
+
+    #[test]
+    fn wsola_scales_window_across_8k_to_192k_with_glitch_free_pitch_locked_output() {
+        struct RateVecSource {
+            data: Vec<f32>,
+            pos: usize,
+            channels: u16,
+            rate: u32,
+        }
+        impl Iterator for RateVecSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                let v = self.data.get(self.pos).copied();
+                if v.is_some() {
+                    self.pos += 1;
+                }
+                v
+            }
+        }
+        impl Source for RateVecSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> NonZero<u16> {
+                NonZero::new(self.channels).unwrap()
+            }
+            fn sample_rate(&self) -> NonZero<u32> {
+                NonZero::new(self.rate).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        // Verify all 5 sample-rate window tiers explicitly.
+        assert_eq!(win_frames_for_rate(8_000), 512);
+        assert_eq!(win_frames_for_rate(11_025), 512);
+        assert_eq!(win_frames_for_rate(16_000), 1024);
+        assert_eq!(win_frames_for_rate(22_050), 1024);
+        assert_eq!(win_frames_for_rate(32_000), 2048);
+        assert_eq!(win_frames_for_rate(44_100), 2048);
+        assert_eq!(win_frames_for_rate(48_000), 2048);
+        assert_eq!(win_frames_for_rate(88_200), 4096);
+        assert_eq!(win_frames_for_rate(96_000), 4096);
+        assert_eq!(win_frames_for_rate(176_400), 8192);
+        assert_eq!(win_frames_for_rate(192_000), 8192);
+
+        for (rate, channels, expected_win) in [
+            (8_000u32, 1u16, 512usize),
+            (16_000, 1, 1024),
+            (44_100, 2, 2048),
+            (96_000, 2, 4096),
+            (192_000, 2, 8192),
+        ] {
+            let secs = 1.0f32;
+            let freq = 440.0f32;
+            let in_frames = (rate as f32 * secs) as usize;
+            let mut input = Vec::with_capacity(in_frames * channels as usize);
+            for k in 0..in_frames {
+                let s = (2.0 * PI * freq * k as f32 / rate as f32).sin() * 0.5;
+                for _ in 0..channels {
+                    input.push(s);
+                }
+            }
+
+            let src = TimeStretchSource::new(
+                RateVecSource {
+                    data: input,
+                    pos: 0,
+                    channels,
+                    rate,
+                },
+                params(1.5, true),
+            );
+            assert_eq!(src.win_frames(), expected_win, "wrong window at {rate} Hz");
+            let out: Vec<f32> = src.collect();
+
+            let ch = channels as usize;
+            assert_eq!(out.len() % ch, 0, "must stay frame-aligned at {rate} Hz");
+            let out_frames = out.len() / ch;
+            let expected_out = (in_frames as f64 / 1.5) as usize;
+            assert!(
+                out_frames.abs_diff(expected_out) <= expected_win * 2,
+                "rate={rate}: expected ~{expected_out} frames, got {out_frames}"
+            );
+            assert!(
+                out.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                "non-finite or clipped sample at {rate} Hz"
+            );
+
+            // Check steady-state middle segment for pitch preservation AND click-free continuity.
+            let trim = expected_win.min(out_frames / 4);
+            let mono_mid: Vec<f32> = (trim..out_frames - trim)
+                .map(|f| out[f * ch])
+                .collect();
+            let crossings = mono_mid
+                .windows(2)
+                .filter(|w| (w[0] <= 0.0) != (w[1] <= 0.0))
+                .count();
+            let mid_secs = mono_mid.len() as f32 / rate as f32;
+            let measured_hz = crossings as f32 / 2.0 / mid_secs;
+            assert!(
+                (measured_hz - freq).abs() < 30.0,
+                "rate={rate}: pitch drifted to {measured_hz} Hz"
+            );
+
+            // Ideal per-frame step of 0.5 * sin(2*pi*440*t) is `pi * 440 / rate`.
+            // Any overlap-add phase glitch or window discontinuity spikes well above 3.5x ideal step.
+            let ideal_step = PI * freq / rate as f32;
+            let max_step = mono_mid
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_step <= (ideal_step * 3.5).max(0.02),
+                "rate={rate}: glitch detected (max_step={max_step}, ideal_step={ideal_step})"
+            );
+        }
     }
 }

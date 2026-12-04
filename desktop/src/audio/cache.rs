@@ -15,7 +15,12 @@ const WRITE_BUF_CAPACITY: usize = 128 * 1024;
 const INITIAL_FAST_FLUSH_LIMIT: u64 = 256 * 1024;
 const INITIAL_FAST_FLUSH_CHUNK: usize = 16 * 1024;
 const FLUSH_THRESHOLD_BYTES: usize = 64 * 1024;
-const READ_STALL_LIMIT: Duration = Duration::from_secs(25);
+/// Generous read timeout used only during background `spawn_blocking` codec header probing.
+pub const PROBE_READ_STALL_LIMIT: Duration = Duration::from_secs(25);
+/// Steady-state read timeout on CPAL's real-time audio callback so transient Wi-Fi jitter never
+/// returns a false `Ok(0)` EOF, while dead streams unblock WASAPI / Bluetooth HFP in `<= 8s`.
+pub const STEADY_READ_STALL_LIMIT: Duration = Duration::from_secs(8);
+const DEFAULT_READ_STALL_MS: u64 = 8_000;
 
 const STATE_RUNNING: u8 = 0;
 const STATE_DONE: u8 = 1;
@@ -149,6 +154,7 @@ pub struct LiveDownload {
     state: AtomicU8,
     start_offset_ms: AtomicU64,
     resolved_duration_ms: AtomicU64,
+    read_timeout_ms: AtomicU64,
     complete_from_zero: AtomicBool,
     is_preview: AtomicBool,
     sink_writer: Mutex<Option<Weak<Mutex<SinkWriterState>>>>,
@@ -161,6 +167,17 @@ pub struct LiveDownload {
 impl LiveDownload {
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::Acquire)
+    }
+
+    pub fn set_read_timeout(&self, max_wait: Duration) {
+        let ms = u64::try_from(max_wait.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(50);
+        self.read_timeout_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn read_timeout(&self) -> Duration {
+        Duration::from_millis(self.read_timeout_ms.load(Ordering::Acquire))
     }
 
     pub fn total(&self) -> u64 {
@@ -363,6 +380,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         state: AtomicU8::new(STATE_RUNNING),
         start_offset_ms: AtomicU64::new(0),
         resolved_duration_ms: AtomicU64::new(0),
+        read_timeout_ms: AtomicU64::new(DEFAULT_READ_STALL_MS),
         complete_from_zero: AtomicBool::new(true),
         is_preview: AtomicBool::new(false),
         sink_writer: Mutex::new(None),
@@ -437,7 +455,8 @@ impl GrowingReader {
             if have >= want {
                 return Ok(have);
             }
-            if started.elapsed() > READ_STALL_LIMIT {
+            let stall_limit = self.live.read_timeout();
+            if started.elapsed() >= stall_limit {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
             }
             let _waiting = WaitingGuard::enter();
@@ -457,10 +476,14 @@ impl GrowingReader {
             if state == STATE_FAILED {
                 return Err(io::Error::other("stream download failed"));
             }
+            let wait_slice = stall_limit
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_millis(80))
+                .max(Duration::from_millis(5));
             let _ = self
                 .live
                 .cv
-                .wait_timeout(guard, Duration::from_millis(80))
+                .wait_timeout(guard, wait_slice)
                 .unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -916,7 +939,13 @@ pub struct AudioCache {
 
 impl AudioCache {
     pub fn new(dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&dir);
+        let proj = directories::ProjectDirs::from("com", "MotlySCL", "MotlySCL");
+        let temp_root = std::env::temp_dir();
+        let dir = crate::config::resolve_writable_cache_dir_with(
+            &dir,
+            proj.as_ref().map(|p| p.cache_dir()),
+            &temp_root,
+        );
         let pinned_dir = pinned_dir_for(&dir);
         let inner = {
             let mut reg = cache_registry().lock().unwrap_or_else(|e| e.into_inner());
@@ -1444,5 +1473,79 @@ mod tests {
             pinned_dir_for(Path::new("/x/cache/audio")),
             PathBuf::from("/x/cache/offline")
         );
+    }
+
+    #[test]
+    fn growing_reader_steady_timeout_survives_jitter_and_caps_dead_stream() {
+        let _guard = WAITING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("stall_cap");
+        let part = dir.join("jitter.part");
+        let guard = register_live(5050, part.clone());
+        assert_eq!(guard.live.read_timeout(), STEADY_READ_STALL_LIMIT);
+
+        let sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
+        sink.on_chunk(b"OggS").unwrap();
+
+        let mut reader = GrowingReader::open(guard.live.clone()).unwrap();
+        let mut head = [0u8; 4];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"OggS");
+
+        // 1. Transient Wi-Fi jitter (~45ms) well below timeout must NOT return Ok(0) prematurely.
+        guard.live.set_read_timeout(Duration::from_millis(500));
+        let writer_sink = Arc::new(sink);
+        let bg_sink = writer_sink.clone();
+        let writer_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(45));
+            bg_sink.on_chunk(b"DATA1234").unwrap();
+        });
+        let mut mid = [0u8; 8];
+        let n = reader.read(&mut mid).unwrap();
+        writer_thread.join().unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(&mid, b"DATA1234");
+
+        // 2. Dead connection exceeding read_timeout unblocks promptly with TimedOut (never 25s).
+        guard.live.set_read_timeout(Duration::from_millis(90));
+        let t0 = Instant::now();
+        let mut next_buf = [0u8; 8];
+        let err = reader.read(&mut next_buf).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
+            "expected prompt ~90ms timeout, got {elapsed:?}"
+        );
+        assert!(!is_stream_waiting());
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_cache_new_falls_back_when_candidate_dir_is_readonly() {
+        let root = temp_dir("ro_fallback");
+        let blocker = root.join("readonly_parent");
+        fs::write(&blocker, b"file_blocks_subdir").unwrap();
+        let unwritable = blocker.join("audio");
+
+        let cache = AudioCache::new(unwritable.clone());
+        assert_ne!(cache.dir, unwritable);
+        assert!(crate::config::probe_dir_writable(&cache.dir));
+
+        let tid = 999_999_881u64;
+        let part = cache.part_path(tid, 1);
+        let final_path = cache.track_path(tid);
+        let guard = register_live(tid, part.clone());
+        let sink = DiskStreamSink::create(part, guard.live.clone()).expect("fallback dir writable");
+        let mut blob = vec![0u8; 12 * 1024];
+        blob[..4].copy_from_slice(b"ID3\x04");
+        sink.on_chunk(&blob).unwrap();
+        guard.complete();
+        sink.finalize_to(&final_path).unwrap();
+        assert!(final_path.exists());
+
+        let _ = fs::remove_file(&final_path);
+        let _ = fs::remove_dir_all(&root);
     }
 }
