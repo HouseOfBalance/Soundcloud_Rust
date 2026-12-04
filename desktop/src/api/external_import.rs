@@ -403,7 +403,7 @@ pub fn parse_external_music_url(input: &str) -> Option<ExternalMusicLink> {
                     break;
                 }
             }
-            let kind = SpotifyKind::from_segment(*segments.get(idx)?)?;
+            let kind = SpotifyKind::from_segment(segments.get(idx)?)?;
             let id = *segments.get(idx + 1)?;
             is_valid_id_token(id, 4, 64).then(|| ExternalMusicLink::Spotify {
                 kind,
@@ -462,7 +462,7 @@ pub fn parse_external_music_url(input: &str) -> Option<ExternalMusicLink> {
                     })
                 }
                 Some("browse") => {
-                    let browse_id = (*segments.get(1)?).trim();
+                    let browse_id = segments.get(1)?.trim();
                     if !is_valid_id_token(browse_id, 6, 128) {
                         return None;
                     }
