@@ -176,6 +176,11 @@ pub struct AppConfig {
     // [ytm-search] Active search source (`YtMusic` official resolver vs raw `SoundCloud`).
     #[serde(default)]
     pub search_source: crate::models::SearchSource,
+    // [native-adblock] Pure-Rust HLS/API ad & promo shield + optional 30s Go+ preview filter.
+    #[serde(default = "default_true")]
+    pub adblock_enabled: bool,
+    #[serde(default)]
+    pub hide_preview_tracks: bool,
 }
 
 impl Default for AppConfig {
@@ -212,6 +217,8 @@ impl Default for AppConfig {
             smart_radio: true, // [smart-radio]
             low_spec: false, // [opt-07]
             search_source: crate::models::SearchSource::default(), // [ytm-search]
+            adblock_enabled: true, // [native-adblock]
+            hide_preview_tracks: false, // [native-adblock]
         }
     }
 }
@@ -411,6 +418,8 @@ impl AppConfig {
         if needs_dpapi_migration {
             let _ = cfg.save_to(path);
         }
+        // [native-adblock]
+        crate::api::adblock::apply_config(cfg.adblock_enabled, cfg.hide_preview_tracks);
         cfg
     }
 
@@ -768,6 +777,42 @@ mod tests {
         cfg.save_to(&path).expect("save_to must succeed");
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded.search_source, crate::models::SearchSource::SoundCloud);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [native-adblock]
+    #[test]
+    fn native_adblock_config_defaults_roundtrips_and_syncs_atomics() {
+        let def = AppConfig::default();
+        assert!(def.adblock_enabled);
+        assert!(!def.hide_preview_tracks);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"volume":0.75}"#).expect("legacy");
+        assert!(legacy.adblock_enabled);
+        assert!(!legacy.hide_preview_tracks);
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "motly_cfg_adblock_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let path = dir.join("config.json");
+
+        let cfg = AppConfig {
+            adblock_enabled: false,
+            hide_preview_tracks: true,
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).expect("save_to must succeed");
+
+        let loaded = AppConfig::load_from(&path);
+        assert!(!loaded.adblock_enabled);
+        assert!(loaded.hide_preview_tracks);
+        assert!(!crate::api::adblock::is_enabled());
+        assert!(crate::api::adblock::hide_previews_enabled());
+
+        crate::api::adblock::apply_config(true, false);
         let _ = fs::remove_dir_all(&dir);
     }
 }

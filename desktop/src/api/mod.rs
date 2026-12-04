@@ -11,6 +11,7 @@ pub mod playlists_edit;
 pub mod lyrics; // [audio]
 pub mod smart_radio; // [smart-radio]
 pub mod ytmusic; // [ytm-search]
+pub mod adblock; // [native-adblock]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

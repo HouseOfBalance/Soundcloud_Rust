@@ -46,9 +46,32 @@ pub(crate) struct RawTrackDto {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct SearchTrackItemDto {
+    pub id: u64,
+    pub urn: Option<String>,
+    pub title: Option<String>,
+    pub duration: Option<u64>,
+    pub full_duration: Option<u64>,
+    pub artwork_url: Option<String>,
+    pub permalink_url: Option<String>,
+    pub track_authorization: Option<String>,
+    pub policy: Option<String>,
+    pub monetization_model: Option<String>,
+    pub access: Option<String>,
+    #[serde(default)]
+    pub user_favorite: bool,
+    pub publisher_metadata: Option<RawPublisherMetaDto>,
+    pub user: Option<RawUserDto>,
+    #[serde(default)]
+    pub promoted_by: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SearchTracksResponse {
     #[serde(default)]
-    collection: Vec<RawTrackDto>,
+    collection: Vec<SearchTrackItemDto>,
     next_href: Option<String>,
 }
 
@@ -152,6 +175,14 @@ pub fn compact_artwork_url(url: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track> {
+    map_raw_track_inner(raw, force_liked, true)
+}
+
+fn map_raw_track_inner(
+    raw: RawTrackDto,
+    force_liked: bool,
+    check_adblock: bool,
+) -> Option<Track> {
     let title = normalize_nfc(raw.title.as_deref()?);
     if title.is_empty() {
         return None;
@@ -198,6 +229,23 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         .or(raw.duration)
         .unwrap_or(0);
 
+    if check_adblock
+        && !force_liked
+        && crate::api::adblock::is_enabled()
+        && crate::api::adblock::is_promoted_or_spam_track(crate::api::adblock::TrackAdCheck {
+            title: &title,
+            artist: &artist,
+            permalink_url: raw.permalink_url.as_deref(),
+            urn: raw.urn.as_deref(),
+            kind: None,
+            duration_ms,
+            has_promoted_by: false,
+            is_search_result: false,
+        })
+    {
+        return None;
+    }
+
     let is_go_plus = matches!(raw.policy.as_deref(), Some("SNIP"))
         || matches!(
             raw.monetization_model.as_deref(),
@@ -222,6 +270,281 @@ pub(crate) fn map_raw_track(raw: RawTrackDto, force_liked: bool) -> Option<Track
         is_go_plus,
         liked: force_liked || raw.user_favorite,
     })
+}
+
+fn tokenize_search_words(text: &str) -> Vec<String> {
+    normalize_nfc(text)
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[inline]
+fn tokens_have_any(tokens: &[String], words: &[&str]) -> bool {
+    tokens.iter().any(|t| words.contains(&t.as_str()))
+}
+
+#[inline]
+fn tokens_have_phrase2(tokens: &[String], first: &str, second: &str) -> bool {
+    tokens.windows(2).any(|w| w[0] == first && w[1] == second)
+}
+
+/// Returns `true` when the user's search query explicitly asks for a derivative / edit
+/// (`cover`, `remix`, `karaoke`, `beat`, `live`, `lofi`, `slowed`, `nightcore`, etc.).
+pub(crate) fn query_requests_derivative(query: &str) -> bool {
+    let q = tokenize_search_words(query);
+    tokens_have_any(
+        &q,
+        &[
+            "cover",
+            "covers",
+            "remix",
+            "remixes",
+            "karaoke",
+            "beat",
+            "beats",
+            "live",
+            "lofi",
+            "slowed",
+            "nightcore",
+            "instrumental",
+            "reverb",
+            "mashup",
+            "bootleg",
+            "acoustic",
+        ],
+    ) || tokens_have_phrase2(&q, "lo", "fi")
+        || tokens_have_phrase2(&q, "nhạc", "sống")
+        || tokens_have_phrase2(&q, "nhac", "song")
+        || tokens_have_phrase2(&q, "sped", "up")
+        || tokens_have_phrase2(&q, "nhạc", "nền")
+        || tokens_have_phrase2(&q, "nhac", "nen")
+}
+
+fn derivative_upload_penalty(title_tokens: &[String], uploader_tokens: &[String]) -> i32 {
+    const HEAVY_WORDS: &[&str] = &[
+        "cover",
+        "covers",
+        "karaoke",
+        "beat",
+        "beats",
+        "instrumental",
+        "remake",
+        "parody",
+    ];
+    const EDIT_WORDS: &[&str] = &[
+        "slowed",
+        "nightcore",
+        "lofi",
+        "reverb",
+        "mashup",
+        "bootleg",
+        "8d",
+        "fanmade",
+    ];
+
+    let has_heavy_phrase = |toks: &[String]| {
+        tokens_have_phrase2(toks, "nhạc", "sống")
+            || tokens_have_phrase2(toks, "nhac", "song")
+            || tokens_have_phrase2(toks, "nhạc", "nền")
+            || tokens_have_phrase2(toks, "nhac", "nen")
+            || tokens_have_phrase2(toks, "backing", "track")
+            || tokens_have_phrase2(toks, "type", "beat")
+            || tokens_have_phrase2(toks, "ai", "cover")
+    };
+
+    let mut penalty = 0i32;
+    if tokens_have_any(title_tokens, HEAVY_WORDS)
+        || tokens_have_any(uploader_tokens, &["karaoke", "covers"])
+        || has_heavy_phrase(title_tokens)
+        || has_heavy_phrase(uploader_tokens)
+    {
+        penalty -= 520;
+    } else if tokens_have_any(title_tokens, EDIT_WORDS)
+        || tokens_have_phrase2(title_tokens, "lo", "fi")
+        || tokens_have_phrase2(title_tokens, "sped", "up")
+        || tokens_have_phrase2(title_tokens, "bass", "boosted")
+    {
+        penalty -= 300;
+    } else if tokens_have_any(title_tokens, &["remix", "live"]) {
+        penalty -= 180;
+    }
+
+    if tokens_have_any(title_tokens, &["preview", "snippet", "teaser"])
+        || tokens_have_phrase2(title_tokens, "30s", "preview")
+    {
+        penalty -= 400;
+    }
+    penalty
+}
+
+struct SearchCandidateMeta {
+    orig_idx: usize,
+    has_publisher_artist: bool,
+    is_preview_only: bool,
+    uploader_tokens: Vec<String>,
+}
+
+fn score_search_candidate(
+    track: &Track,
+    meta: &SearchCandidateMeta,
+    query_tokens: &[String],
+    allow_derivatives: bool,
+) -> i32 {
+    let title_tokens = tokenize_search_words(&track.title);
+    let artist_tokens = tokenize_search_words(&track.artist);
+
+    let mut score = -(meta.orig_idx as i32 * 3);
+
+    if meta.has_publisher_artist {
+        score += 350;
+    }
+
+    if meta.is_preview_only || track.is_go_plus {
+        score -= if allow_derivatives { 260 } else { 460 };
+    } else if (45_000..=900_000).contains(&track.duration_ms) {
+        score += 150;
+    }
+
+    let deriv_pen = if allow_derivatives {
+        0
+    } else {
+        derivative_upload_penalty(&title_tokens, &meta.uploader_tokens)
+    };
+    score += deriv_pen;
+
+    if !query_tokens.is_empty() {
+        let mut matched = 0usize;
+        let mut title_hit = false;
+        for qt in query_tokens {
+            let in_title = title_tokens.iter().any(|t| t == qt);
+            let in_artist = artist_tokens.iter().any(|t| t == qt);
+            if in_title || in_artist {
+                matched += 1;
+            }
+            if in_title {
+                title_hit = true;
+            }
+        }
+        score += ((matched * 220) / query_tokens.len()) as i32;
+        if title_hit && deriv_pen == 0 && !meta.is_preview_only {
+            score += 90;
+        }
+    }
+
+    score
+}
+
+/// Filters SoundCloud search items (dropping promoted/ad/spam stubs and optionally 30s Go+ previews)
+/// and re-ranks official full-duration uploads above covers, karaoke, nhạc sống, beats, and 30s previews.
+pub(crate) fn process_search_tracks_page(
+    query: &str,
+    collection: Vec<SearchTrackItemDto>,
+) -> Vec<Track> {
+    let adblock_on = crate::api::adblock::is_enabled();
+    let hide_previews = crate::api::adblock::hide_previews_enabled();
+    let query_tokens = tokenize_search_words(query);
+    let allow_derivatives = query_requests_derivative(query);
+
+    let mut scored: Vec<(i32, usize, Track)> = Vec::with_capacity(collection.len());
+
+    for (orig_idx, item) in collection.into_iter().enumerate() {
+        let Some(raw_title) = item.title.as_deref() else {
+            continue;
+        };
+        let trimmed_title = raw_title.trim();
+        if trimmed_title.is_empty() {
+            continue;
+        }
+
+        let pub_artist_str = item
+            .publisher_metadata
+            .as_ref()
+            .and_then(|p| p.artist.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_publisher_artist = pub_artist_str.is_some();
+
+        let uploader_raw = item
+            .user
+            .as_ref()
+            .and_then(|u| u.username.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        let effective_artist = pub_artist_str.unwrap_or(uploader_raw);
+        let duration_ms = item
+            .full_duration
+            .filter(|&d| d > 0)
+            .or(item.duration)
+            .unwrap_or(0);
+
+        if adblock_on
+            && crate::api::adblock::is_promoted_or_spam_track(crate::api::adblock::TrackAdCheck {
+                title: trimmed_title,
+                artist: effective_artist,
+                permalink_url: item.permalink_url.as_deref(),
+                urn: item.urn.as_deref(),
+                kind: item.kind.as_deref(),
+                duration_ms,
+                has_promoted_by: item.promoted_by.is_some(),
+                is_search_result: true,
+            })
+        {
+            continue;
+        }
+
+        let access_is_playable = item.access.as_deref() == Some("playable");
+        let is_preview_flag = matches!(item.access.as_deref(), Some("preview" | "blocked"))
+            || matches!(item.policy.as_deref(), Some("SNIP"));
+        let raw_dur = item.duration.unwrap_or(0);
+        let raw_full_dur = item.full_duration.unwrap_or(0);
+        let uploader_tokens = tokenize_search_words(uploader_raw);
+
+        let raw = RawTrackDto {
+            id: item.id,
+            urn: item.urn,
+            title: item.title,
+            duration: item.duration,
+            full_duration: item.full_duration,
+            artwork_url: item.artwork_url,
+            permalink_url: item.permalink_url,
+            track_authorization: item.track_authorization,
+            policy: item.policy,
+            monetization_model: item.monetization_model,
+            access: item.access,
+            user_favorite: item.user_favorite,
+            publisher_metadata: item.publisher_metadata,
+            user: item.user,
+        };
+
+        let Some(track) = map_raw_track_inner(raw, false, false) else {
+            continue;
+        };
+
+        let is_preview_only = is_preview_flag
+            || (track.is_go_plus && !access_is_playable)
+            || ((25_000..=31_000).contains(&raw_dur)
+                && raw_full_dur >= 45_000
+                && !access_is_playable);
+
+        if hide_previews && is_preview_only {
+            continue;
+        }
+
+        let meta = SearchCandidateMeta {
+            orig_idx,
+            has_publisher_artist,
+            is_preview_only,
+            uploader_tokens,
+        };
+        let score = score_search_candidate(&track, &meta, &query_tokens, allow_derivatives);
+        scored.push((score, orig_idx, track));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, track)| track).collect()
 }
 
 pub(crate) fn map_playlists_from_dtos(items: Vec<(RawPlaylistDto, bool)>) -> Vec<Playlist> {
@@ -361,11 +684,7 @@ impl SoundCloudClient {
         );
         let resp: SearchTracksResponse = self.api_request_json(Method::GET, &url).await?;
         let has_more = resp.next_href.is_some();
-        let tracks = resp
-            .collection
-            .into_iter()
-            .filter_map(|raw| map_raw_track(raw, false))
-            .collect();
+        let tracks = process_search_tracks_page(trimmed, resp.collection);
         Ok((tracks, has_more))
     }
 
@@ -595,5 +914,161 @@ mod tests {
 
         assert!(map_raw_track(preview_dto, false).unwrap().is_go_plus);
         assert!(map_raw_track(blocked_dto, false).unwrap().is_go_plus);
+    }
+
+    #[test]
+    fn official_search_ranker_lifts_official_upload_above_covers_karaoke_nhac_song_beats_and_previews() {
+        crate::api::adblock::apply_config(true, false);
+
+        let page_json = r#"{
+            "collection": [
+                {
+                    "id": 101,
+                    "title": "Nơi Này Có Anh (Cover Acoustic)",
+                    "duration": 240000,
+                    "access": "playable",
+                    "user": {"id": 1, "username": "Acoustic Cover Channel"}
+                },
+                {
+                    "id": 102,
+                    "title": "Nơi Này Có Anh - Karaoke Beat Chuẩn",
+                    "duration": 260000,
+                    "access": "playable",
+                    "user": {"id": 2, "username": "Karaoke Việt"}
+                },
+                {
+                    "id": 103,
+                    "title": "Liên Khúc Nhạc Sống Nơi Này Có Anh",
+                    "duration": 250000,
+                    "access": "playable",
+                    "user": {"id": 3, "username": "Nhạc Sống Thôn Quê"}
+                },
+                {
+                    "id": 104,
+                    "title": "Nơi Này Có Anh",
+                    "duration": 30000,
+                    "full_duration": 260000,
+                    "access": "preview",
+                    "policy": "SNIP",
+                    "publisher_metadata": {"artist": "Sơn Tùng M-TP"},
+                    "user": {"id": 4, "username": "Sơn Tùng M-TP"}
+                },
+                {
+                    "id": 105,
+                    "title": "Nơi Này Có Anh",
+                    "duration": 260000,
+                    "full_duration": 260000,
+                    "access": "playable",
+                    "policy": "ALLOW",
+                    "publisher_metadata": {"artist": "Sơn Tùng M-TP"},
+                    "user": {"id": 5, "username": "Sơn Tùng M-TP Official"}
+                }
+            ]
+        }"#;
+
+        let resp: SearchTracksResponse = serde_json::from_str(page_json).expect("search json");
+        let ranked = process_search_tracks_page("Nơi Này Có Anh Sơn Tùng M-TP", resp.collection);
+
+        assert_eq!(ranked.len(), 5);
+        assert_eq!(
+            ranked[0].id, 105,
+            "full-duration official artist upload must rank #1"
+        );
+    }
+
+    #[test]
+    fn search_ranker_respects_explicit_cover_remix_karaoke_lofi_nightcore_queries() {
+        crate::api::adblock::apply_config(true, false);
+
+        for q in [
+            "Nơi Này Có Anh cover",
+            "Blinding Lights remix",
+            "Cắt Đôi Nỗi Sầu karaoke",
+            "chill beat",
+            "acoustic live",
+            "rain lofi",
+            "after dark slowed",
+            "angel with a shotgun nightcore",
+        ] {
+            assert!(
+                query_requests_derivative(q),
+                "query '{q}' must allow derivative results"
+            );
+        }
+
+        // Words containing substrings like "live" in "Oliver" or "beat" in "Beatles" or "cover" in "Undercover" must NOT trigger derivative mode.
+        for clean_q in ["Oliver Tree", "The Beatles", "Stayin Alive", "Undercover"] {
+            assert!(
+                !query_requests_derivative(clean_q),
+                "clean query '{clean_q}' must not falsely trigger derivative mode"
+            );
+        }
+
+        let cover_page: SearchTracksResponse = serde_json::from_str(
+            r#"{
+                "collection": [
+                    {"id": 201, "title": "Nơi Này Có Anh (Cover)", "duration": 230000, "access": "playable", "user": {"username": "Indie Singer"}},
+                    {"id": 202, "title": "Unrelated Track", "duration": 200000, "access": "playable", "user": {"username": "Other"}}
+                ]
+            }"#,
+        )
+        .expect("cover search json");
+        let ranked = process_search_tracks_page("Nơi Này Có Anh cover", cover_page.collection);
+        assert_eq!(ranked[0].id, 201);
+    }
+
+    #[test]
+    fn search_tracks_drops_promoted_ads_spam_and_hides_previews_when_toggled() {
+        crate::api::adblock::apply_config(true, true);
+        let before = crate::api::adblock::blocked_ads_count();
+
+        let page_json = r#"{
+            "collection": [
+                {
+                    "id": 301,
+                    "title": "Sponsored Summer Hit",
+                    "duration": 195000,
+                    "access": "playable",
+                    "promoted_by": {"id": 999, "username": "Brand"}
+                },
+                {
+                    "id": 302,
+                    "title": "[AD] SoundCloud Go+ Promo",
+                    "duration": 30000,
+                    "access": "playable"
+                },
+                {
+                    "id": 303,
+                    "title": "Short Jingle Bumper",
+                    "duration": 12000,
+                    "access": "playable"
+                },
+                {
+                    "id": 304,
+                    "title": "Locked 30s Go+ Snippet",
+                    "duration": 30000,
+                    "full_duration": 215000,
+                    "access": "preview",
+                    "policy": "SNIP"
+                },
+                {
+                    "id": 305,
+                    "title": "Real Full Song",
+                    "duration": 215000,
+                    "access": "playable",
+                    "publisher_metadata": {"artist": "Real Artist"}
+                }
+            ]
+        }"#;
+
+        let resp: SearchTracksResponse = serde_json::from_str(page_json).expect("search json");
+        let tracks = process_search_tracks_page("Real Full Song", resp.collection);
+
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, 305);
+        assert!(crate::api::adblock::blocked_ads_count() >= before + 3);
+
+        // Reset thread-local test flags back to defaults.
+        crate::api::adblock::apply_config(true, false);
     }
 }

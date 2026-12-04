@@ -309,6 +309,13 @@ pub struct Strings {
     pub search_source_sc_tip: &'static str,
     pub search_empty_title_ytm: &'static str,
     pub search_empty_sub_ytm: &'static str,
+    // [native-adblock]
+    pub adblock_card_title: &'static str,
+    pub adblock_card_sub: &'static str,
+    pub adblock_toggle_title: &'static str,
+    pub adblock_toggle_sub: &'static str,
+    pub hide_previews_title: &'static str,
+    pub hide_previews_sub: &'static str,
 }
 
 static ENGLISH_STRINGS: Strings = Strings {
@@ -578,6 +585,13 @@ static ENGLISH_STRINGS: Strings = Strings {
     search_source_sc_tip: "Raw SoundCloud catalog search (remixes, DJ sets & indie uploads)",
     search_empty_title_ytm: "Search Official Songs & Playlists",
     search_empty_sub_ytm: "Finds original artists via YouTube Music — or paste a Spotify / YouTube / SoundCloud link.",
+    // [native-adblock]
+    adblock_card_title: "Native Ad & Promo Shield",
+    adblock_card_sub: "Lock-free pure Native Rust stream & catalog filter — strips HLS ad-pods, tracking beacons, and prioritizes official uploads over covers.",
+    adblock_toggle_title: "Block Audio Ads, HLS Ad-Pods & Promoted Tracks",
+    adblock_toggle_sub: "Strips #EXT-X-CUE-OUT / SCTE-35 / Interstitial HLS ad breaks, ad CDN hosts, and sponsored spam stubs with zero overhead.",
+    hide_previews_title: "Hide 30s Go+ Preview-Only Tracks in Search",
+    hide_previews_sub: "Filters out locked 30-second Go+ snippets from search results so playback never cuts off at 0:30.",
 };
 
 static VIETNAMESE_STRINGS: Strings = Strings {
@@ -847,6 +861,13 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     search_source_sc_tip: "Tìm trực tiếp trên SoundCloud (bản remix, DJ set & nhạc indie)",
     search_empty_title_ytm: "Tìm bài hát & Playlist chính thức",
     search_empty_sub_ytm: "Ưu tiên bản gốc chính chủ từ YouTube Music — hoặc dán link Spotify / YouTube / SoundCloud.",
+    // [native-adblock]
+    adblock_card_title: "Chặn Quảng cáo & Bản nhá hàng 30s",
+    adblock_card_sub: "Bộ lọc luồng phát & tìm kiếm thuần Native Rust không khóa — cắt quảng cáo HLS, chặn tracker và ưu tiên bản gốc chính chủ lên trên nhạc cover.",
+    adblock_toggle_title: "Chặn Quảng cáo Âm thanh, HLS Ad-Pods & Bài tài trợ",
+    adblock_toggle_sub: "Loại bỏ đoạn chèn quảng cáo HLS (#EXT-X-CUE-OUT / SCTE-35), máy chủ quảng cáo và bài rác quảng bá với độ trễ bằng 0.",
+    hide_previews_title: "Ẩn bài nhá hàng 30s (Go+ Preview) khi Tìm kiếm",
+    hide_previews_sub: "Lọc bỏ các bản nghe thử 30 giây bị khóa Go+ khỏi kết quả tìm kiếm để không bị ngắt nhạc giữa chừng ở 0:30.",
 };
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -1211,6 +1232,14 @@ pub fn smart_crossfade_label(lang: Language, secs: f32, smart: bool) -> String {
     }
 }
 
+// [native-adblock]
+pub fn adblock_shield_badge(lang: Language, blocked: u64) -> String {
+    match lang {
+        Language::English => format!("Pure Native Rust · 0 WebView · Blocked: {blocked}"),
+        Language::Vietnamese => format!("Pure Native Rust · 0 WebView · Đã chặn: {blocked}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,5 +1315,20 @@ mod tests {
         assert!(vi.search_placeholder_links.contains("Spotify"));
         assert_ne!(en.search_source_ytm, vi.search_source_ytm);
         assert_ne!(en.search_empty_title_ytm, vi.search_empty_title_ytm);
+    }
+
+    // [native-adblock]
+    #[test]
+    fn native_adblock_strings_and_badge_are_bilingual() {
+        let en = tr(Language::English);
+        let vi = tr(Language::Vietnamese);
+        assert_ne!(en.adblock_card_title, vi.adblock_card_title);
+        assert_ne!(en.adblock_toggle_title, vi.adblock_toggle_title);
+        assert_ne!(en.hide_previews_title, vi.hide_previews_title);
+        assert_eq!(
+            adblock_shield_badge(Language::English, 7),
+            "Pure Native Rust · 0 WebView · Blocked: 7"
+        );
+        assert!(adblock_shield_badge(Language::Vietnamese, 7).contains("Đã chặn: 7"));
     }
 }

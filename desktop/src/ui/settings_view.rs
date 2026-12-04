@@ -632,6 +632,113 @@ fn render_audio_tab(
             });
         },
     );
+
+    // ── [native-adblock] Native Ad & Promo Shield ────────────────────────────
+    crate::api::adblock::apply_config(config.adblock_enabled, config.hide_preview_tracks);
+    section_card(
+        ui,
+        s.adblock_card_title,
+        s.adblock_card_sub,
+        |ui| {
+            let blocked = crate::api::adblock::blocked_ads_count();
+            let badge_text = crate::i18n::adblock_shield_badge(lang, blocked);
+            let badge_fg = if config.adblock_enabled {
+                GREEN_GO
+            } else {
+                TEXT_MUTED
+            };
+            let badge_bg = if config.adblock_enabled {
+                with_alpha(GREEN_GO, 0.14)
+            } else {
+                glass(0.06)
+            };
+            let badge_border = if config.adblock_enabled {
+                with_alpha(GREEN_GO, 0.36)
+            } else {
+                glass(0.14)
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                egui::Frame::NONE
+                    .fill(badge_bg)
+                    .stroke(Stroke::new(1.0_f32, badge_border))
+                    .corner_radius(CornerRadius::same(99))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(badge_text)
+                                .font(semibold(11.5))
+                                .color(badge_fg),
+                        );
+                    });
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 64.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(
+                        egui::RichText::new(s.adblock_toggle_title)
+                            .font(semibold(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.adblock_toggle_sub)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, "native_adblock_sw", &mut config.adblock_enabled, accent) {
+                        crate::api::adblock::apply_config(
+                            config.adblock_enabled,
+                            config.hide_preview_tracks,
+                        );
+                        action.config_changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let text_w = (ui.available_width() - 64.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
+                    ui.label(
+                        egui::RichText::new(s.hide_previews_title)
+                            .font(semibold(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.hide_previews_sub)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(
+                        ui,
+                        "hide_previews_sw",
+                        &mut config.hide_preview_tracks,
+                        accent,
+                    ) {
+                        crate::api::adblock::apply_config(
+                            config.adblock_enabled,
+                            config.hide_preview_tracks,
+                        );
+                        action.config_changed = true;
+                    }
+                });
+            });
+        },
+    );
 }
 
 fn render_equalizer_tab(

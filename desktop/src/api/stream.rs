@@ -338,8 +338,13 @@ pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
         if let Some(start) = line.find("#EXT-X-MAP:URI=\"") {
             let rest = &line[start + 16..];
             if let Some(end) = rest.find('"') {
-                init_url = Some(resolve_url(&rest[..end], &base));
-                init_key = current_key.clone();
+                let resolved_init = resolve_url(&rest[..end], &base);
+                if !(crate::api::adblock::is_enabled()
+                    && crate::api::adblock::is_blocked_ad_url(&resolved_init))
+                {
+                    init_url = Some(resolved_init);
+                    init_key = current_key.clone();
+                }
             }
             continue;
         }
@@ -355,9 +360,17 @@ pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
+        let resolved_seg = resolve_url(line, &base);
+        if crate::api::adblock::is_enabled()
+            && crate::api::adblock::is_blocked_ad_url(&resolved_seg)
+        {
+            let _ = next_dur.take();
+            crate::api::adblock::record_blocked_ads(1);
+            continue;
+        }
         let dur = next_dur.take().unwrap_or(10.0);
         segments.push(HlsSegment {
-            url: resolve_url(line, &base),
+            url: resolved_seg,
             start_secs: elapsed,
             duration_secs: dur,
             key: current_key.clone(),
@@ -597,6 +610,10 @@ async fn stream_progressive_from_offset_inner(
     sink: &dyn StreamSink,
     allow_preview: bool,
 ) -> Result<(f64, bool), String> {
+    if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(url) {
+        crate::api::adblock::record_blocked_ads(1);
+        return Err("Blocked ad/tracker progressive stream URL".to_string());
+    }
     if !allow_preview && is_preview_url(url) {
         return Err("Rejected 30s preview stream URL".to_string());
     }
@@ -683,6 +700,10 @@ async fn stream_progressive_from_offset_inner(
     if !allow_byte_range {
         let resp = send_media_ok(client, url).await?;
         let final_url = resp.url().to_string();
+        if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(&final_url) {
+            crate::api::adblock::record_blocked_ads(1);
+            return Err("Blocked ad/tracker redirect URL".to_string());
+        }
         if !allow_preview && is_preview_url(&final_url) {
             return Err("Rejected 30s preview redirect URL".to_string());
         }
@@ -763,6 +784,10 @@ async fn stream_hls_from_offset_inner(
     sink: &dyn StreamSink,
     allow_preview: bool,
 ) -> Result<(f64, bool, Option<f64>), String> {
+    if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(m3u8_url) {
+        crate::api::adblock::record_blocked_ads(1);
+        return Err("Blocked ad/tracker HLS URL".to_string());
+    }
     if !allow_preview && is_preview_url(m3u8_url) {
         return Err("Rejected 30s preview HLS URL".to_string());
     }
@@ -772,6 +797,11 @@ async fn stream_hls_from_offset_inner(
     let mut m3u8_text = String::from_utf8_lossy(&m3u8_bytes).into_owned();
 
     if let Some(variant_url) = resolve_master_m3u8_variant(&m3u8_text, &playlist_url) {
+        if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(&variant_url)
+        {
+            crate::api::adblock::record_blocked_ads(1);
+            return Err("Blocked ad/tracker HLS variant".to_string());
+        }
         if !allow_preview && is_preview_url(&variant_url) {
             return Err("Rejected 30s preview HLS variant".to_string());
         }
@@ -780,7 +810,12 @@ async fn stream_hls_from_offset_inner(
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
 
-    let playlist = parse_m3u8_timed(&m3u8_text, &playlist_url);
+    let cleaned_m3u8 = if crate::api::adblock::is_enabled() {
+        crate::api::adblock::strip_hls_ad_segments(&m3u8_text)
+    } else {
+        std::borrow::Cow::Borrowed(m3u8_text.as_str())
+    };
+    let playlist = parse_m3u8_timed(&cleaned_m3u8, &playlist_url);
     if playlist.segments.is_empty() {
         return Err("No HLS segments found in playlist".to_string());
     }
@@ -874,8 +909,13 @@ async fn stream_hls_from_offset_inner(
 
     let fill_window = |inflight: &mut Vec<SegmentFetchTask>, next_idx: &mut usize| {
         while *next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
-            let c = sc.media_http.clone();
             let u = playlist.segments[*next_idx].url.clone();
+            if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(&u) {
+                crate::api::adblock::record_blocked_ads(1);
+                *next_idx += 1;
+                continue;
+            }
+            let c = sc.media_http.clone();
             let idx = *next_idx;
             inflight.push((
                 idx,
@@ -1559,5 +1599,34 @@ seg1.m4s
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].preset.as_deref(), Some("mp3_0_0"));
         assert_eq!(ranked[1].preset.as_deref(), Some("aac_160k"));
+    }
+
+    #[test]
+    fn strip_and_parse_m3u8_drops_ad_pods_and_keeps_accurate_segment_timings() {
+        crate::api::adblock::set_enabled(true);
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI=\"https://cf-hls-media.sndcdn.com/init.mp4\"
+#EXT-X-CUE-OUT:15.0
+#EXTINF:15.0,
+https://ads.adswizz.com/preroll.m4s
+#EXT-X-CUE-IN
+#EXTINF:10.0,
+https://cf-hls-media.sndcdn.com/seg0.m4s
+#EXTINF:6.0,
+https://pubads.g.doubleclick.net/gampad/ads/midroll.m4s
+#EXTINF:11.5,
+https://cf-hls-media.sndcdn.com/seg1.m4s
+#EXT-X-ENDLIST
+";
+        let cleaned = crate::api::adblock::strip_hls_ad_segments(m3u8);
+        let pl = parse_m3u8_timed(&cleaned, "https://cf-hls-media.sndcdn.com/playlist.m3u8");
+        assert_eq!(pl.segments.len(), 2);
+        assert_eq!(pl.segments[0].url, "https://cf-hls-media.sndcdn.com/seg0.m4s");
+        assert!((pl.segments[0].start_secs - 0.0).abs() < 1e-6);
+        assert_eq!(pl.segments[1].url, "https://cf-hls-media.sndcdn.com/seg1.m4s");
+        assert!((pl.segments[1].start_secs - 10.0).abs() < 1e-6);
+        assert!((pl.total_duration_secs() - 21.5).abs() < 1e-6);
     }
 }
