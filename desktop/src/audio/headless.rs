@@ -20,8 +20,9 @@ use crate::audio::media_keys::{MediaAction, MediaController};
 use crate::models::{AppEvent, RepeatMode, Track};
 use crate::api::discover::{pick_radio_tracks, RADIO_FETCH_LIMIT}; // [discover]
 use crate::api::smart_radio::{
-    compute_session_median_duration_ms, effective_artist_key, filter_fresh_preserving_spacing,
-    select_radio_seeds, SmartRadioRequest, TasteProfile, DEFAULT_SMART_BATCH_SIZE,
+    collect_excluded_song_signatures, compute_session_median_duration_ms, effective_artist_key,
+    filter_fresh_preserving_spacing, is_cover_or_derivative, select_radio_seeds,
+    SmartRadioRequest, TasteProfile, DEFAULT_SMART_BATCH_SIZE, MAX_EXCLUDED_HISTORY_SIGNATURES,
     RECENT_PLAY_WINDOW_SECS,
 }; // [smart-radio]
 
@@ -254,11 +255,22 @@ impl SharedInner {
                 &self.taste_snapshot,
                 now_unix,
             );
+            let excluded_song_signatures = collect_excluded_song_signatures(
+                &seeds,
+                Some(&seed),
+                self.queue.iter(),
+                self.recent_history
+                    .iter()
+                    .take(MAX_EXCLUDED_HISTORY_SIGNATURES),
+            );
+            let primary_seed_is_derivative = is_cover_or_derivative(&seed.title);
             Some(SmartRadioRequest {
                 seeds,
                 taste: self.taste_snapshot.clone(),
                 existing_queue_ids: existing.clone(),
                 recent_played_ids,
+                excluded_song_signatures,
+                primary_seed_is_derivative,
                 median_duration_ms,
                 last_artist_key: effective_artist_key(&seed),
                 batch_size: DEFAULT_SMART_BATCH_SIZE,
@@ -648,7 +660,7 @@ fn record_tray_listen_locked(
     if ended_naturally || listened_secs >= 20.0 {
         g.recent_history.retain(|t| t.id != track.id);
         g.recent_history.insert(0, track.clone());
-        g.recent_history.truncate(24);
+        g.recent_history.truncate(MAX_EXCLUDED_HISTORY_SIGNATURES);
         g.recent_fingerprint = tracks_fingerprint(&g.recent_history);
     }
     if g.pending_signals.len() < 128 {
@@ -893,5 +905,36 @@ mod tests {
         assert_eq!(drained[0].track.id, 7);
         assert!(!hc.has_pending_signals.load(Ordering::Acquire));
         assert!(hc.take_smart_radio_signals().is_empty());
+    }
+
+    #[test]
+    fn tray_smart_radio_request_collects_excluded_canonical_signatures() {
+        let mut seed = mk_track(50);
+        seed.title = "Đoàn Thúy Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)".to_string();
+        seed.artist = "Đoàn Thúy Trang".to_string();
+
+        let mut hist_track = mk_track(51);
+        hist_track.title = "Sơn Tùng M-TP - Nắng Ấm Xa Dần".to_string();
+        hist_track.artist = "Sơn Tùng M-TP".to_string();
+
+        let mut inner = SharedInner {
+            queue: vec![seed],
+            queue_index: Some(0),
+            autoplay_radio: true,
+            smart_radio: true,
+            repeat: RepeatMode::Off,
+            recent_history: vec![hist_track],
+            ..Default::default()
+        };
+        inner.queue_fingerprint = tracks_fingerprint(&inner.queue);
+
+        let pending = inner.begin_radio_fetch().expect("smart radio fetch");
+        let smart = pending.smart_req.expect("smart_req populated");
+        assert!(!smart.primary_seed_is_derivative);
+        assert!(smart
+            .excluded_song_signatures
+            .contains("tình yêu màu nắng"));
+        assert!(smart.excluded_song_signatures.contains("nắng ấm xa dần"));
+        assert_eq!(smart.seeds[0].artist, "Đoàn Thúy Trang");
     }
 }
