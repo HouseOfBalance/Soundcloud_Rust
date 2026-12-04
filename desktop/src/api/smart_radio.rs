@@ -580,6 +580,21 @@ impl TasteProfile {
         write_atomic(path, &bytes)
     }
 
+    /// Prunes in-memory caps and enqueues off-thread JSON serialization + atomic disk write
+    /// on `motly-persist` (coalesced by `path`).
+    #[allow(dead_code)]
+    pub fn save_background(&mut self, path: &Path, now_unix: u64) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.prune(now_unix);
+        let snapshot = self.clone();
+        let target = path.to_path_buf();
+        crate::library::enqueue_write_deferred(target, move || {
+            snapshot.to_json_bytes(now_unix).ok()
+        });
+    }
+
     /// Clears all learned preferences.
     pub fn clear(&mut self) {
         self.artists.clear();
@@ -1928,6 +1943,14 @@ mod tests {
         // Corrupt JSON gracefully recovers to empty default
         assert_eq!(TasteProfile::from_json_bytes(b"{corrupt").artist_len(), 0);
         assert_eq!(TasteProfile::from_json_bytes(b"{}").track_len(), 0);
+
+        // Background coalesced persistence roundtrips cleanly after flush
+        let bg_path = dir.join("taste_bg.json");
+        taste.save_background(&bg_path, now + 1_000);
+        crate::library::flush_pending_writes();
+        let bg_loaded = TasteProfile::load(&bg_path);
+        assert!(bg_loaded.artist_affinity(888_888, now + 1_000) > 3.0);
+        assert!(bg_loaded.track_score(777_777, now + 1_000) > 3.0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

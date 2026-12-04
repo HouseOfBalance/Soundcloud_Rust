@@ -11,10 +11,18 @@ pub mod session;
 pub mod strings;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::models::{Playlist, Track};
+
+/// Cached `(queue_tracks_sig, stripped_tracks_arc)` reused across periodic session saves.
+pub type CachedSessionQueue = (u64, Arc<Vec<Track>>);
+
+type DeferredWriteFn = Box<dyn FnOnce() -> Option<Vec<u8>> + Send + 'static>;
 
 /// Requests emitted by library widgets (context menus, History page, dialogs, toolbars).
 #[derive(Debug)]
@@ -167,10 +175,12 @@ pub struct LibraryState {
     pub last_recorded_id: Option<u64>,
     pub last_track_id: Option<u64>,
     pub last_pos_secs: f64,
+    pub last_saved_pos: f64,
     pub last_playing: bool,
     pub last_queue_sig: u64,
-    pub session_dirty: bool,
-    pub last_save_at: f64,
+    pub cached_queue: Option<CachedSessionQueue>,
+    pub session_dirty_since: Option<Instant>,
+    pub seek_target_pos: Option<(f64, Instant)>,
     pub last_periodic_at: f64,
     pub pending_resume: Option<(u64, f64)>,
     pub exit_saved: bool,
@@ -187,6 +197,139 @@ impl LibraryState {
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const PERSIST_WORKER_STACK_BYTES: usize = 256 * 1024;
+
+enum PersistJob {
+    Bytes(Vec<u8>),
+    Deferred(DeferredWriteFn),
+}
+
+impl PersistJob {
+    fn resolve(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Deferred(build) => build(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PersistQueue {
+    pending: HashMap<PathBuf, PersistJob>,
+    in_flight: usize,
+    worker_started: bool,
+}
+
+struct PersistHub {
+    mu: Mutex<PersistQueue>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+}
+
+fn persist_hub() -> &'static PersistHub {
+    static HUB: OnceLock<PersistHub> = OnceLock::new();
+    HUB.get_or_init(|| PersistHub {
+        mu: Mutex::new(PersistQueue::default()),
+        work_cv: Condvar::new(),
+        idle_cv: Condvar::new(),
+    })
+}
+
+fn execute_persist_job(path: &Path, job: PersistJob) {
+    if let Ok(Some(bytes)) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.resolve()))
+    {
+        let _ = write_atomic(path, &bytes);
+    }
+}
+
+fn persist_worker_loop(hub: &'static PersistHub) {
+    let mut guard = hub.mu.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        while guard.pending.is_empty() {
+            guard = hub.work_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        let Some(path) = guard.pending.keys().next().cloned() else {
+            continue;
+        };
+        let Some(job) = guard.pending.remove(&path) else {
+            continue;
+        };
+        guard.in_flight += 1;
+        drop(guard);
+
+        execute_persist_job(&path, job);
+
+        guard = hub.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        if guard.pending.is_empty() && guard.in_flight == 0 {
+            hub.idle_cv.notify_all();
+        }
+    }
+}
+
+fn enqueue_persist_job(path: PathBuf, job: PersistJob) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let hub = persist_hub();
+    let mut guard = hub.mu.lock().unwrap_or_else(|e| e.into_inner());
+    guard.pending.insert(path, job);
+    if !guard.worker_started {
+        let spawned = std::thread::Builder::new()
+            .name("motly-persist".to_string())
+            .stack_size(PERSIST_WORKER_STACK_BYTES)
+            .spawn(move || persist_worker_loop(hub))
+            .is_ok();
+        if spawned {
+            guard.worker_started = true;
+        } else {
+            let fallback: Vec<(PathBuf, PersistJob)> = guard.pending.drain().collect();
+            drop(guard);
+            for (p, j) in fallback {
+                execute_persist_job(&p, j);
+            }
+            return;
+        }
+    }
+    hub.work_cv.notify_one();
+}
+
+/// Enqueues pre-serialized `bytes` for coalesced background atomic disk write on `motly-persist`.
+#[allow(dead_code)]
+pub fn enqueue_write_atomic(path: PathBuf, bytes: Vec<u8>) {
+    enqueue_persist_job(path, PersistJob::Bytes(bytes));
+}
+
+/// Enqueues a deferred builder closure so heavy serialization (or DPAPI encryption) and atomic
+/// disk I/O both run off the UI thread on `motly-persist`, coalesced by target `path`.
+pub fn enqueue_write_deferred(
+    path: PathBuf,
+    build: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+) {
+    enqueue_persist_job(path, PersistJob::Deferred(Box::new(build)));
+}
+
+/// Blocks until all queued and in-flight background writes have been committed to disk.
+/// Call on application exit (and in unit tests) so zero state is lost on shutdown.
+pub fn flush_pending_writes() {
+    let hub = persist_hub();
+    let mut guard = hub.mu.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.worker_started {
+        let batch: Vec<(PathBuf, PersistJob)> = guard.pending.drain().collect();
+        drop(guard);
+        for (path, job) in batch {
+            execute_persist_job(&path, job);
+        }
+        return;
+    }
+    if !guard.pending.is_empty() {
+        hub.work_cv.notify_one();
+    }
+    while !guard.pending.is_empty() || guard.in_flight > 0 {
+        guard = hub.idle_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 /// Atomically writes `bytes` to `path` (unique `.tmp` + rename) so crashes never corrupt it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -271,6 +414,60 @@ mod tests {
             private: true,
         };
         assert!(st.dialog.is_open());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalescing_worker_merges_ten_rapid_enqueues_and_flushes_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "motly_lib_coalesce_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let gate_path = dir.join("gate.json");
+        let deferred_path = dir.join("session.json");
+        let atomic_path = dir.join("raw.json");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        // Hold `motly-persist` briefly on a gate job so the 10 rapid enqueues below
+        // deterministically land while the worker is occupied.
+        enqueue_write_deferred(gate_path.clone(), move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            Some(b"gate-ok".to_vec())
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("motly-persist worker must start");
+
+        let build_runs = Arc::new(AtomicUsize::new(0));
+        for i in 0..10 {
+            let runs = Arc::clone(&build_runs);
+            enqueue_write_deferred(deferred_path.clone(), move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Some(format!("deferred-{i}").into_bytes())
+            });
+            enqueue_write_atomic(atomic_path.clone(), format!("raw-{i}").into_bytes());
+        }
+
+        let _ = release_tx.send(());
+        flush_pending_writes();
+
+        assert_eq!(
+            build_runs.load(Ordering::SeqCst),
+            1,
+            "10 rapid deferred writes to the same path must coalesce into 1 build+write"
+        );
+        assert_eq!(std::fs::read(&deferred_path).unwrap(), b"deferred-9");
+        assert_eq!(std::fs::read(&atomic_path).unwrap(), b"raw-9");
+        assert_eq!(std::fs::read(&gate_path).unwrap(), b"gate-ok");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
