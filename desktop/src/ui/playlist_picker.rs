@@ -310,6 +310,15 @@ fn playlist_pick_row(ui: &mut Ui, pl: &Playlist, accent: Color32, lang: Language
     resp.clicked()
 }
 
+/// Clamps modal width (`240..=360px`) and playlist scroll-area height (`96..=260px`)
+/// so dialogs never overflow `440–512px` netbook or DPI-scaled viewports.
+#[inline]
+pub fn compact_modal_metrics(screen_w: f32, screen_h: f32) -> (f32, f32) {
+    let modal_w = (screen_w - 36.0).clamp(240.0, 360.0);
+    let scroll_max_h = (screen_h - 230.0).clamp(96.0, 260.0);
+    (modal_w, scroll_max_h)
+}
+
 /// Renders the active library dialog as a modal. `own` lists the user's own playlists.
 pub fn render_library_dialog(
     ctx: &egui::Context,
@@ -323,13 +332,16 @@ pub fn render_library_dialog(
     }
     let ls = lib_tr(lang);
     let mut out = DialogOutcome::Idle;
+    let screen = ctx.content_rect();
+    let (modal_w, scroll_max_h) = compact_modal_metrics(screen.width(), screen.height());
+    let compact_v = screen.height() < 500.0;
     let frame = egui::Frame::popup(&ctx.style())
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::same(if compact_v { 14 } else { 18 }))
         .corner_radius(CornerRadius::same(14));
     let resp = egui::Modal::new(Id::new("motly_library_dialog"))
         .frame(frame)
         .show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width(modal_w);
             match dialog {
                 LibraryDialog::Closed => {}
                 LibraryDialog::AddToPlaylist {
@@ -347,7 +359,7 @@ pub fn render_library_dialog(
                     } else {
                         ScrollArea::vertical()
                             .id_salt("motly_lib_pick_scroll")
-                            .max_height(260.0)
+                            .max_height(scroll_max_h)
                             .show(ui, |ui| {
                                 for pl in own {
                                     if playlist_pick_row(ui, pl, accent, lang) {
@@ -359,14 +371,14 @@ pub fn render_library_dialog(
                                 }
                             });
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(if compact_v { 8.0 } else { 12.0 });
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(if compact_v { 6.0 } else { 8.0 });
                     ui.label(egui::RichText::new(ls.new_playlist).font(semibold(13.0)).color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     let enter = name_field(ui, new_title, ls.playlist_name_hint);
                     private_row(ui, private, accent, ls.private_playlist);
-                    ui.add_space(12.0);
+                    ui.add_space(if compact_v { 8.0 } else { 12.0 });
                     ui.horizontal(|ui| {
                         let create = pill_button(ui, ls.create_and_add_btn, true, accent).clicked();
                         if (create || enter) && !new_title.trim().is_empty() {
@@ -676,4 +688,28 @@ pub fn render_reorderable_queue_list(
         });
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_modal_metrics_fit_440px_and_512px_screens_without_overflow() {
+        let (w_640, h_440) = compact_modal_metrics(640.0, 440.0);
+        assert_eq!(w_640, 360.0);
+        assert_eq!(h_440, 210.0);
+        assert!(h_440 + 214.0 <= 440.0);
+
+        let (w_narrow, h_tiny) = compact_modal_metrics(300.0, 310.0);
+        assert_eq!(w_narrow, 264.0);
+        assert_eq!(h_tiny, 96.0);
+
+        let (w_min, _) = compact_modal_metrics(250.0, 440.0);
+        assert_eq!(w_min, 240.0);
+
+        let (w_wide, h_tall) = compact_modal_metrics(1280.0, 760.0);
+        assert_eq!(w_wide, 360.0);
+        assert_eq!(h_tall, 260.0);
+    }
 }
