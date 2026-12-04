@@ -661,7 +661,7 @@ fn render_audio_tab(
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::NONE
                     .fill(badge_bg)
-                    .stroke(Stroke::new(1.0, badge_border))
+                    .stroke(Stroke::new(1.0_f32, badge_border))
                     .corner_radius(CornerRadius::same(99))
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {

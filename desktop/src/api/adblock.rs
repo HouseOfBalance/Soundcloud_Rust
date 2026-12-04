@@ -21,9 +21,10 @@ pub static BLOCKED_ADS_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 std::thread_local! {
-    /// Isolates per-thread toggle mutations during parallel `cargo test` execution while
-    /// still exercising the global lock-free atomics.
+    /// Isolates per-thread toggle mutations & counter assertions during parallel `cargo test`
+    /// execution while still exercising the global lock-free atomics.
     static TEST_THREAD_FLAGS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) };
+    static TEST_BLOCKED_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -83,13 +84,24 @@ pub fn apply_config(adblock_enabled: bool, hide_previews: bool) {
 
 #[inline]
 pub fn blocked_ads_count() -> u64 {
-    BLOCKED_ADS_COUNT.load(Ordering::Relaxed)
+    let global = BLOCKED_ADS_COUNT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        let _ = global;
+        TEST_BLOCKED_COUNT.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        global
+    }
 }
 
 #[inline]
 pub fn record_blocked_ads(count: u64) {
     if count > 0 {
         BLOCKED_ADS_COUNT.fetch_add(count, Ordering::Relaxed);
+        #[cfg(test)]
+        TEST_BLOCKED_COUNT.with(|c| c.set(c.get() + count));
     }
 }
 
