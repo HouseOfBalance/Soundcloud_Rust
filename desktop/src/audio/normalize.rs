@@ -120,7 +120,9 @@ impl Leveller {
     /// Processes one interleaved sample.
     #[inline]
     pub fn process(&mut self, x: f32, enabled: bool) -> f32 {
-        if !enabled && !self.active {
+        if enabled {
+            self.active = true;
+        } else if !self.active {
             return x;
         }
         if !x.is_finite() {
@@ -142,7 +144,10 @@ impl Leveller {
             self.limiter = LIMIT_THRESHOLD / mag;
         }
         let out = y * self.limiter;
-        self.limiter += (1.0 - self.limiter) * self.lim_release;
+        if self.limiter < 1.0 {
+            let step = ((1.0 - self.limiter) * self.lim_release).max(1e-6);
+            self.limiter = (self.limiter + step).min(1.0);
+        }
         out.clamp(-1.0, 1.0)
     }
 }
