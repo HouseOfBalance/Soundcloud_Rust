@@ -570,7 +570,8 @@ impl TasteProfile {
         }
     }
 
-    /// Atomically persists `taste.json` via temp-file + rename.
+    /// Atomically persists `taste.json` via temp-file + rename (used by unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_atomic(&mut self, path: &Path, now_unix: u64) -> Result<(), String> {
         if path.as_os_str().is_empty() {
             return Ok(());
