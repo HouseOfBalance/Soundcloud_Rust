@@ -362,7 +362,8 @@ fn render_imported_playlist_detail(
     let s = tr(lang);
     let ls = lib_tr(lang);
     let imp = imp_tr(lang);
-    let brand_col = platform.brand_color();
+    let [r, g, b] = platform.badge_rgb();
+    let brand_col = Color32::from_rgb(r, g, b);
 
     ui.horizontal(|ui| {
         let (br, bresp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());

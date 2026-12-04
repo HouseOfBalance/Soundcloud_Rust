@@ -12,30 +12,36 @@
 //!   even without a SoundCloud account.
 
 use std::collections::HashSet;
-use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use egui::Color32;
 use futures_util::future::join_all;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, ORIGIN, REFERER};
+use reqwest::header::{ACCEPT, REFERER};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::api::discover::Resolved;
-use crate::api::SoundCloudClient;
+use crate::api::ytmusic::{
+    contains_whole_phrase, global_resolve_semaphore, requested_derivative_mask,
+    unified_track_cache_get, unified_track_cache_put, upgrade_ytm_thumbnail_url,
+    CANONICAL_CACHE_CAPACITY, YTM_ORIGIN,
+};
+use crate::api::{
+    read_html_head_bounded, read_response_bytes_capped, SoundCloudClient,
+    MAX_SPOTIFY_EMBED_HTML_BYTES, MAX_SPOTIFY_HEAD_HTML_BYTES,
+};
 use crate::i18n::Language;
 use crate::models::{Playlist, Track};
 
 /// Maximum tracks matched during initial playlist/album import so weak PCs stay snappy.
 pub const MAX_IMPORT_PLAYLIST_TRACKS: usize = 60;
 /// Maximum concurrent SoundCloud search requests during playlist import.
+#[allow(dead_code)]
 pub const MAX_IMPORT_CONCURRENCY: usize = 4;
-/// Bounded LRU cache capacity for `(artist|title|dur_s) -> Track` matches.
-pub const IMPORT_MATCH_CACHE_CAP: usize = 256;
+/// Bounded LRU cache capacity shared via `ytmusic::CANONICAL_CACHE_CAPACITY` (`320`).
+#[allow(dead_code)]
+pub const IMPORT_MATCH_CACHE_CAP: usize = CANONICAL_CACHE_CAPACITY;
 /// Maximum saved imported playlists persisted locally in `imported_playlists.json`.
 pub const MAX_SAVED_IMPORTED_PLAYLISTS: usize = 32;
 
@@ -71,10 +77,10 @@ impl ExternalPlatform {
         }
     }
 
-    pub const fn brand_color(self) -> Color32 {
+    pub const fn badge_rgb(self) -> [u8; 3] {
         match self {
-            Self::Spotify => Color32::from_rgb(29, 185, 84),
-            Self::YouTubeMusic | Self::YouTube => Color32::from_rgb(255, 78, 69),
+            Self::Spotify => [29, 185, 84],
+            Self::YouTubeMusic | Self::YouTube => [255, 78, 69],
         }
     }
 
@@ -542,6 +548,51 @@ struct SpotifyDataDto {
     entity: Option<SpotifyEntityDto>,
 }
 
+fn deserialize_capped_spotify_tracks<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SpotifyTrackItemDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CappedTracksVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CappedTracksVisitor {
+        type Value = Vec<SpotifyTrackItemDto>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Spotify trackList array")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let cap = seq
+                .size_hint()
+                .unwrap_or(16)
+                .min(MAX_IMPORT_PLAYLIST_TRACKS);
+            let mut out = Vec::with_capacity(cap);
+            while out.len() < MAX_IMPORT_PLAYLIST_TRACKS {
+                let Some(item) = seq.next_element::<SpotifyTrackItemDto>()? else {
+                    return Ok(out);
+                };
+                if item
+                    .entity_type
+                    .as_deref()
+                    .is_some_and(|et| !et.is_empty() && !et.eq_ignore_ascii_case("track"))
+                {
+                    continue;
+                }
+                out.push(item);
+            }
+            while (seq.next_element::<serde::de::IgnoredAny>()?).is_some() {}
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(CappedTracksVisitor)
+}
+
 #[derive(Debug, Deserialize)]
 struct SpotifyEntityDto {
     name: Option<String>,
@@ -556,7 +607,11 @@ struct SpotifyEntityDto {
     cover_art: Option<SpotifyCoverArtDto>,
     #[serde(rename = "visualIdentity")]
     visual_identity: Option<SpotifyVisualIdentityDto>,
-    #[serde(default, rename = "trackList")]
+    #[serde(
+        default,
+        rename = "trackList",
+        deserialize_with = "deserialize_capped_spotify_tracks"
+    )]
     track_list: Vec<SpotifyTrackItemDto>,
 }
 
@@ -634,11 +689,15 @@ fn pick_best_spotify_image(entity: &SpotifyEntityDto) -> Option<String> {
             continue;
         };
         let dim = img.width.or(img.height).unwrap_or(300);
-        // Prefer crisp ~300-640px covers over tiny 64px icons while keeping decode RAM tiny.
-        let rank = if (200..=640).contains(&dim) {
-            10_000 + dim
+        // Prefer ~220..=360px covers (e.g. 300x300 = 360 KB RGBA) over 640x640 (1.64 MB RGBA) or tiny 64px icons.
+        let rank = if (220..=360).contains(&dim) {
+            20_000 + dim
+        } else if (160..220).contains(&dim) {
+            12_000 + dim
+        } else if (361..=640).contains(&dim) {
+            15_000 - dim
         } else {
-            dim
+            dim.min(5_000)
         };
         if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
             best = Some((rank, url.to_string()));
@@ -705,8 +764,12 @@ pub fn parse_spotify_embed_json(
         }),
         SpotifyKind::Album | SpotifyKind::Playlist => {
             let creator = artist_line.unwrap_or_else(|| "Spotify".to_string());
-            let mut tracks = Vec::with_capacity(entity.track_list.len());
+            let mut tracks =
+                Vec::with_capacity(entity.track_list.len().min(MAX_IMPORT_PLAYLIST_TRACKS));
             for item in entity.track_list {
+                if tracks.len() >= MAX_IMPORT_PLAYLIST_TRACKS {
+                    break;
+                }
                 if item
                     .entity_type
                     .as_deref()
@@ -906,12 +969,12 @@ fn strip_video_noise_suffixes(raw: &str) -> String {
         "[4k]",
     ];
     loop {
-        let low = cur.to_lowercase();
         let mut trimmed_any = false;
         for tag in noise_tags {
-            if low.ends_with(tag) && cur.len() > tag.len() + 1 {
-                let keep = cur.len() - tag.len();
-                cur.truncate(keep);
+            if cur.len() > tag.len() + 1
+                && cur.as_bytes()[cur.len() - tag.len()..].eq_ignore_ascii_case(tag.as_bytes())
+            {
+                cur.truncate(cur.len() - tag.len());
                 cur = clean_display_text(&cur);
                 trimmed_any = true;
                 break;
@@ -991,7 +1054,7 @@ fn runs_concat(val: &serde_json::Value) -> Option<String> {
 }
 
 fn pick_thumbnail_from_array(arr: &[serde_json::Value]) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
+    let mut best: Option<(u64, &str)> = None;
     for item in arr {
         let Some(url) = item
             .get("url")
@@ -1002,12 +1065,26 @@ fn pick_thumbnail_from_array(arr: &[serde_json::Value]) -> Option<String> {
             continue;
         };
         let w = item.get("width").and_then(serde_json::Value::as_u64).unwrap_or(300);
-        let rank = if (200..=720).contains(&w) { 10_000 + w } else { w };
+        let rank = if (220..=360).contains(&w) {
+            20_000 + w
+        } else if (160..220).contains(&w) {
+            12_000 + w
+        } else if (361..=720).contains(&w) {
+            18_000 - w
+        } else {
+            w.min(5_000)
+        };
         if best.as_ref().is_none_or(|(prev, _)| rank > *prev) {
-            best = Some((rank, url.to_string()));
+            best = Some((rank, url));
         }
     }
-    best.map(|(_, u)| u)
+    best.and_then(|(_, u)| {
+        if u.contains("googleusercontent.com/") {
+            upgrade_ytm_thumbnail_url(u)
+        } else {
+            Some(u.to_string())
+        }
+    })
 }
 
 fn pick_yt_thumbnail(node: &serde_json::Value) -> Option<String> {
@@ -1176,9 +1253,12 @@ pub fn parse_ytm_browse_json(
     let mut item_nodes = Vec::new();
     collect_objects_by_key(v, "musicResponsiveListItemRenderer", &mut item_nodes);
 
-    let mut tracks = Vec::with_capacity(item_nodes.len());
+    let mut tracks = Vec::with_capacity(item_nodes.len().min(MAX_IMPORT_PLAYLIST_TRACKS));
     let mut seen_vids = HashSet::new();
     for item in item_nodes {
+        if tracks.len() >= MAX_IMPORT_PLAYLIST_TRACKS {
+            break;
+        }
         let flex_cols = item
             .get("flexColumns")
             .and_then(serde_json::Value::as_array)
@@ -1313,6 +1393,9 @@ pub fn parse_yt_web_browse_json(
     let mut pvrs = Vec::new();
     collect_objects_by_key(v, "playlistVideoRenderer", &mut pvrs);
     for pvr in pvrs {
+        if tracks.len() >= MAX_IMPORT_PLAYLIST_TRACKS {
+            break;
+        }
         let Some(vid) = pvr
             .get("videoId")
             .and_then(serde_json::Value::as_str)
@@ -1366,6 +1449,9 @@ pub fn parse_yt_web_browse_json(
         let mut lvms = Vec::new();
         collect_objects_by_key(v, "lockupViewModel", &mut lvms);
         for lvm in lvms {
+            if tracks.len() >= MAX_IMPORT_PLAYLIST_TRACKS {
+                break;
+            }
             let ctype = lvm
                 .get("contentType")
                 .and_then(serde_json::Value::as_str)
@@ -1504,26 +1590,43 @@ struct YouTubeOEmbedDto {
     thumbnail_url: Option<String>,
 }
 
-// ── 3. Bounded Anti-Cover Candidate Matcher + 256-Entry LRU Cache ────────────
+// ── 3. Bounded Anti-Cover Candidate Matcher + Unified 320-Entry LRU Cache ────
 
-fn import_match_cache() -> &'static Mutex<lru::LruCache<String, Track>> {
-    static CACHE: OnceLock<Mutex<lru::LruCache<String, Track>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(IMPORT_MATCH_CACHE_CAP).expect("non-zero cap"),
-        ))
-    })
-}
+const HEAVY_DERIVATIVE_TERMS: &[&str] = &[
+    "cover",
+    "karaoke",
+    "nhac song",
+    "organ",
+    "beat",
+    "instrumental",
+    "backing track",
+    "guitar cover",
+    "piano cover",
+    "ai cover",
+    "parody",
+    "ringtone",
+    "nhac chuong",
+    "8d",
+    "1 hour",
+    "full album",
+    "nonstop",
+    "megamix",
+    "mashup",
+];
 
-fn match_cache_key(meta: &ExternalTrackMeta) -> String {
-    let dur_bucket = meta.duration_ms.unwrap_or(0) / 2_000;
-    let src = meta.source_id.as_deref().unwrap_or("");
-    format!(
-        "{src}|{}|{}|{dur_bucket}",
-        fold_search_text(&meta.artist),
-        fold_search_text(&meta.title),
-    )
-}
+const ALT_VERSION_TERMS: &[&str] = &[
+    "sped up",
+    "slowed",
+    "nightcore",
+    "reverb",
+    "bootleg",
+    "remix",
+    "live",
+    "acoustic",
+    "demo",
+    "lofi",
+    "lo fi",
+];
 
 fn significant_tokens(folded: &str) -> Vec<&str> {
     folded
@@ -1538,29 +1641,64 @@ fn significant_tokens(folded: &str) -> Vec<&str> {
         .collect()
 }
 
-fn contains_word_or_phrase(folded_haystack: &str, phrase: &str) -> bool {
-    if phrase.contains(' ') {
-        let padded_h = format!(" {folded_haystack} ");
-        let padded_p = format!(" {phrase} ");
-        padded_h.contains(&padded_p)
-    } else {
-        folded_haystack.split_whitespace().any(|w| w == phrase)
+struct PreparedImportTarget {
+    target_title: String,
+    target_artist: String,
+    artist_title_concat: String,
+    title_artist_concat: String,
+    heavy_allowed_mask: u32,
+    alt_allowed_mask: u16,
+    duration_ms: Option<u64>,
+}
+
+impl PreparedImportTarget {
+    fn new(meta: &ExternalTrackMeta) -> Self {
+        let target_title = fold_search_text(&strip_video_noise_suffixes(&meta.title));
+        let target_artist = fold_search_text(&meta.artist);
+        let artist_title_concat = format!("{target_artist} {target_title}");
+        let title_artist_concat = format!("{target_title} {target_artist}");
+
+        let mut heavy_allowed_mask = 0u32;
+        for (i, &term) in HEAVY_DERIVATIVE_TERMS.iter().enumerate() {
+            if contains_whole_phrase(&target_title, term)
+                || contains_whole_phrase(&target_artist, term)
+            {
+                heavy_allowed_mask |= 1u32 << i;
+            }
+        }
+        let mut alt_allowed_mask = 0u16;
+        for (i, &term) in ALT_VERSION_TERMS.iter().enumerate() {
+            if contains_whole_phrase(&target_title, term) {
+                alt_allowed_mask |= 1u16 << i;
+            }
+        }
+
+        Self {
+            target_title,
+            target_artist,
+            artist_title_concat,
+            title_artist_concat,
+            heavy_allowed_mask,
+            alt_allowed_mask,
+            duration_ms: meta.duration_ms,
+        }
     }
 }
 
-/// Scores a SoundCloud `Track` candidate against an imported `(title, artist, duration_ms)`,
-/// heavily penalizing covers, karaoke, nhạc sống, beats, unrequested remixes/sped-up edits,
-/// and 30s Go+ previews while rewarding `±5s` duration and artist-token alignment.
-pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f32 {
-    let target_title = fold_search_text(&strip_video_noise_suffixes(&meta.title));
-    let target_artist = fold_search_text(&meta.artist);
-    let cand_title = fold_search_text(&strip_video_noise_suffixes(&candidate.title));
-    let cand_artist = fold_search_text(&candidate.artist);
-    let cand_combined = format!("{cand_title} {cand_artist}");
-
-    if target_title.is_empty() || cand_title.is_empty() {
+fn score_import_candidate_prepared(
+    prep: &PreparedImportTarget,
+    target_tokens: &[&str],
+    artist_tokens: &[&str],
+    candidate: &Track,
+) -> f32 {
+    if prep.target_title.is_empty() {
         return -200.0;
     }
+    let cand_title = fold_search_text(&strip_video_noise_suffixes(&candidate.title));
+    if cand_title.is_empty() {
+        return -200.0;
+    }
+    let cand_artist = fold_search_text(&candidate.artist);
 
     let mut score = 0.0_f32;
 
@@ -1569,7 +1707,7 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
     if candidate.is_go_plus || is_30s_snip {
         score -= 120.0;
     }
-    if meta.duration_ms.is_some_and(|d| d >= 60_000)
+    if prep.duration_ms.is_some_and(|d| d >= 60_000)
         && candidate.duration_ms > 0
         && candidate.duration_ms < 35_000
     {
@@ -1577,66 +1715,29 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
     }
 
     // 2. Anti-cover / karaoke / nhạc sống / beat / DJ-set penalties (when not in original title)
-    const HEAVY_DERIVATIVE_TERMS: &[&str] = &[
-        "cover",
-        "karaoke",
-        "nhac song",
-        "organ",
-        "beat",
-        "instrumental",
-        "backing track",
-        "guitar cover",
-        "piano cover",
-        "ai cover",
-        "parody",
-        "ringtone",
-        "nhac chuong",
-        "8d",
-        "1 hour",
-        "full album",
-        "nonstop",
-        "megamix",
-        "mashup",
-    ];
-    for &term in HEAVY_DERIVATIVE_TERMS {
-        if !contains_word_or_phrase(&target_title, term)
-            && !contains_word_or_phrase(&target_artist, term)
-            && contains_word_or_phrase(&cand_combined, term)
+    for (i, &term) in HEAVY_DERIVATIVE_TERMS.iter().enumerate() {
+        if (prep.heavy_allowed_mask & (1u32 << i)) == 0
+            && (contains_whole_phrase(&cand_title, term)
+                || contains_whole_phrase(&cand_artist, term))
         {
             score -= 68.0;
         }
     }
 
-    const ALT_VERSION_TERMS: &[&str] = &[
-        "sped up",
-        "slowed",
-        "nightcore",
-        "reverb",
-        "bootleg",
-        "remix",
-        "live",
-        "acoustic",
-        "demo",
-        "lofi",
-        "lo fi",
-    ];
-    for &term in ALT_VERSION_TERMS {
-        if !contains_word_or_phrase(&target_title, term)
-            && contains_word_or_phrase(&cand_title, term)
-        {
+    for (i, &term) in ALT_VERSION_TERMS.iter().enumerate() {
+        if (prep.alt_allowed_mask & (1u16 << i)) == 0 && contains_whole_phrase(&cand_title, term) {
             score -= 30.0;
         }
     }
 
     // 3. Title token similarity & exact match
-    let target_tokens = significant_tokens(&target_title);
     let cand_title_tokens: HashSet<&str> = cand_title.split_whitespace().collect();
-    if cand_title == target_title
-        || cand_title == format!("{target_artist} {target_title}")
-        || cand_title == format!("{target_title} {target_artist}")
+    if cand_title == prep.target_title
+        || cand_title == prep.artist_title_concat
+        || cand_title == prep.title_artist_concat
     {
         score += 48.0;
-    } else if cand_title.contains(&target_title) {
+    } else if cand_title.contains(&prep.target_title) {
         score += 34.0;
     }
 
@@ -1654,10 +1755,9 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
     }
 
     // 4. Artist token matching (uploader OR embedded `"Artist - Title"` in SoundCloud title)
-    let artist_tokens = significant_tokens(&target_artist);
     if !artist_tokens.is_empty()
         && !matches!(
-            target_artist.as_str(),
+            prep.target_artist.as_str(),
             "spotify" | "youtube" | "youtube music" | "unknown" | "various artists"
         )
     {
@@ -1671,7 +1771,7 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
             .filter(|t| cand_title_tokens.contains(**t))
             .count();
 
-        if cand_artist == target_artist || cand_artist.contains(&target_artist) {
+        if cand_artist == prep.target_artist || cand_artist.contains(&prep.target_artist) {
             score += 30.0;
         } else if uploader_hits > 0 {
             score += (uploader_hits as f32 / artist_tokens.len() as f32) * 24.0;
@@ -1683,7 +1783,7 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
     }
 
     // 5. Duration proximity (`±5s` official studio master match)
-    if let Some(target_ms) = meta.duration_ms.filter(|&d| d > 0 && candidate.duration_ms > 0) {
+    if let Some(target_ms) = prep.duration_ms.filter(|&d| d > 0 && candidate.duration_ms > 0) {
         let diff_ms = candidate.duration_ms.abs_diff(target_ms);
         if diff_ms <= 2_500 {
             score += 34.0;
@@ -1701,6 +1801,17 @@ pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f3
     }
 
     score
+}
+
+/// Scores a SoundCloud `Track` candidate against an imported `(title, artist, duration_ms)`,
+/// heavily penalizing covers, karaoke, nhạc sống, beats, unrequested remixes/sped-up edits,
+/// and 30s Go+ previews while rewarding `±5s` duration and artist-token alignment.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn score_import_candidate(meta: &ExternalTrackMeta, candidate: &Track) -> f32 {
+    let prep = PreparedImportTarget::new(meta);
+    let target_tokens = significant_tokens(&prep.target_title);
+    let artist_tokens = significant_tokens(&prep.target_artist);
+    score_import_candidate_prepared(&prep, &target_tokens, &artist_tokens, candidate)
 }
 
 /// Preserves clean Spotify/YouTube `title`, `artist`, and `artwork_url` on a matched SoundCloud `Track`.
@@ -1729,9 +1840,15 @@ pub fn pick_best_import_candidate(
     meta: &ExternalTrackMeta,
     candidates: Vec<Track>,
 ) -> Option<Track> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let prep = PreparedImportTarget::new(meta);
+    let target_tokens = significant_tokens(&prep.target_title);
+    let artist_tokens = significant_tokens(&prep.target_artist);
     let mut best: Option<(f32, Track)> = None;
     for cand in candidates {
-        let sc = score_import_candidate(meta, &cand);
+        let sc = score_import_candidate_prepared(&prep, &target_tokens, &artist_tokens, &cand);
         if sc <= -35.0 {
             continue;
         }
@@ -1762,7 +1879,7 @@ fn primary_artist_for_query(artist: &str) -> &str {
 
 impl SoundCloudClient {
     /// Extracts a Spotify track, album, or playlist via `open.spotify.com/embed/{kind}/{id}`
-    /// (`__NEXT_DATA__`), with `oembed` + HTML `<meta>` fallback for single tracks.
+    /// (`__NEXT_DATA__`, capped at `<= 1 MB`), with `oembed` + `<head>` (`<= 96 KB`) fallback for single tracks.
     pub async fn fetch_spotify_entity(
         &self,
         kind: SpotifyKind,
@@ -1777,22 +1894,26 @@ impl SoundCloudClient {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
             .header(REFERER, "https://open.spotify.com/")
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(8))
             .send()
             .await;
 
         let mut last_err = String::new();
         match embed_res {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(html) = resp.text().await {
-                    if let Some(json_slice) = extract_spotify_next_data_json(&html) {
-                        match parse_spotify_embed_json(json_slice, kind, id) {
-                            Ok(ent) => return Ok(ent),
-                            Err(e) => last_err = e,
+                match read_response_bytes_capped(resp, MAX_SPOTIFY_EMBED_HTML_BYTES).await {
+                    Ok(bytes) => {
+                        let html = String::from_utf8_lossy(&bytes);
+                        if let Some(json_slice) = extract_spotify_next_data_json(&html) {
+                            match parse_spotify_embed_json(json_slice, kind, id) {
+                                Ok(ent) => return Ok(ent),
+                                Err(e) => last_err = e,
+                            }
+                        } else {
+                            last_err = "Spotify embed page missing __NEXT_DATA__".to_string();
                         }
-                    } else {
-                        last_err = "Spotify embed page missing __NEXT_DATA__".to_string();
                     }
+                    Err(e) => last_err = e,
                 }
             }
             Ok(resp) => {
@@ -1831,12 +1952,12 @@ impl SoundCloudClient {
             self.media_http
                 .get(&oembed_url)
                 .header(ACCEPT, "application/json")
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(6))
                 .send(),
             self.media_http
                 .get(&track_url)
                 .header(ACCEPT, "text/html,application/xhtml+xml")
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(6))
                 .send(),
         );
 
@@ -1844,7 +1965,10 @@ impl SoundCloudClient {
         let mut oembed_thumb: Option<String> = None;
         if let Ok(resp) = oembed_res {
             let ok_dto = if resp.status().is_success() {
-                resp.json::<SpotifyOEmbedDto>().await.ok()
+                read_response_bytes_capped(resp, 64 * 1024)
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<SpotifyOEmbedDto>(&b).ok())
             } else {
                 None
             };
@@ -1855,7 +1979,9 @@ impl SoundCloudClient {
         }
 
         let html = match page_res {
-            Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
+            Ok(resp) if resp.status().is_success() => {
+                read_html_head_bounded(resp, MAX_SPOTIFY_HEAD_HTML_BYTES).await
+            }
             _ => String::new(),
         };
 
@@ -1875,57 +2001,14 @@ impl SoundCloudClient {
         origin: &'static str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let resp = self
-            .media_http
-            .post(endpoint)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .header(ORIGIN, origin)
-            .header(REFERER, format!("{origin}/"))
-            .timeout(Duration::from_secs(12))
-            .json(body)
-            .send()
+        self.post_innertube_slim_json(endpoint, origin, origin == YTM_ORIGIN, body)
             .await
-            .map_err(|e| format!("YouTube network error: {e}"))?;
-        let st = resp.status();
-        if !st.is_success() {
-            return Err(format!("YouTube HTTP {st}"));
-        }
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("YouTube JSON error: {e}"))
     }
 
-    async fn fetch_youtube_single_track(
+    async fn fetch_youtube_oembed_track(
         &self,
-        platform: ExternalPlatform,
         video_id: &str,
-    ) -> Result<ExternalEntity, String> {
-        let ytm_body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20250101.01.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "videoId": video_id
-        });
-        if let Some(track) = self
-            .post_innertube_json(
-                "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
-                "https://music.youtube.com",
-                &ytm_body,
-            )
-            .await
-            .ok()
-            .and_then(|val| parse_ytm_next_track_json(&val, video_id))
-        {
-            return Ok(ExternalEntity::Track { platform, track });
-        }
-
-        // Fallback: YouTube `oembed` JSON
+    ) -> Result<ExternalTrackMeta, String> {
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let oembed_url = format!(
             "https://www.youtube.com/oembed?url={}&format=json",
@@ -1935,16 +2018,15 @@ impl SoundCloudClient {
             .media_http
             .get(&oembed_url)
             .header(ACCEPT, "application/json")
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(5))
             .send()
             .await
             .map_err(|e| format!("YouTube oembed error: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("YouTube video unavailable (HTTP {})", resp.status()));
         }
-        let dto: YouTubeOEmbedDto = resp
-            .json()
-            .await
+        let bytes = read_response_bytes_capped(resp, 64 * 1024).await?;
+        let dto: YouTubeOEmbedDto = serde_json::from_slice(&bytes)
             .map_err(|e| format!("YouTube oembed JSON error: {e}"))?;
         let raw_title = dto
             .title
@@ -1958,16 +2040,57 @@ impl SoundCloudClient {
             .filter(|u| u.starts_with("https://"))
             .or_else(|| Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")));
 
-        Ok(ExternalEntity::Track {
-            platform,
-            track: ExternalTrackMeta {
-                title,
-                artist,
-                duration_ms: None,
-                artwork_url,
-                source_id: Some(video_id.to_string()),
-            },
+        Ok(ExternalTrackMeta {
+            title,
+            artist,
+            duration_ms: None,
+            artwork_url,
+            source_id: Some(video_id.to_string()),
         })
+    }
+
+    async fn fetch_ytm_next_single_track(&self, video_id: &str) -> Option<ExternalTrackMeta> {
+        let ytm_body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20250101.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "videoId": video_id
+        });
+        self.post_innertube_json(
+            "https://music.youtube.com/youtubei/v1/next?prettyPrint=false",
+            YTM_ORIGIN,
+            &ytm_body,
+        )
+        .await
+        .ok()
+        .and_then(|val| parse_ytm_next_track_json(&val, video_id))
+    }
+
+    async fn fetch_youtube_single_track(
+        &self,
+        platform: ExternalPlatform,
+        video_id: &str,
+    ) -> Result<ExternalEntity, String> {
+        if platform == ExternalPlatform::YouTube {
+            if let Ok(track) = self.fetch_youtube_oembed_track(video_id).await {
+                return Ok(ExternalEntity::Track { platform, track });
+            }
+            if let Some(track) = self.fetch_ytm_next_single_track(video_id).await {
+                return Ok(ExternalEntity::Track { platform, track });
+            }
+            return Err("YouTube video unavailable".to_string());
+        }
+
+        if let Some(track) = self.fetch_ytm_next_single_track(video_id).await {
+            return Ok(ExternalEntity::Track { platform, track });
+        }
+        let track = self.fetch_youtube_oembed_track(video_id).await?;
+        Ok(ExternalEntity::Track { platform, track })
     }
 
     /// Extracts a YouTube or YouTube Music playlist, album, or single track without API keys.
@@ -1994,7 +2117,7 @@ impl SoundCloudClient {
                 let val = self
                     .post_innertube_json(
                         "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                        "https://music.youtube.com",
+                        YTM_ORIGIN,
                         &body,
                     )
                     .await?;
@@ -2009,7 +2132,6 @@ impl SoundCloudClient {
                 let clean_id = clean_yt_list_id(list_id);
                 let browse_id = format!("VL{clean_id}");
 
-                // 1. Primary: YouTube Music `WEB_REMIX` InnerTube browse
                 let ytm_body = serde_json::json!({
                     "context": {
                         "client": {
@@ -2021,20 +2143,6 @@ impl SoundCloudClient {
                     },
                     "browseId": browse_id
                 });
-                if let Some(col) = self
-                    .post_innertube_json(
-                        "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                        "https://music.youtube.com",
-                        &ytm_body,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|val| parse_ytm_browse_json(&val, *platform, &clean_id, false))
-                {
-                    return Ok(col);
-                }
-
-                // 2. Fallback: standard YouTube `WEB` InnerTube browse for regular non-music playlists
                 let yt_body = serde_json::json!({
                     "context": {
                         "client": {
@@ -2046,17 +2154,58 @@ impl SoundCloudClient {
                     },
                     "browseId": browse_id
                 });
-                if let Some(col) = self
-                    .post_innertube_json(
-                        "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                        "https://www.youtube.com",
-                        &yt_body,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|val| parse_yt_web_browse_json(&val, *platform, &clean_id))
-                {
-                    return Ok(col);
+
+                if *platform == ExternalPlatform::YouTube {
+                    // Try `www.youtube.com` first for regular YouTube playlists so blocked YTM never stalls
+                    if let Some(col) = self
+                        .post_innertube_json(
+                            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            "https://www.youtube.com",
+                            &yt_body,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|val| parse_yt_web_browse_json(&val, *platform, &clean_id))
+                    {
+                        return Ok(col);
+                    }
+                    if let Some(col) = self
+                        .post_innertube_json(
+                            "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            YTM_ORIGIN,
+                            &ytm_body,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|val| parse_ytm_browse_json(&val, *platform, &clean_id, false))
+                    {
+                        return Ok(col);
+                    }
+                } else {
+                    if let Some(col) = self
+                        .post_innertube_json(
+                            "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            YTM_ORIGIN,
+                            &ytm_body,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|val| parse_ytm_browse_json(&val, *platform, &clean_id, false))
+                    {
+                        return Ok(col);
+                    }
+                    if let Some(col) = self
+                        .post_innertube_json(
+                            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+                            "https://www.youtube.com",
+                            &yt_body,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|val| parse_yt_web_browse_json(&val, *platform, &clean_id))
+                    {
+                        return Ok(col);
+                    }
                 }
 
                 // 3. If URL was `watch?v={vid}&list={private_or_invalid}`, gracefully import the single video
@@ -2071,19 +2220,19 @@ impl SoundCloudClient {
     }
 
     /// Resolves a single `ExternalTrackMeta` to its best full-duration SoundCloud `Track`,
-    /// checking the 256-entry `LruCache` first.
+    /// checking the shared 320-entry canonical `LruCache` first.
     pub async fn match_external_track(&self, meta: &ExternalTrackMeta) -> Option<Track> {
-        let key = match_cache_key(meta);
-        if let Some(cached) = import_match_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
-        {
+        let clean_title = strip_video_noise_suffixes(&meta.title);
+        let deriv_mask = requested_derivative_mask(&clean_title);
+        if let Some(cached) = unified_track_cache_get(
+            meta.source_id.as_deref(),
+            &clean_title,
+            &meta.artist,
+            deriv_mask,
+        ) {
             return Some(apply_external_metadata(cached, meta));
         }
 
-        let clean_title = strip_video_noise_suffixes(&meta.title);
         let artist_q = primary_artist_for_query(&meta.artist);
         let primary_query = if artist_q.is_empty() {
             clean_title.clone()
@@ -2105,16 +2254,19 @@ impl SoundCloudClient {
         }
 
         if let Some(ref found) = matched {
-            import_match_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(key, found.clone());
+            unified_track_cache_put(
+                meta.source_id.as_deref(),
+                &clean_title,
+                &meta.artist,
+                deriv_mask,
+                found.clone(),
+            );
         }
         matched
     }
 
     /// Extracts an external Spotify / YouTube link and matches its track(s) on SoundCloud
-    /// (`MAX_IMPORT_CONCURRENCY = 4`, capped at `MAX_IMPORT_PLAYLIST_TRACKS = 60`).
+    /// (`MAX_IMPORT_CONCURRENCY = 4` via `global_resolve_semaphore()`, capped at `60` tracks).
     pub async fn resolve_external_music_link(
         &self,
         link: &ExternalMusicLink,
@@ -2126,14 +2278,29 @@ impl SoundCloudClient {
 
         match entity {
             ExternalEntity::Track { platform, track } => {
-                let resolved_track = self.match_external_track(&track).await.ok_or_else(|| {
-                    format!(
-                        "No playable stream found for {} track '{} - {}'",
-                        platform.display_name(),
-                        track.artist,
-                        track.title
-                    )
-                })?;
+                let clean_title = strip_video_noise_suffixes(&track.title);
+                let deriv_mask = requested_derivative_mask(&clean_title);
+                let resolved_track = if let Some(cached) = unified_track_cache_get(
+                    track.source_id.as_deref(),
+                    &clean_title,
+                    &track.artist,
+                    deriv_mask,
+                ) {
+                    apply_external_metadata(cached, &track)
+                } else {
+                    let _permit = global_resolve_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| "Resolver semaphore closed".to_string())?;
+                    self.match_external_track(&track).await.ok_or_else(|| {
+                        format!(
+                            "No playable stream found for {} track '{} - {}'",
+                            platform.display_name(),
+                            track.artist,
+                            track.title
+                        )
+                    })?
+                };
                 Ok(Resolved::Track(Box::new(resolved_track)))
             }
             ExternalEntity::Collection {
@@ -2145,16 +2312,23 @@ impl SoundCloudClient {
                 artwork_url,
                 tracks,
             } => {
-                let sem = Semaphore::new(MAX_IMPORT_CONCURRENCY);
+                let sem = global_resolve_semaphore();
                 let futs = tracks
                     .into_iter()
                     .take(MAX_IMPORT_PLAYLIST_TRACKS)
-                    .map(|meta| {
-                        let sem_ref = &sem;
-                        async move {
-                            let _permit = sem_ref.acquire().await.ok()?;
-                            self.match_external_track(&meta).await
+                    .map(|meta| async move {
+                        let clean_title = strip_video_noise_suffixes(&meta.title);
+                        let deriv_mask = requested_derivative_mask(&clean_title);
+                        if let Some(cached) = unified_track_cache_get(
+                            meta.source_id.as_deref(),
+                            &clean_title,
+                            &meta.artist,
+                            deriv_mask,
+                        ) {
+                            return Some(apply_external_metadata(cached, &meta));
                         }
+                        let _permit = sem.acquire().await.ok()?;
+                        self.match_external_track(&meta).await
                     });
                 let results = join_all(futs).await;
                 let mut seen_ids = HashSet::new();
@@ -2990,5 +3164,85 @@ mod tests {
         assert_eq!(loaded[0].tracks.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kelvin_k_and_multibyte_utf8_suffix_stripping_never_panics() {
+        // U+212A KELVIN SIGN ('K') is 3 bytes in UTF-8 whose `.to_lowercase()` is 1-byte 'k',
+        // and U+0130 ('İ') / U+023A ('Ⱥ') change UTF-8 byte length across case mappings.
+        let kelvin_input = "Tình Yêu [4\u{212A}]";
+        let stripped_kelvin = strip_video_noise_suffixes(kelvin_input);
+        assert_eq!(stripped_kelvin, "Tình Yêu");
+
+        let kelvin_with_mv = "Tình Yêu [4\u{212A}] (Official Music Video)";
+        assert_eq!(strip_video_noise_suffixes(kelvin_with_mv), "Tình Yêu");
+
+        // Multi-byte characters preserved in NFC whose lowercase byte-length differs must NEVER panic!
+        let dotted_i = "Tình Yêu [\u{0130}4k]";
+        assert_eq!(strip_video_noise_suffixes(dotted_i), "Tình Yêu [\u{0130}4k]");
+
+        let stroke_a = "Tình Yêu [\u{023A}4k] (Official Video)";
+        assert_eq!(strip_video_noise_suffixes(stroke_a), "Tình Yêu [\u{023A}4k]");
+    }
+
+    #[test]
+    fn spotify_embed_caps_track_list_at_60_prefers_300px_cover_and_decouples_badge_rgb() {
+        assert_eq!(ExternalPlatform::Spotify.badge_rgb(), [29, 185, 84]);
+        assert_eq!(ExternalPlatform::YouTubeMusic.badge_rgb(), [255, 78, 69]);
+        assert_eq!(ExternalPlatform::YouTube.badge_rgb(), [255, 78, 69]);
+
+        let mut items = Vec::with_capacity(95);
+        for i in 0..95 {
+            items.push(serde_json::json!({
+                "uri": format!("spotify:track:trk{i}"),
+                "title": format!("Song {i}"),
+                "subtitle": "Artist",
+                "duration": 180_000,
+                "entityType": "track"
+            }));
+        }
+        let payload = serde_json::json!({
+            "props": {
+                "pageProps": {
+                    "state": {
+                        "data": {
+                            "entity": {
+                                "title": "Mega Playlist",
+                                "subtitle": "Spotify",
+                                "coverArt": {
+                                    "sources": [
+                                        {"url": "https://i.scdn.co/image/small64", "width": 64, "height": 64},
+                                        {"url": "https://i.scdn.co/image/mid300", "width": 300, "height": 300},
+                                        {"url": "https://i.scdn.co/image/large640", "width": 640, "height": 640}
+                                    ]
+                                },
+                                "trackList": items
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_spotify_embed_json(
+            &payload.to_string(),
+            SpotifyKind::Playlist,
+            "mega123",
+        )
+        .expect("capped playlist");
+        match parsed {
+            ExternalEntity::Collection {
+                artwork_url,
+                tracks,
+                ..
+            } => {
+                assert_eq!(tracks.len(), MAX_IMPORT_PLAYLIST_TRACKS);
+                assert_eq!(
+                    artwork_url.as_deref(),
+                    Some("https://i.scdn.co/image/mid300"),
+                    "must prefer 300x300 over 640x640 to avoid 1.6 MB RGBA decode"
+                );
+            }
+            other => panic!("expected collection, got {other:?}"),
+        }
     }
 }

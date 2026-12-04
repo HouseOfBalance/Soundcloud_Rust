@@ -10,7 +10,11 @@ use crate::models::{Playlist, Track};
 /// Normalizes text to Unicode NFC so Vietnamese combining diacritics render
 /// cleanly on precomposed glyphs in `egui` without drifting off base letters.
 pub fn normalize_nfc(raw: &str) -> String {
-    raw.trim().nfc().collect()
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() || unicode_normalization::is_nfc(trimmed) {
+        return trimmed.to_string();
+    }
+    trimmed.nfc().collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -803,6 +807,9 @@ impl SoundCloudClient {
     /// Loads a playlist and batch-hydrates SoundCloud stub tracks (`/tracks?ids=...`)
     /// because api-v2 only includes full metadata for the first ~5 tracks.
     pub async fn fetch_playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, String> {
+        if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
+            return self.fetch_ytm_playlist_tracks_by_id(playlist_id, "en").await;
+        }
         let url = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full&access=playable,preview,blocked");
         let raw: RawPlaylistDto = self.api_request_json(Method::GET, &url).await?;
 

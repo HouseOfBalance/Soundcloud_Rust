@@ -441,6 +441,75 @@ pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
     format!("{url}{sep}client_id={client_id}")
 }
 
+/// Hard byte ceiling (`2.5 MB`) for YouTube / YT Music InnerTube JSON responses.
+pub const MAX_INNERTUBE_JSON_BYTES: usize = (5 * 1024 * 1024) / 2;
+/// Hard byte ceiling (`1 MB`) for Spotify embed HTML responses.
+pub const MAX_SPOTIFY_EMBED_HTML_BYTES: usize = 1024 * 1024;
+/// Hard byte ceiling (`96 KB`) when streaming `<head>` metadata on Spotify single-track fallback.
+pub const MAX_SPOTIFY_HEAD_HTML_BYTES: usize = 96 * 1024;
+
+#[inline]
+pub(crate) fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Streams an HTTP response body into a bounded `Vec<u8>`, aborting immediately if `Content-Length`
+/// or streamed chunks exceed `max_bytes`.
+pub async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length().filter(|&len| len > max_bytes as u64) {
+        return Err(format!(
+            "Response body exceeds {max_bytes} bytes ({len} bytes)"
+        ));
+    }
+    let init_cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(16 * 1024)
+        .min(256 * 1024);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Body read error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response body exceeded {max_bytes}-byte cap"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Streams at most `max_bytes` of an HTML response and stops immediately once `</head>` is seen.
+pub async fn read_html_head_bounded(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(16 * 1024);
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        let search_from = buf.len().saturating_sub(7);
+        buf.extend_from_slice(&chunk[..take]);
+        if let Some(end_rel) = find_ascii_case_insensitive(&buf[search_from..], b"</head>") {
+            buf.truncate(search_from + end_rel + 7);
+            break;
+        }
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {

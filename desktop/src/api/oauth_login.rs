@@ -97,7 +97,10 @@ pub async fn run_browser_oauth_flow(
         return;
     };
 
-    let _ = webbrowser::open(&login.url);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = webbrowser::open(&login.url);
+    }
     let _ = event_tx.send(AppEvent::OAuthLoginUrlReady {
         auth_url: login.url,
         api_host: active_host.to_string(),

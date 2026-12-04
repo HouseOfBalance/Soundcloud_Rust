@@ -25,15 +25,19 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
 use lru::LruCache;
-use reqwest::header::{CONTENT_TYPE, ORIGIN, REFERER};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::api::ytmusic::{
+    global_resolve_semaphore, is_ytm_in_backoff, requested_derivative_mask, trip_ytm_backoff,
+    unified_canonical_cache_key, unified_track_cache_get, unified_track_cache_put,
+    CANONICAL_CACHE_CAPACITY, DERIVATIVE_MASK_ANY, YTM_ORIGIN,
+};
 use crate::api::SoundCloudClient;
 use crate::i18n::Language;
 use crate::library::history::History;
@@ -63,22 +67,26 @@ pub const COVER_DERIVATIVE_PENALTY: f32 = -4.5;
 pub const MAX_EXCLUDED_HISTORY_SIGNATURES: usize = 25;
 
 /// Crisp HTTP timeout for YouTube Music InnerTube Automix requests so offline mode never stalls.
-pub const YTM_AUTOMIX_TIMEOUT_SECS: u64 = 6;
+pub const YTM_AUTOMIX_TIMEOUT_SECS: u64 = 5;
+/// Hard outer wall-clock ceiling (`4.5s`) for the entire Smart Radio YT Music Automix pipeline.
+pub const YTM_AUTOMIX_OUTER_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// Maximum diverse YouTube Music Automix recommendations parsed per radio seed.
 pub const YTM_AUTOMIX_PARSE_LIMIT: usize = 12;
 /// Maximum distinct official Automix songs resolved to playable SoundCloud `Track`s per refill.
 pub const YTM_AUTOMIX_RESOLVE_LIMIT: usize = 8;
 /// Bounded concurrency when resolving Automix songs on SoundCloud.
+#[allow(dead_code)]
 pub const YTM_RESOLVE_CONCURRENCY: usize = 4;
-/// Capacity of the in-memory `LruCache<String, Track>` for resolved Automix -> SoundCloud tracks.
-pub const YTM_RESOLVE_CACHE_CAP: usize = 256;
+/// Capacity of the shared `LruCache<String, Track>` (`ytmusic::CANONICAL_CACHE_CAPACITY` = `320`).
+#[allow(dead_code)]
+pub const YTM_RESOLVE_CACHE_CAP: usize = CANONICAL_CACHE_CAPACITY;
 /// Capacity of the in-memory `LruCache` caching raw Automix tracklists by canonical seed key.
-const YTM_SEED_LIST_CACHE_CAP: usize = 64;
+const YTM_SEED_LIST_CACHE_CAP: usize = 32;
+/// Maximum raw Automix panel items retained per seed to keep per-seed Vec memory slim.
+const MAX_RAW_YTM_PANEL_ITEMS: usize = 24;
 
 const YTM_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
-const YTM_ORIGIN: &str = "https://music.youtube.com";
-const YTM_REFERER: &str = "https://music.youtube.com/";
 const YTM_CLIENT_NAME: &str = "WEB_REMIX";
 const YTM_CLIENT_VERSION: &str = "1.20250101.01.00";
 
@@ -399,7 +407,7 @@ fn strip_raw_brackets_simple(raw: &str) -> String {
     out
 }
 
-fn extract_artist_collaborators(artist: &str) -> Vec<String> {
+pub(crate) fn extract_artist_collaborators(artist: &str) -> Vec<String> {
     let clean = strip_raw_brackets_simple(artist);
     if clean.trim().is_empty() || clean.trim().eq_ignore_ascii_case("unknown artist") {
         return Vec::new();
@@ -1211,7 +1219,7 @@ impl TasteProfile {
             profile.tracks.insert(t.track_id, t);
         }
         for mut tk in persisted.tokens {
-            if tk.token.is_empty() || tk.token.len() > 24 {
+            if tk.token.is_empty() || tk.token.len() > 64 || tk.token.chars().count() > 16 {
                 continue;
             }
             tk.weight = round2(tk.weight.clamp(MIN_TOKEN_WEIGHT, MAX_TOKEN_WEIGHT));
@@ -1996,7 +2004,12 @@ impl SmartRadioRequest {
         taste: &TasteProfile,
         now_unix: u64,
     ) -> Self {
-        let hist_tracks: Vec<Track> = history.entries.iter().map(|e| e.track.clone()).collect();
+        let hist_tracks: Vec<Track> = history
+            .entries
+            .iter()
+            .take(30)
+            .map(|e| e.track.clone())
+            .collect();
         let seeds = select_radio_seeds(primary, &hist_tracks, likes, fallback_pool, taste, now_unix);
         let existing_queue_ids: HashSet<u64> = queue.iter().map(|t| t.id).collect();
         let recent_played_ids: HashSet<u64> = history
@@ -2534,17 +2547,8 @@ pub struct YtmAutomixTrack {
     pub duration_ms: u64,
 }
 
-static YTM_SC_TRACK_CACHE: OnceLock<Mutex<LruCache<String, Track>>> = OnceLock::new();
 static YTM_SEED_LIST_CACHE: OnceLock<Mutex<LruCache<String, Vec<YtmAutomixTrack>>>> =
     OnceLock::new();
-
-fn ytm_sc_track_cache() -> &'static Mutex<LruCache<String, Track>> {
-    YTM_SC_TRACK_CACHE.get_or_init(|| {
-        Mutex::new(LruCache::new(
-            NonZeroUsize::new(YTM_RESOLVE_CACHE_CAP).expect("non-zero YTM_RESOLVE_CACHE_CAP"),
-        ))
-    })
-}
 
 fn ytm_seed_list_cache() -> &'static Mutex<LruCache<String, Vec<YtmAutomixTrack>>> {
     YTM_SEED_LIST_CACHE.get_or_init(|| {
@@ -2554,29 +2558,42 @@ fn ytm_seed_list_cache() -> &'static Mutex<LruCache<String, Vec<YtmAutomixTrack>
     })
 }
 
+#[inline]
+fn automix_derivative_mask(title: &str, allow_derivative: bool) -> u16 {
+    if !allow_derivative {
+        0
+    } else {
+        let m = requested_derivative_mask(title);
+        if m != 0 {
+            m
+        } else {
+            DERIVATIVE_MASK_ANY
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ytm_resolve_cache_key(title: &str, artist: &str, allow_derivative: bool) -> String {
-    let sig = canonical_song_signature(title, artist);
-    let primary_artist = extract_artist_collaborators(artist)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let mode = if allow_derivative { 'd' } else { 'o' };
-    format!("{mode}:{sig}|{primary_artist}")
+    unified_canonical_cache_key(title, artist, automix_derivative_mask(title, allow_derivative))
 }
 
-pub(crate) fn get_cached_automix_track(key: &str) -> Option<Track> {
-    ytm_sc_track_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned()
+pub(crate) fn get_cached_automix_item(
+    item: &YtmAutomixTrack,
+    allow_derivative: bool,
+) -> Option<Track> {
+    let mask = automix_derivative_mask(&item.title, allow_derivative);
+    let vid = (!item.video_id.trim().is_empty()).then_some(item.video_id.trim());
+    unified_track_cache_get(vid, &item.title, &item.artist, mask)
 }
 
-pub(crate) fn put_cached_automix_track(key: String, track: Track) {
-    ytm_sc_track_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(key, track);
+pub(crate) fn put_cached_automix_item(
+    item: &YtmAutomixTrack,
+    allow_derivative: bool,
+    track: Track,
+) {
+    let mask = automix_derivative_mask(&item.title, allow_derivative);
+    let vid = (!item.video_id.trim().is_empty()).then_some(item.video_id.trim());
+    unified_track_cache_put(vid, &item.title, &item.artist, mask, track);
 }
 
 fn is_valid_yt_video_id(id: &str) -> bool {
@@ -2826,9 +2843,12 @@ fn extract_raw_ytm_panel_items(root: &serde_json::Value) -> Vec<YtmAutomixTrack>
     let Some(items) = find_playlist_panel_contents(root) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(items.len().min(36));
+    let mut out = Vec::with_capacity(items.len().min(MAX_RAW_YTM_PANEL_ITEMS));
     let mut seen_vids = HashSet::new();
-    for entry in items.iter().take(40) {
+    for entry in items.iter().take(36) {
+        if out.len() >= MAX_RAW_YTM_PANEL_ITEMS {
+            break;
+        }
         let renderer = entry.get("playlistPanelVideoRenderer").or_else(|| {
             entry.pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer")
         });
@@ -3081,23 +3101,8 @@ impl SoundCloudClient {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let resp = self
-            .http
-            .post(url)
-            .header(ORIGIN, YTM_ORIGIN)
-            .header(REFERER, YTM_REFERER)
-            .header(CONTENT_TYPE, "application/json")
-            .timeout(Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS))
-            .json(body)
-            .send()
+        self.post_innertube_slim_json(url, YTM_ORIGIN, true, body)
             .await
-            .map_err(|e| format!("YTM network error: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("YTM HTTP {}", resp.status()));
-        }
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("YTM JSON error: {e}"))
     }
 
     async fn fetch_ytm_automix_raw(
@@ -3125,6 +3130,10 @@ impl SoundCloudClient {
             return Some(cached);
         }
 
+        if is_ytm_in_backoff() {
+            return None;
+        }
+
         let query = build_ytm_anchor_query(anchor_title, anchor_artist);
         if query.is_empty() {
             return None;
@@ -3143,8 +3152,8 @@ impl SoundCloudClient {
             "query": query,
         });
 
-        let timeout_budget = Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS);
-        let raw_items = tokio::time::timeout(timeout_budget, async {
+        let timeout_budget = Duration::from_millis(4_100);
+        let raw_items = match tokio::time::timeout(timeout_budget, async {
             let search_json = self.post_automix_innertube(YTM_SEARCH_URL, &search_body).await?;
             let video_id =
                 parse_ytm_search_seed_video_id(&search_json, anchor_sig, allow_derivative)
@@ -3159,8 +3168,14 @@ impl SoundCloudClient {
             Ok::<Vec<YtmAutomixTrack>, String>(extract_raw_ytm_panel_items(&next_json))
         })
         .await
-        .ok()?
-        .ok()?;
+        {
+            Ok(Ok(items)) => items,
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                trip_ytm_backoff();
+                return None;
+            }
+        };
 
         if !raw_items.is_empty() {
             ytm_seed_list_cache()
@@ -3176,8 +3191,7 @@ impl SoundCloudClient {
         item: &YtmAutomixTrack,
         allow_derivative: bool,
     ) -> Option<Track> {
-        let cache_key = ytm_resolve_cache_key(&item.title, &item.artist, allow_derivative);
-        if let Some(hit) = get_cached_automix_track(&cache_key) {
+        if let Some(hit) = get_cached_automix_item(item, allow_derivative) {
             return Some(hit);
         }
         let query = build_sc_resolve_query(item);
@@ -3192,11 +3206,23 @@ impl SoundCloudClient {
         .ok()?
         .ok()?;
         let matched = pick_best_soundcloud_match(&results, item, allow_derivative)?;
-        put_cached_automix_track(cache_key, matched.clone());
+        put_cached_automix_item(item, allow_derivative, matched.clone());
         Some(matched)
     }
 
     async fn fetch_ytm_automix_soundcloud_tracks(&self, req: &SmartRadioRequest) -> Vec<Track> {
+        tokio::time::timeout(
+            YTM_AUTOMIX_OUTER_TIMEOUT,
+            self.fetch_ytm_automix_soundcloud_tracks_inner(req),
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn fetch_ytm_automix_soundcloud_tracks_inner(
+        &self,
+        req: &SmartRadioRequest,
+    ) -> Vec<Track> {
         let Some(anchor) = req.seeds.first().filter(|s| !s.title.trim().is_empty()) else {
             return Vec::new();
         };
@@ -3238,10 +3264,9 @@ impl SoundCloudClient {
         let mut resolved: Vec<Track> = Vec::with_capacity(YTM_AUTOMIX_RESOLVE_LIMIT);
         let mut uncached: Vec<YtmAutomixTrack> = Vec::new();
 
-        // Fast synchronous check against the 256-entry LruCache (`0` network lookups on cache hit!).
+        // Fast synchronous check against the shared 320-entry LruCache (`0` network lookups on hit!).
         for item in candidates {
-            let key = ytm_resolve_cache_key(&item.title, &item.artist, allow_derivative);
-            if let Some(hit) = get_cached_automix_track(&key) {
+            if let Some(hit) = get_cached_automix_item(&item, allow_derivative) {
                 if !req.existing_queue_ids.contains(&hit.id)
                     && !seed_ids.contains(&hit.id)
                     && !resolved.iter().any(|r| r.id == hit.id)
@@ -3261,16 +3286,13 @@ impl SoundCloudClient {
             return resolved;
         }
 
-        // Bounded 4-way concurrent SoundCloud resolution for up to ~8 distinct official songs.
-        let sem = Arc::new(tokio::sync::Semaphore::new(YTM_RESOLVE_CONCURRENCY));
+        // Bounded 4-way concurrent SoundCloud resolution via shared `global_resolve_semaphore()`.
+        let sem = global_resolve_semaphore();
         let to_resolve: Vec<YtmAutomixTrack> = uncached.into_iter().take(needed).collect();
-        let futs = to_resolve.iter().map(|item| {
-            let sem = sem.clone();
-            async move {
-                let _permit = sem.acquire().await.ok()?;
-                self.resolve_ytm_item_on_soundcloud(item, allow_derivative)
-                    .await
-            }
+        let futs = to_resolve.iter().map(|item| async move {
+            let _permit = sem.acquire().await.ok()?;
+            self.resolve_ytm_item_on_soundcloud(item, allow_derivative)
+                .await
         });
 
         for tr in join_all(futs).await.into_iter().flatten() {
@@ -4147,12 +4169,69 @@ mod tests {
             .expect("official SoundCloud track must match");
         assert_eq!(matched.id, 904);
 
-        // Verify 256-entry LruCache roundtrip
-        let cache_key = ytm_resolve_cache_key(&recs[2].title, &recs[2].artist, false);
-        put_cached_automix_track(cache_key.clone(), matched.clone());
+        // Verify shared 320-entry unified LruCache roundtrip
+        put_cached_automix_item(&recs[2], false, matched.clone());
         assert_eq!(
-            get_cached_automix_track(&cache_key).map(|t| t.id),
+            get_cached_automix_item(&recs[2], false).map(|t| t.id),
             Some(904)
         );
+    }
+
+    #[test]
+    fn vietnamese_12_char_accented_token_survives_taste_json_roundtrip_and_caps_panel_at_24() {
+        let now = 1_700_500_000u64;
+        let vn_token_12 = "đẫmlệướcợđẹp";
+        assert_eq!(vn_token_12.chars().count(), 12);
+        assert!(
+            vn_token_12.len() > 24 && vn_token_12.len() <= 64,
+            "12-char accented Vietnamese token must exceed 24 UTF-8 bytes ({} bytes)",
+            vn_token_12.len()
+        );
+
+        let mut taste = TasteProfile::default();
+        let trk = mk_named_track(
+            8801,
+            88,
+            "Nghệ Sĩ Việt",
+            210_000,
+            false,
+            &format!("Bản Tình Ca {vn_token_12}"),
+        );
+        taste.record_listen(&trk, 210.0, true, now);
+        taste.record_like(Some(&trk), 8801, true, now);
+        let bonus_before = taste.title_token_bonus(vn_token_12, now);
+        assert!(bonus_before > 0.1, "expected positive vibe token weight before save");
+
+        let json_bytes = taste.to_json_bytes(now).expect("serialize taste.json");
+        let reloaded = TasteProfile::from_json_bytes(&json_bytes);
+        let bonus_after = reloaded.title_token_bonus(vn_token_12, now);
+        assert!(
+            (bonus_after - bonus_before).abs() < 1e-4,
+            "12-char Vietnamese accented token was dropped on taste.json reload: before={bonus_before}, after={bonus_after}"
+        );
+
+        // Overlong >16-char tokens are still rejected on reload
+        let overlong_json = br#"{"v":1,"tokens":[{"t":"abcdefghijklmno17","w":2.0,"u":1700500000}]}"#;
+        let overlong_loaded = TasteProfile::from_json_bytes(overlong_json);
+        assert_eq!(overlong_loaded.title_token_bonus("abcdefghijklmno17", now), 0.0);
+
+        // Verify `extract_raw_ytm_panel_items` caps retained items at 24
+        let many_entries: Vec<serde_json::Value> = (0..35)
+            .map(|i| {
+                serde_json::json!({
+                    "playlistPanelVideoRenderer": {
+                        "videoId": format!("VID_{i:07}"),
+                        "title": { "simpleText": format!("Track {i}") },
+                        "shortBylineText": { "simpleText": format!("Artist {i}") },
+                        "lengthText": { "simpleText": "3:30" }
+                    }
+                })
+            })
+            .collect();
+        let big_panel = serde_json::json!({
+            "playlistPanelRenderer": { "contents": many_entries }
+        });
+        let raw_panel = extract_raw_ytm_panel_items(&big_panel);
+        assert_eq!(raw_panel.len(), 24);
     }
 }

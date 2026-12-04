@@ -9,8 +9,9 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
@@ -24,7 +25,10 @@ use unicode_normalization::UnicodeNormalization;
 use crate::api::catalog::{
     compact_artwork_url, map_raw_track, normalize_nfc, RawPublisherMetaDto, RawTrackDto, RawUserDto,
 };
-use crate::api::{SoundCloudClient, SC_API_V2, SC_USER_AGENT};
+use crate::api::{
+    read_response_bytes_capped, SoundCloudClient, MAX_INNERTUBE_JSON_BYTES, SC_API_V2,
+    SC_USER_AGENT,
+};
 use crate::models::{Playlist, Track};
 
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
@@ -39,10 +43,33 @@ pub const YTM_SONGS_PARAMS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 /// InnerTube `WEB_REMIX` search filter `params` for Community & Featured Playlists.
 pub const YTM_PLAYLISTS_PARAMS: &str = "EgeKAQQoAEABagoQAxAEEAoQCRAF";
 
-/// Maximum concurrent SoundCloud `/search/tracks` queries during canonical resolution.
+/// Maximum concurrent SoundCloud `/search/tracks` queries across Search, Import & Smart Radio.
 pub const MAX_RESOLVE_CONCURRENCY: usize = 4;
-/// Bounded global LRU cache capacity for `CanonicalSong -> Track`.
-pub const CANONICAL_CACHE_CAPACITY: usize = 256;
+/// Bounded unified global LRU cache capacity for resolved SoundCloud `Track`s.
+pub const CANONICAL_CACHE_CAPACITY: usize = 320;
+/// Bounded LRU capacity for clicked YT Music search playlist browseId metadata.
+const YTM_PLAYLIST_REGISTRY_CAPACITY: usize = 64;
+/// Tightened InnerTube HTTP timeout (`5s`) so degraded 3G connections fail fast.
+pub const INNERTUBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooldown duration (`45s`) when `music.youtube.com` fails to connect or times out.
+pub const YTM_CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 45;
+/// Shared lock-free UNIX timestamp until which `music.youtube.com` InnerTube calls fast-fail.
+pub static YTM_BACKOFF_UNTIL_UNIX: AtomicU64 = AtomicU64::new(0);
+/// Sentinel derivative mask indicating generic derivative-allowed mode without a specific bit.
+pub const DERIVATIVE_MASK_ANY: u16 = u16::MAX;
+/// Heavy InnerTube JSON keys skipped via `serde::de::IgnoredAny` during streaming deserialization.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const INNERTUBE_NOISE_KEYS: &[&str] = &[
+    "frameworkUpdates",
+    "responseContext",
+    "menu",
+    "loggingDirectives",
+    "trackingParams",
+    "clickTrackingParams",
+    "engagementPanels",
+    "topbar",
+    "adPlacements",
+];
 /// Default number of canonical YouTube Music songs resolved per search page.
 pub const DEFAULT_YTM_RESOLVE_LIMIT: usize = 15;
 /// Maximum tracks resolved when opening a YouTube Music playlist or album.
@@ -183,23 +210,241 @@ impl YtmScTrackDto {
     }
 }
 
-static CANONICAL_TRACK_CACHE: OnceLock<Mutex<lru::LruCache<String, Track>>> = OnceLock::new();
+struct UnifiedTrackCache {
+    tracks: lru::LruCache<String, Track>,
+    by_video_id: lru::LruCache<String, String>,
+}
+
+static UNIFIED_TRACK_CACHE: OnceLock<Mutex<UnifiedTrackCache>> = OnceLock::new();
+static GLOBAL_RESOLVE_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 static YTM_PLAYLIST_REGISTRY: OnceLock<Mutex<lru::LruCache<u64, YtmPlaylistEntry>>> =
     OnceLock::new();
 static REMAINING_SONGS_CACHE: OnceLock<Mutex<(String, Vec<CanonicalSong>)>> = OnceLock::new();
 
-fn canonical_cache() -> &'static Mutex<lru::LruCache<String, Track>> {
-    CANONICAL_TRACK_CACHE.get_or_init(|| {
-        Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(CANONICAL_CACHE_CAPACITY).expect("non-zero capacity"),
-        ))
+fn unified_cache() -> &'static Mutex<UnifiedTrackCache> {
+    UNIFIED_TRACK_CACHE.get_or_init(|| {
+        let cap = NonZeroUsize::new(CANONICAL_CACHE_CAPACITY).expect("non-zero capacity");
+        Mutex::new(UnifiedTrackCache {
+            tracks: lru::LruCache::new(cap),
+            by_video_id: lru::LruCache::new(cap),
+        })
     })
+}
+
+/// Shared process-wide semaphore capping concurrent SoundCloud resolver queries across
+/// YT Music Search, External Link Import, and Smart Radio Automix at `<= 4`.
+pub fn global_resolve_semaphore() -> &'static Semaphore {
+    GLOBAL_RESOLVE_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_RESOLVE_CONCURRENCY))
+}
+
+#[inline]
+pub(crate) fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[inline]
+pub fn is_ytm_in_backoff_at(now_unix: u64) -> bool {
+    YTM_BACKOFF_UNTIL_UNIX.load(Ordering::Acquire) > now_unix
+}
+
+#[inline]
+pub fn is_ytm_in_backoff() -> bool {
+    is_ytm_in_backoff_at(current_unix_secs())
+}
+
+#[inline]
+pub fn trip_ytm_backoff_at(now_unix: u64) {
+    let until = now_unix.saturating_add(YTM_CIRCUIT_BREAKER_COOLDOWN_SECS);
+    YTM_BACKOFF_UNTIL_UNIX.fetch_max(until, Ordering::AcqRel);
+}
+
+#[inline]
+pub fn trip_ytm_backoff() {
+    trip_ytm_backoff_at(current_unix_secs());
+}
+
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn clear_ytm_backoff() {
+    YTM_BACKOFF_UNTIL_UNIX.store(0, Ordering::Release);
+}
+
+#[inline]
+pub fn is_innertube_noise_key(key: &str) -> bool {
+    matches!(
+        key,
+        "frameworkUpdates"
+            | "responseContext"
+            | "menu"
+            | "loggingDirectives"
+            | "trackingParams"
+            | "clickTrackingParams"
+            | "engagementPanels"
+            | "topbar"
+            | "adPlacements"
+    )
+}
+
+enum SlimMapKey {
+    Skip,
+    Keep(String),
+}
+
+impl<'de> Deserialize<'de> for SlimMapKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = SlimMapKey;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                if is_innertube_noise_key(v) {
+                    Ok(SlimMapKey::Skip)
+                } else {
+                    Ok(SlimMapKey::Keep(v.to_owned()))
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if is_innertube_noise_key(v) {
+                    Ok(SlimMapKey::Skip)
+                } else {
+                    Ok(SlimMapKey::Keep(v.to_owned()))
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if is_innertube_noise_key(&v) {
+                    Ok(SlimMapKey::Skip)
+                } else {
+                    Ok(SlimMapKey::Keep(v))
+                }
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+/// Streaming `DeserializeSeed` for InnerTube JSON payloads that discards multi-megabyte noise
+/// subtrees (`frameworkUpdates`, `menu`, `trackingParams`, etc.) via `serde::de::IgnoredAny`.
+#[derive(Clone, Copy)]
+pub struct SlimJsonSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for SlimJsonSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SlimVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SlimVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+                while let Some(elem) = seq.next_element_seed(SlimJsonSeed)? {
+                    vec.push(elem);
+                }
+                Ok(Value::Array(vec))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<SlimMapKey>()? {
+                    match key {
+                        SlimMapKey::Skip => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        SlimMapKey::Keep(k) => {
+                            let val = map.next_value_seed(SlimJsonSeed)?;
+                            values.insert(k, val);
+                        }
+                    }
+                }
+                Ok(Value::Object(values))
+            }
+        }
+
+        deserializer.deserialize_any(SlimVisitor)
+    }
+}
+
+/// Parses an InnerTube JSON byte slice (`<= 2.5 MB`) into a slim [`serde_json::Value`],
+/// skipping heavy tracking/menu/frameworkUpdates subtrees with zero DOM allocations.
+pub fn parse_slim_innertube_slice(bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() > MAX_INNERTUBE_JSON_BYTES {
+        return Err(format!(
+            "InnerTube JSON exceeds {MAX_INNERTUBE_JSON_BYTES}-byte limit ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = serde::de::DeserializeSeed::deserialize(SlimJsonSeed, &mut de)
+        .map_err(|e| format!("InnerTube JSON parse error: {e}"))?;
+    de.end()
+        .map_err(|e| format!("InnerTube JSON trailing error: {e}"))?;
+    Ok(val)
 }
 
 fn playlist_registry() -> &'static Mutex<lru::LruCache<u64, YtmPlaylistEntry>> {
     YTM_PLAYLIST_REGISTRY.get_or_init(|| {
         Mutex::new(lru::LruCache::new(
-            NonZeroUsize::new(CANONICAL_CACHE_CAPACITY).expect("non-zero capacity"),
+            NonZeroUsize::new(YTM_PLAYLIST_REGISTRY_CAPACITY).expect("non-zero capacity"),
         ))
     })
 }
@@ -208,35 +453,123 @@ fn remaining_songs_store() -> &'static Mutex<(String, Vec<CanonicalSong>)> {
     REMAINING_SONGS_CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new())))
 }
 
+fn format_derivative_mode(mask: u16) -> String {
+    match mask {
+        0 => "o".to_string(),
+        DERIVATIVE_MASK_ANY => "d".to_string(),
+        m => format!("d{m:02x}"),
+    }
+}
+
+/// Extracts the normalized ASCII-folded primary artist for unified cross-module cache keys.
+pub fn canonical_primary_artist(artist: &str) -> String {
+    let first = crate::api::smart_radio::extract_artist_collaborators(artist)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if matches!(
+        first.as_str(),
+        "spotify" | "youtube" | "youtube music" | "unknown" | "unknown artist" | "various artists"
+    ) {
+        String::new()
+    } else {
+        first
+    }
+}
+
+/// Computes the canonical `(derivative_mode, folded_title_sig, primary_artist)` cache key shared
+/// across YT Music Search, Spotify/YouTube Link Import, and Smart Radio Automix.
+pub fn unified_canonical_cache_key(title: &str, artist: &str, derivative_mask: u16) -> String {
+    let mode = format_derivative_mode(derivative_mask);
+    let sig = crate::api::smart_radio::canonical_song_signature(title, artist);
+    let mut folded_sig = fold_search_text(&sig);
+    if folded_sig.is_empty() {
+        folded_sig = fold_search_text(title);
+    }
+    let primary_artist = canonical_primary_artist(artist);
+    format!("{mode}:{folded_sig}|{primary_artist}")
+}
+
+fn video_alias_key(source_id: &str, derivative_mask: u16) -> Option<String> {
+    let trimmed = source_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        let mode = format_derivative_mode(derivative_mask);
+        Some(format!("vid:{trimmed}:{mode}"))
+    }
+}
+
+/// Looks up a resolved SoundCloud [`Track`] in the shared 320-entry cache, checking the secondary
+/// `vid:{video_id}:{mode}` alias first and then the canonical `(mode, folded_title_sig, primary_artist)` key.
+pub fn unified_track_cache_get(
+    source_id: Option<&str>,
+    title: &str,
+    artist: &str,
+    derivative_mask: u16,
+) -> Option<Track> {
+    let vid_key = source_id.and_then(|id| video_alias_key(id, derivative_mask));
+    let mut guard = unified_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref vk) = vid_key {
+        if let Some(canon_key) = guard.by_video_id.get(vk).cloned() {
+            if let Some(track) = guard.tracks.get(&canon_key).cloned() {
+                return Some(track);
+            }
+        }
+    }
+    if title.trim().is_empty() {
+        return vid_key.and_then(|vk| guard.tracks.get(&vk).cloned());
+    }
+    let canon_key = unified_canonical_cache_key(title, artist, derivative_mask);
+    let hit = guard.tracks.get(&canon_key).cloned();
+    if let (Some(_), Some(vk)) = (&hit, vid_key) {
+        guard.by_video_id.put(vk, canon_key);
+    }
+    hit
+}
+
+/// Inserts a resolved SoundCloud [`Track`] into the shared 320-entry cache under its canonical
+/// `(mode, folded_title_sig, primary_artist)` key and optional secondary `vid:{video_id}:{mode}` alias.
+pub fn unified_track_cache_put(
+    source_id: Option<&str>,
+    title: &str,
+    artist: &str,
+    derivative_mask: u16,
+    track: Track,
+) {
+    let vid_key = source_id.and_then(|id| video_alias_key(id, derivative_mask));
+    let canon_key = if title.trim().is_empty() {
+        vid_key
+            .clone()
+            .unwrap_or_else(|| unified_canonical_cache_key(title, artist, derivative_mask))
+    } else {
+        unified_canonical_cache_key(title, artist, derivative_mask)
+    };
+    let mut guard = unified_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(vk) = vid_key {
+        guard.by_video_id.put(vk, canon_key.clone());
+    }
+    guard.tracks.put(canon_key, track);
+}
+
 /// Computes the global LRU cache key for a `(CanonicalSong, query_intent_mask)` pair so explicit
 /// `"cover"` / `"remix"` queries never collide with clean official-track cache entries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn canonical_cache_key(song: &CanonicalSong, user_query: &str) -> String {
     let mask = requested_derivative_mask(user_query) | requested_derivative_mask(&song.title);
-    if !song.video_id.trim().is_empty() {
-        format!("vid:{}:{mask:02x}", song.video_id.trim())
-    } else {
-        format!(
-            "meta:{}|{}|{}|{mask:02x}",
-            fold_search_text(&song.title),
-            fold_search_text(&song.artist),
-            song.duration_ms / 1000
-        )
-    }
+    unified_canonical_cache_key(&song.title, &song.artist, mask)
 }
 
 pub fn canonical_cache_get(song: &CanonicalSong, user_query: &str) -> Option<Track> {
-    let key = canonical_cache_key(song, user_query);
-    canonical_cache()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.get(&key).cloned())
+    let mask = requested_derivative_mask(user_query) | requested_derivative_mask(&song.title);
+    let vid = (!song.video_id.trim().is_empty()).then_some(song.video_id.trim());
+    unified_track_cache_get(vid, &song.title, &song.artist, mask)
 }
 
 pub fn canonical_cache_put(song: &CanonicalSong, user_query: &str, track: Track) {
-    let key = canonical_cache_key(song, user_query);
-    if let Ok(mut g) = canonical_cache().lock() {
-        g.put(key, track);
-    }
+    let mask = requested_derivative_mask(user_query) | requested_derivative_mask(&song.title);
+    let vid = (!song.video_id.trim().is_empty()).then_some(song.video_id.trim());
+    unified_track_cache_put(vid, &song.title, &song.artist, mask, track);
 }
 
 /// Deterministic FNV-1a synthetic `u64` playlist ID (with bit 63 set) for a YT Music `browseId`.
@@ -381,12 +714,48 @@ const DERIVATIVE_RULES: &[(u16, &[&str])] = &[
     (MASK_RINGTONE, &["nhac chuong", "ringtone"]),
 ];
 
-fn contains_whole_phrase(padded_folded: &str, phrase: &str) -> bool {
-    let mut buf = String::with_capacity(phrase.len() + 2);
-    buf.push(' ');
-    buf.push_str(phrase);
-    buf.push(' ');
-    padded_folded.contains(&buf)
+/// Zero-allocation whole-word / whole-phrase scan on space-folded text.
+/// Safe for ASCII and multi-byte UTF-8 because `' '` (`0x20`) never occurs inside UTF-8 codepoints.
+#[inline]
+pub(crate) fn contains_whole_phrase(folded_haystack: &str, phrase: &str) -> bool {
+    let phrase = phrase.trim_matches(' ');
+    if phrase.is_empty() || folded_haystack.len() < phrase.len() {
+        return false;
+    }
+    let hay_bytes = folded_haystack.as_bytes();
+    let needle_len = phrase.len();
+    let mut offset = 0usize;
+    while offset + needle_len <= hay_bytes.len() {
+        let Some(rel) = folded_haystack[offset..].find(phrase) else {
+            return false;
+        };
+        let start = offset + rel;
+        let end = start + needle_len;
+        let left_ok = start == 0 || hay_bytes[start - 1] == b' ';
+        let right_ok = end == hay_bytes.len() || hay_bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        match hay_bytes[start..].iter().position(|&b| b == b' ') {
+            Some(sp) => offset = start + sp + 1,
+            None => return false,
+        }
+    }
+    false
+}
+
+#[inline]
+fn derivative_mask_from_folded(folded: &str) -> u16 {
+    if folded.is_empty() {
+        return 0;
+    }
+    let mut mask = 0u16;
+    for &(bit, phrases) in DERIVATIVE_RULES {
+        if phrases.iter().any(|p| contains_whole_phrase(folded, p)) {
+            mask |= bit;
+        }
+    }
+    mask
 }
 
 /// Returns a bitmask of derivative categories (`cover`, `remix`, `karaoke`, `live`, `slowed`,
@@ -394,17 +763,7 @@ fn contains_whole_phrase(padded_folded: &str, phrase: &str) -> bool {
 /// present as whole words/phrases in `text`.
 pub fn requested_derivative_mask(text: &str) -> u16 {
     let folded = fold_search_text(text);
-    if folded.is_empty() {
-        return 0;
-    }
-    let padded = format!(" {folded} ");
-    let mut mask = 0u16;
-    for &(bit, phrases) in DERIVATIVE_RULES {
-        if phrases.iter().any(|p| contains_whole_phrase(&padded, p)) {
-            mask |= bit;
-        }
-    }
-    mask
+    derivative_mask_from_folded(&folded)
 }
 
 /// Strips bracketed promo/derivative tags (`(Cover)`, `[Remix]`, etc.) and folds text.
@@ -469,31 +828,51 @@ pub fn is_same_song_variant(seed: &Track, candidate: &Track) -> bool {
     if word_count < 2 && seed_core.len() < 8 {
         return cand_stripped == seed_core;
     }
-    let cand_padded = format!(" {cand_stripped} ");
-    contains_whole_phrase(&cand_padded, &seed_core)
+    contains_whole_phrase(&cand_stripped, &seed_core)
 }
 
-/// Scores a SoundCloud candidate against a YouTube Music [`CanonicalSong`] and `user_query`.
-///
-/// Returns `(score, has_unrequested_derivative)`.
-pub fn score_soundcloud_candidate(
-    canonical: &CanonicalSong,
+struct PreparedCanonicalTarget {
+    user_requested_mask: u16,
+    allowed_mask: u16,
+    want_title_folded: String,
+    want_artist_folded: String,
+    compact_want: String,
+}
+
+impl PreparedCanonicalTarget {
+    fn new(canonical: &CanonicalSong, user_query: &str) -> Self {
+        let user_requested_mask = requested_derivative_mask(user_query);
+        let want_title_folded = fold_search_text(&canonical.title);
+        let allowed_mask =
+            user_requested_mask | derivative_mask_from_folded(&want_title_folded);
+        let want_artist_folded = fold_search_text(&canonical.artist);
+        let compact_want: String = significant_tokens(&want_artist_folded).concat();
+        Self {
+            user_requested_mask,
+            allowed_mask,
+            want_title_folded,
+            want_artist_folded,
+            compact_want,
+        }
+    }
+}
+
+fn score_soundcloud_candidate_prepared(
+    target: &PreparedCanonicalTarget,
+    want_title_tokens: &[&str],
+    want_artist_tokens: &[&str],
+    canonical_duration_ms: u64,
     cand: &ScCandidate,
-    user_query: &str,
     any_full_track_available: bool,
 ) -> (i32, bool) {
-    let allowed_mask =
-        requested_derivative_mask(user_query) | requested_derivative_mask(&canonical.title);
-    let user_requested_mask = requested_derivative_mask(user_query);
+    let cand_title_folded = fold_search_text(&cand.track.title);
+    let cand_artist_folded = fold_search_text(&cand.track.artist);
+    let cand_uploader_folded = fold_search_text(&cand.uploader);
 
-    let cand_combined = format!(
-        "{} {} {}",
-        cand.track.title,
-        cand.track.artist,
-        cand.uploader
-    );
-    let cand_mask = requested_derivative_mask(&cand_combined);
-    let unrequested_mask = cand_mask & !allowed_mask;
+    let cand_mask = derivative_mask_from_folded(&cand_title_folded)
+        | derivative_mask_from_folded(&cand_artist_folded)
+        | derivative_mask_from_folded(&cand_uploader_folded);
+    let unrequested_mask = cand_mask & !target.allowed_mask;
     let has_unrequested_derivative = unrequested_mask != 0;
 
     let mut score = 0i32;
@@ -507,7 +886,7 @@ pub fn score_soundcloud_candidate(
         {
             score -= 15;
         }
-    } else if user_requested_mask != 0 && (cand_mask & user_requested_mask) != 0 {
+    } else if target.user_requested_mask != 0 && (cand_mask & target.user_requested_mask) != 0 {
         // Explicit "cover" / "remix" / "lofi" query bonus when candidate matches requested style
         score += 18;
     }
@@ -515,18 +894,20 @@ pub fn score_soundcloud_candidate(
     // 2. Duration Proximity Bonus / Go+ Stub & DJ-Mix Penalty
     let cand_ms = cand.track.duration_ms;
     let is_stub = cand_ms <= 32_000 || cand.track.is_go_plus;
-    if is_stub && any_full_track_available && (canonical.duration_ms == 0 || canonical.duration_ms > 40_000)
+    if is_stub
+        && any_full_track_available
+        && (canonical_duration_ms == 0 || canonical_duration_ms > 40_000)
     {
         score -= 80;
     }
 
-    if canonical.duration_ms > 0 && cand_ms > 0 {
-        if (cand_ms as f64) > (canonical.duration_ms as f64) * 2.2 {
+    if canonical_duration_ms > 0 && cand_ms > 0 {
+        if (cand_ms as f64) > (canonical_duration_ms as f64) * 2.2 {
             score -= 80;
-        } else if cand_ms * 2 < canonical.duration_ms && !is_stub {
+        } else if cand_ms * 2 < canonical_duration_ms && !is_stub {
             score -= 45;
         } else {
-            let diff_ms = cand_ms.abs_diff(canonical.duration_ms);
+            let diff_ms = cand_ms.abs_diff(canonical_duration_ms);
             if diff_ms <= 4_000 {
                 score += 45;
             } else if diff_ms <= 12_000 {
@@ -540,20 +921,15 @@ pub fn score_soundcloud_candidate(
     }
 
     // 3. Title Normalized Match Bonus (+40 pts)
-    let want_title_folded = fold_search_text(&canonical.title);
-    let want_title_tokens = significant_tokens(&want_title_folded);
-    let cand_title_folded = fold_search_text(&cand.track.title);
-    let cand_title_padded = format!(" {cand_title_folded} ");
-
     if !want_title_tokens.is_empty() {
         let matched = want_title_tokens
             .iter()
-            .filter(|&&tok| contains_whole_phrase(&cand_title_padded, tok))
+            .filter(|&&tok| contains_whole_phrase(&cand_title_folded, tok))
             .count();
         let ratio = matched as f32 / want_title_tokens.len() as f32;
         if matched == want_title_tokens.len() {
             score += 40;
-            if cand_title_folded == want_title_folded {
+            if cand_title_folded == target.want_title_folded {
                 score += 6;
             }
         } else if ratio >= 0.75 {
@@ -566,35 +942,38 @@ pub fn score_soundcloud_candidate(
     }
 
     // 4. Artist Normalized Match Bonus (+40 pts) + Verified / Publisher Metadata Boost
-    let want_artist_folded = fold_search_text(&canonical.artist);
-    let want_artist_tokens = significant_tokens(&want_artist_folded);
     if !want_artist_tokens.is_empty() {
-        let cand_artist_hay = fold_search_text(&format!(
-            "{} {} {} {}",
-            cand.track.artist,
-            cand.uploader,
-            cand.publisher_artist.as_deref().unwrap_or_default(),
-            cand.track.title
-        ));
-        let cand_artist_padded = format!(" {cand_artist_hay} ");
+        let pub_folded = cand.publisher_artist.as_deref().map(fold_search_text);
         let matched_artist = want_artist_tokens
             .iter()
-            .filter(|&&tok| contains_whole_phrase(&cand_artist_padded, tok))
+            .filter(|&&tok| {
+                contains_whole_phrase(&cand_artist_folded, tok)
+                    || contains_whole_phrase(&cand_uploader_folded, tok)
+                    || pub_folded
+                        .as_deref()
+                        .is_some_and(|pf| contains_whole_phrase(pf, tok))
+                    || contains_whole_phrase(&cand_title_folded, tok)
+            })
             .count();
 
         // Also match compacted SoundCloud handles like `doanthuytrang` or `sontungmtp`
-        let compact_want: String = want_artist_tokens.concat();
-        let compact_uploader: String = fold_search_text(&cand.uploader)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let compact_permalink: String = fold_search_text(&cand.uploader_permalink)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let handle_match = compact_want.len() >= 5
-            && (compact_uploader.contains(&compact_want)
-                || compact_permalink.contains(&compact_want));
+        let handle_match = if target.compact_want.len() >= 5 {
+            let compact_uploader: String = cand_uploader_folded
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if compact_uploader.contains(&target.compact_want) {
+                true
+            } else {
+                let compact_permalink: String = fold_search_text(&cand.uploader_permalink)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                compact_permalink.contains(&target.compact_want)
+            }
+        } else {
+            false
+        };
 
         if matched_artist == want_artist_tokens.len() || handle_match {
             score += 40;
@@ -606,11 +985,10 @@ pub fn score_soundcloud_candidate(
         }
 
         // Publisher metadata or verified SoundCloud artist profile match
-        if let Some(ref pub_art) = cand.publisher_artist {
-            let pub_folded = format!(" {} ", fold_search_text(pub_art));
+        if let Some(ref pf) = pub_folded {
             if want_artist_tokens
                 .iter()
-                .any(|&tok| contains_whole_phrase(&pub_folded, tok))
+                .any(|&tok| contains_whole_phrase(pf, tok))
             {
                 score += 15;
             }
@@ -630,12 +1008,35 @@ pub fn score_soundcloud_candidate(
     (score, has_unrequested_derivative)
 }
 
+/// Scores a SoundCloud candidate against a YouTube Music [`CanonicalSong`] and `user_query`.
+///
+/// Returns `(score, has_unrequested_derivative)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn score_soundcloud_candidate(
+    canonical: &CanonicalSong,
+    cand: &ScCandidate,
+    user_query: &str,
+    any_full_track_available: bool,
+) -> (i32, bool) {
+    let prepared = PreparedCanonicalTarget::new(canonical, user_query);
+    let want_title_tokens = significant_tokens(&prepared.want_title_folded);
+    let want_artist_tokens = significant_tokens(&prepared.want_artist_folded);
+    score_soundcloud_candidate_prepared(
+        &prepared,
+        &want_title_tokens,
+        &want_artist_tokens,
+        canonical.duration_ms,
+        cand,
+        any_full_track_available,
+    )
+}
+
 /// Selects the highest-scoring SoundCloud candidate for `canonical` and rewrites display
 /// metadata (`title`, `artist`, missing `artwork_url`) to YouTube Music's clean canonical values
 /// when it is a clean match, preserving SoundCloud's playable stream fields.
 pub fn pick_best_soundcloud_match(
     canonical: &CanonicalSong,
-    candidates: Vec<ScCandidate>,
+    candidates: &[ScCandidate],
     user_query: &str,
 ) -> Option<(Track, i32)> {
     if candidates.is_empty() {
@@ -644,39 +1045,50 @@ pub fn pick_best_soundcloud_match(
     let any_full_track = candidates
         .iter()
         .any(|c| !c.track.is_go_plus && c.track.duration_ms > 32_000);
+    let prepared = PreparedCanonicalTarget::new(canonical, user_query);
+    let want_title_tokens = significant_tokens(&prepared.want_title_folded);
+    let want_artist_tokens = significant_tokens(&prepared.want_artist_folded);
 
-    let mut best: Option<(i32, bool, ScCandidate)> = None;
+    let mut best: Option<(i32, bool, &ScCandidate)> = None;
     for cand in candidates {
-        let (score, has_unrequested_deriv) =
-            score_soundcloud_candidate(canonical, &cand, user_query, any_full_track);
+        let (score, has_unrequested_deriv) = score_soundcloud_candidate_prepared(
+            &prepared,
+            &want_title_tokens,
+            &want_artist_tokens,
+            canonical.duration_ms,
+            cand,
+            any_full_track,
+        );
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, has_unrequested_deriv, cand));
         }
     }
 
-    let (best_score, has_unrequested_deriv, mut winner) = best?;
+    let (best_score, has_unrequested_deriv, winner_ref) = best?;
     if best_score < MIN_ACCEPT_CANDIDATE_SCORE {
         return None;
     }
+
+    let mut winner_track = winner_ref.track.clone();
 
     // Rewrite display title & artist to YouTube Music's clean canonical strings when clean match
     if !has_unrequested_deriv {
         let clean_title = normalize_nfc(&canonical.title);
         if !clean_title.is_empty() {
-            winner.track.title = clean_title;
+            winner_track.title = clean_title;
         }
         let clean_artist = normalize_nfc(&canonical.artist);
         if !clean_artist.is_empty() {
-            winner.track.artist = clean_artist;
+            winner_track.artist = clean_artist;
         }
     }
-    if (!winner.had_track_artwork || winner.track.artwork_url.is_none())
+    if (!winner_ref.had_track_artwork || winner_track.artwork_url.is_none())
         && canonical.artwork_url.is_some()
     {
-        winner.track.artwork_url = canonical.artwork_url.clone();
+        winner_track.artwork_url = canonical.artwork_url.clone();
     }
 
-    Some((winner.track, best_score))
+    Some((winner_track, best_score))
 }
 
 /// Re-ranks raw SoundCloud search results using the same anti-cover / anti-karaoke / anti-stub
@@ -700,8 +1112,10 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
             // Preserve slight original relevance gradient for ties
             s += (30usize.saturating_sub(idx)) as i32;
 
-            let combined = format!("{} {}", t.title, t.artist);
-            let mask = requested_derivative_mask(&combined);
+            let title_folded = fold_search_text(&t.title);
+            let artist_folded = fold_search_text(&t.artist);
+            let mask = derivative_mask_from_folded(&title_folded)
+                | derivative_mask_from_folded(&artist_folded);
             if (mask & !allowed_mask) != 0 {
                 s -= 75;
             } else if allowed_mask != 0 && (mask & allowed_mask) != 0 {
@@ -717,10 +1131,12 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
             }
 
             if !want_tokens.is_empty() {
-                let hay = format!(" {} ", fold_search_text(&combined));
                 let matched = want_tokens
                     .iter()
-                    .filter(|&&tok| contains_whole_phrase(&hay, tok))
+                    .filter(|&&tok| {
+                        contains_whole_phrase(&title_folded, tok)
+                            || contains_whole_phrase(&artist_folded, tok)
+                    })
                     .count();
                 s += ((matched * 40) / want_tokens.len()) as i32;
             }
@@ -732,11 +1148,11 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
     scored.into_iter().map(|(_, _, t)| t).collect()
 }
 
-// ── Bounded-Concurrency + LRU Canonical Stream Resolver ───────────────────────
+// ── Bounded-Concurrency + Unified LRU Canonical Stream Resolver ───────────────
 
 /// Resolves up to `limit` [`CanonicalSong`] items concurrently (at most `MAX_RESOLVE_CONCURRENCY`
-/// = `4` in-flight calls via [`Semaphore`]), serving repeat songs from the 256-entry LRU cache
-/// with `0` network calls and deduplicating resolved SoundCloud track IDs.
+/// = `4` in-flight calls via the process-wide [`global_resolve_semaphore`]), serving repeat songs
+/// from the shared 320-entry LRU cache with `0` network calls and deduplicating track IDs.
 pub async fn resolve_canonical_songs_with_fetcher<F, Fut>(
     songs: &[CanonicalSong],
     user_query: &str,
@@ -752,17 +1168,16 @@ where
         return Vec::new();
     }
 
-    let sem = Arc::new(Semaphore::new(MAX_RESOLVE_CONCURRENCY));
+    let sem = global_resolve_semaphore();
     let fetcher_ref = &fetcher;
     let futs = slice.iter().map(|song| {
         let song_cloned = song.clone();
-        let sem_cloned = Arc::clone(&sem);
         async move {
             if let Some(cached) = canonical_cache_get(&song_cloned, user_query) {
                 return Some(cached);
             }
-            let _permit = sem_cloned.acquire().await.ok()?;
-            // Re-check cache after acquiring semaphore in case a sibling resolved the same video_id
+            let _permit = sem.acquire().await.ok()?;
+            // Re-check cache after acquiring semaphore in case a sibling resolved the same song
             if let Some(cached) = canonical_cache_get(&song_cloned, user_query) {
                 return Some(cached);
             }
@@ -833,9 +1248,13 @@ fn extract_best_thumbnail(thumbnails: Option<&Value>) -> Option<String> {
             continue;
         };
         let w = item.get("width").and_then(Value::as_u64).unwrap_or(0);
-        // Prefer thumbnails around 180..=400px before rewriting, else largest available
-        let rank = if (180..=400).contains(&w) {
-            10_000 + w
+        // Prefer thumbnails around 220..=360px before rewriting, else compact fallback
+        let rank = if (220..=360).contains(&w) {
+            20_000 + w
+        } else if (160..220).contains(&w) {
+            12_000 + w
+        } else if (361..=720).contains(&w) {
+            18_000 - w
         } else {
             w.min(9_000)
         };
@@ -1396,33 +1815,72 @@ fn primary_artist_for_query(artist: &str) -> &str {
 // ── SoundCloudClient InnerTube & Official Stream Resolver Methods ─────────────
 
 impl SoundCloudClient {
-    async fn post_ytm_innertube(&self, url: &str, body: &Value) -> Result<Value, String> {
-        let resp = self
+    /// Shared slim InnerTube `POST` helper (`5s` timeout, `<= 2.5 MB` response cap, `SlimJsonSeed`
+    /// noise-key skipping, and `45s` `YTM_BACKOFF_UNTIL_UNIX` circuit breaker for `music.youtube.com`).
+    pub(crate) async fn post_innertube_slim_json(
+        &self,
+        endpoint: &str,
+        origin: &'static str,
+        include_ytm_client_headers: bool,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let is_ytm_host = origin == YTM_ORIGIN || endpoint.starts_with(YTM_ORIGIN);
+        if is_ytm_host && is_ytm_in_backoff() {
+            return Err("YT Music circuit breaker active (45s offline cooldown)".to_string());
+        }
+
+        let referer = if origin == YTM_ORIGIN {
+            HeaderValue::from_static(YTM_REFERER)
+        } else {
+            HeaderValue::from_str(&format!("{origin}/"))
+                .unwrap_or_else(|_| HeaderValue::from_static("https://www.youtube.com/"))
+        };
+
+        let mut req = self
             .http
-            .post(url)
+            .post(endpoint)
             .header(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT))
             .header(ACCEPT, HeaderValue::from_static("application/json"))
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .header(ORIGIN, HeaderValue::from_static(YTM_ORIGIN))
-            .header(REFERER, HeaderValue::from_static(YTM_REFERER))
-            .header("X-YouTube-Client-Name", HeaderValue::from_static("67"))
-            .header(
-                "X-YouTube-Client-Version",
-                HeaderValue::from_static(YTM_CLIENT_VERSION),
-            )
-            .timeout(Duration::from_secs(8))
+            .header(ORIGIN, HeaderValue::from_static(origin))
+            .header(REFERER, referer);
+
+        if include_ytm_client_headers {
+            req = req
+                .header("X-YouTube-Client-Name", HeaderValue::from_static("67"))
+                .header(
+                    "X-YouTube-Client-Version",
+                    HeaderValue::from_static(YTM_CLIENT_VERSION),
+                );
+        }
+
+        let resp = match req
+            .timeout(INNERTUBE_REQUEST_TIMEOUT)
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("YT Music network error: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if is_ytm_host && (e.is_timeout() || e.is_connect()) {
+                    trip_ytm_backoff();
+                }
+                return Err(format!("InnerTube network error: {e}"));
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("YT Music HTTP {status}"));
+            return Err(format!("InnerTube HTTP {status}"));
         }
-        resp.json::<Value>()
+
+        let bytes = read_response_bytes_capped(resp, MAX_INNERTUBE_JSON_BYTES).await?;
+        parse_slim_innertube_slice(&bytes)
+    }
+
+    async fn post_ytm_innertube(&self, url: &str, body: &Value) -> Result<Value, String> {
+        self.post_innertube_slim_json(url, YTM_ORIGIN, true, body)
             .await
-            .map_err(|e| format!("YT Music JSON error: {e}"))
     }
 
     fn ytm_context(hl: &str) -> Value {
@@ -1580,9 +2038,7 @@ impl SoundCloudClient {
         };
 
         let mut pool = self.search_sc_candidates(&primary_q, 12).await;
-        if let Some((best_track, score)) =
-            pick_best_soundcloud_match(&song, pool.clone(), user_query)
-        {
+        if let Some((best_track, score)) = pick_best_soundcloud_match(&song, &pool, user_query) {
             if score >= HIGH_CONFIDENCE_OFFICIAL_SCORE || primary_artist.is_empty() {
                 return Some(best_track);
             }
@@ -1595,11 +2051,11 @@ impl SoundCloudClient {
             let mut seen: HashSet<u64> = pool.iter().map(|c| c.track.id).collect();
             pool.extend(broad.into_iter().filter(|c| seen.insert(c.track.id)));
         }
-        pick_best_soundcloud_match(&song, pool, user_query).map(|(t, _)| t)
+        pick_best_soundcloud_match(&song, &pool, user_query).map(|(t, _)| t)
     }
 
     /// Resolves up to `limit` [`CanonicalSong`]s to playable SoundCloud [`Track`]s with bounded
-    /// concurrency (`<= 4` in-flight SoundCloud requests) and a 256-entry global LRU cache.
+    /// concurrency (`<= 4` in-flight SoundCloud requests) and a 320-entry global LRU cache.
     pub async fn resolve_canonical_songs_to_tracks(
         &self,
         songs: &[CanonicalSong],
@@ -1649,15 +2105,16 @@ impl SoundCloudClient {
             return Ok((rerank_soundcloud_tracks_official(sc_tracks, trimmed), has_more));
         }
 
-        if let Ok(songs) = self.search_ytm_songs(trimmed, hl).await {
+        if let Ok(mut songs) = self.search_ytm_songs(trimmed, hl).await {
             if !songs.is_empty() {
                 let take_n = songs.len().min(limit);
-                let has_more_canonical = songs.len() > take_n;
+                let remaining = songs.split_off(take_n);
+                let has_more_canonical = !remaining.is_empty();
                 if let Ok(mut g) = remaining_songs_store().lock() {
-                    *g = (trimmed.to_string(), songs[take_n..].to_vec());
+                    *g = (trimmed.to_string(), remaining);
                 }
                 let resolved = self
-                    .resolve_canonical_songs_to_tracks(&songs[..take_n], trimmed, limit)
+                    .resolve_canonical_songs_to_tracks(&songs, trimmed, limit)
                     .await;
                 if !resolved.is_empty() {
                     let has_more = has_more_canonical || resolved.len() >= 8;
@@ -1697,7 +2154,8 @@ impl SoundCloudClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     fn make_sc_candidate(
         id: u64,
@@ -2003,7 +2461,7 @@ mod tests {
 
         let (picked, _) = pick_best_soundcloud_match(
             &canonical,
-            vec![cover_acoustic, karaoke_beat, preview_stub, official],
+            &[cover_acoustic, karaoke_beat, preview_stub, official],
             "Tình yêu màu nắng",
         )
         .expect("must pick official track");
@@ -2249,5 +2707,221 @@ mod tests {
         assert!(is_same_song_variant(seed, &cover_a));
         assert!(is_same_song_variant(seed, &cover_b));
         assert!(!is_same_song_variant(seed, &related_hit));
+    }
+
+    #[test]
+    fn slim_innertube_json_loader_skips_heavy_noise_keys_and_preserves_songs() {
+        let noisy_payload = json!({
+            "responseContext": {
+                "visitorData": "Cgtlbi1VUw==",
+                "serviceTrackingParams": [{ "service": "GFEEDBACK", "params": [1, 2, 3] }]
+            },
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": (0..50).map(|i| json!({"entityKey": format!("huge_{i}"), "payload": "x".repeat(128)})).collect::<Vec<_>>()
+                }
+            },
+            "topbar": { "musicTopbarRenderer": { "trackingParams": "TOPBAR_NOISE" } },
+            "engagementPanels": [{ "engagementPanelSectionListRenderer": { "content": "heavy" } }],
+            "adPlacements": [{ "adPlacementRenderer": { "config": "ads" } }],
+            "trackingParams": "ROOT_TRACKING",
+            "contents": {
+                "sectionListRenderer": {
+                    "trackingParams": "SEC_TRACKING",
+                    "contents": [{
+                        "musicShelfRenderer": {
+                            "loggingDirectives": { "trackingParams": "SHELF_LOG" },
+                            "contents": [{
+                                "musicResponsiveListItemRenderer": {
+                                    "trackingParams": "ITEM_TRACKING",
+                                    "menu": {
+                                        "menuRenderer": {
+                                            "items": [{ "menuNavigationItemRenderer": { "clickTrackingParams": "MENU_CLICK" } }]
+                                        }
+                                    },
+                                    "loggingDirectives": { "visibility": { "types": "12" } },
+                                    "playlistItemData": { "videoId": "SLIM_VID_01" },
+                                    "flexColumns": [
+                                        {
+                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                "text": {
+                                                    "runs": [{
+                                                        "text": "Chúng Ta Của Hiện Tại",
+                                                        "navigationEndpoint": {
+                                                            "clickTrackingParams": "RUN_CLICK",
+                                                            "watchEndpoint": { "videoId": "SLIM_VID_01" }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                "text": {
+                                                    "runs": [
+                                                        { "text": "Sơn Tùng M-TP" },
+                                                        { "text": " • " },
+                                                        { "text": "5:01" }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+
+        let raw_bytes = serde_json::to_vec(&noisy_payload).expect("serialize noisy innertube");
+        let slim_val = parse_slim_innertube_slice(&raw_bytes).expect("parse slim innertube");
+
+        for &noise_key in INNERTUBE_NOISE_KEYS {
+            assert!(
+                slim_val.get(noise_key).is_none(),
+                "root noise key '{noise_key}' must be stripped"
+            );
+        }
+        let item_renderer = slim_val
+            .pointer("/contents/sectionListRenderer/contents/0/musicShelfRenderer/contents/0/musicResponsiveListItemRenderer")
+            .expect("song renderer preserved");
+        assert!(item_renderer.get("menu").is_none());
+        assert!(item_renderer.get("loggingDirectives").is_none());
+        assert!(item_renderer.get("trackingParams").is_none());
+        let run_ep = item_renderer
+            .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint")
+            .expect("navigationEndpoint preserved");
+        assert!(run_ep.get("clickTrackingParams").is_none());
+
+        let songs = parse_ytm_search_songs(&slim_val);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].video_id, "SLIM_VID_01");
+        assert_eq!(songs[0].title, "Chúng Ta Của Hiện Tại");
+        assert_eq!(songs[0].artist, "Sơn Tùng M-TP");
+        assert_eq!(songs[0].duration_ms, 301_000);
+
+        // Payloads exceeding 2.5 MB must be rejected immediately
+        let oversized = vec![b' '; MAX_INNERTUBE_JSON_BYTES + 1];
+        assert!(parse_slim_innertube_slice(&oversized).is_err());
+    }
+
+    #[test]
+    fn unified_cache_cross_hits_between_ytm_search_smart_radio_and_external_import() {
+        let canonical = CanonicalSong {
+            video_id: "CROSS_VID_99".into(),
+            title: "Tình Yêu Màu Nắng".into(),
+            artist: "Đoàn Thuý Trang & BigDaddy".into(),
+            duration_ms: 309_000,
+            artwork_url: Some("https://lh3.googleusercontent.com/tymn=w226-h226".into()),
+        };
+        let resolved_track = make_sc_candidate(
+            77_701,
+            "Tình Yêu Màu Nắng",
+            "Đoàn Thúy Trang",
+            Some("Đoàn Thúy Trang"),
+            309_000,
+            false,
+            true,
+        )
+        .track;
+
+        canonical_cache_put(&canonical, "Tình yêu màu nắng", resolved_track);
+        assert_eq!(
+            canonical_cache_key(&canonical, "Tình yêu màu nắng"),
+            crate::api::smart_radio::ytm_resolve_cache_key(
+                "Tinh Yeu Mau Nang (Official MV)",
+                "Đoàn Thúy Trang - Topic",
+                false,
+            )
+        );
+
+        // 1. Smart Radio Automix hits with DIFFERENT video_id & tone-placement/collaborator variant (`Thúy` vs `Thuý`)!
+        let automix_alt_vid = crate::api::smart_radio::YtmAutomixTrack {
+            video_id: "ALT_TOPIC_99".into(),
+            title: "Tinh Yeu Mau Nang (Official MV)".into(),
+            artist: "Đoàn Thúy Trang - Topic".into(),
+            duration_ms: 309_000,
+        };
+        let cross_hit =
+            crate::api::smart_radio::get_cached_automix_item(&automix_alt_vid, false)
+                .expect("Smart Radio must cross-hit YTM canonical cache entry");
+        assert_eq!(cross_hit.id, 77_701);
+
+        // 2. Smart Radio Automix also hits via secondary `vid:{video_id}:{mode}` alias even if channel label differs!
+        let automix_same_vid = crate::api::smart_radio::YtmAutomixTrack {
+            video_id: "CROSS_VID_99".into(),
+            title: "Tình Yêu Màu Nắng".into(),
+            artist: "Random Channel Label".into(),
+            duration_ms: 309_000,
+        };
+        assert_eq!(
+            crate::api::smart_radio::get_cached_automix_item(&automix_same_vid, false)
+                .map(|t| t.id),
+            Some(77_701)
+        );
+
+        // 3. External Import (e.g. Spotify track) also hits the same canonical entry!
+        assert_eq!(
+            unified_track_cache_get(
+                Some("spotify:track:cross99"),
+                "Tình Yêu Màu Nắng",
+                "Đoàn Thúy Trang, BigDaddy",
+                0,
+            )
+            .map(|t| t.id),
+            Some(77_701)
+        );
+
+        // 4. Explicit `"cover"` derivative query does NOT collide with clean official cache entry!
+        assert!(canonical_cache_get(&canonical, "Tình yêu màu nắng cover").is_none());
+    }
+
+    #[tokio::test]
+    async fn ytm_backoff_circuit_breaker_trips_on_connect_failure_and_fast_fails() {
+        struct BackoffResetGuard;
+        impl Drop for BackoffResetGuard {
+            fn drop(&mut self) {
+                clear_ytm_backoff();
+            }
+        }
+        let _guard = BackoffResetGuard;
+        clear_ytm_backoff();
+        assert!(!is_ytm_in_backoff());
+
+        // Bind and immediately drop a local listener to obtain a guaranteed closed loopback port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let closed_addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let client = SoundCloudClient::new(None, None).expect("build client");
+        let dead_endpoint = format!("http://{closed_addr}/youtubei/v1/search");
+        let err = client
+            .post_innertube_slim_json(&dead_endpoint, YTM_ORIGIN, true, &json!({"query": "x"}))
+            .await
+            .expect_err("closed port must fail");
+        assert!(err.contains("network error"), "unexpected error: {err}");
+
+        let now = current_unix_secs();
+        let until = YTM_BACKOFF_UNTIL_UNIX.load(Ordering::Acquire);
+        assert!(
+            until >= now + YTM_CIRCUIT_BREAKER_COOLDOWN_SECS - 2,
+            "expected ~45s backoff until >= {}, got {until}",
+            now + YTM_CIRCUIT_BREAKER_COOLDOWN_SECS - 2
+        );
+        assert!(is_ytm_in_backoff_at(now + 10));
+        assert!(!is_ytm_in_backoff_at(now + YTM_CIRCUIT_BREAKER_COOLDOWN_SECS + 5));
+
+        // Subsequent call during cooldown must fail-fast in <50ms without touching the socket!
+        let start = std::time::Instant::now();
+        let fast_err = client
+            .post_innertube_slim_json(&dead_endpoint, YTM_ORIGIN, true, &json!({"query": "x"}))
+            .await
+            .expect_err("circuit breaker must reject immediately");
+        assert!(fast_err.contains("circuit breaker"), "got: {fast_err}");
+        assert!(start.elapsed() < Duration::from_millis(50));
     }
 }
