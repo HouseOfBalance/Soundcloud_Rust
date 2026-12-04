@@ -227,7 +227,7 @@ fn trig_48k() -> &'static [BandTrig; 10] {
 fn headroom_phi_48k() -> &'static [f64; 81] {
     static PHIS: OnceLock<[f64; 81]> = OnceLock::new();
     PHIS.get_or_init(|| {
-        let rate = 48_000.0;
+        let rate: f64 = 48_000.0;
         std::array::from_fn(|k| {
             let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
             phi(f, rate)
