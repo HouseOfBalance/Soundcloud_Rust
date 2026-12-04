@@ -1196,8 +1196,8 @@ mod tests {
         assert_eq!(&head, b"OggS");
         assert_eq!(reader.seek_count(), 1);
 
-        // No-op seek to current position must not trigger an OS seek on next read.
-        reader.seek(SeekFrom::Current(0)).unwrap();
+        // No-op position query must not trigger an OS seek on next read.
+        assert_eq!(reader.stream_position().unwrap(), 4);
         let mut next4 = [0u8; 4];
         reader.read_exact(&mut next4).unwrap();
         assert_eq!(&next4, &payload[4..8]);
@@ -1323,15 +1323,14 @@ mod tests {
 
         // Make track 101 read-only on disk, then play/resolve it: must succeed with 0 write opens
         // and promote 101 ahead of 202 in the in-memory LRU map!
-        let mut perms = fs::metadata(&p_101).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&p_101, perms).unwrap();
+        let orig_perms = fs::metadata(&p_101).unwrap().permissions();
+        let mut perms_ro = orig_perms.clone();
+        perms_ro.set_readonly(true);
+        fs::set_permissions(&p_101, perms_ro).unwrap();
 
         assert_eq!(cache.resolve_valid_cached(101), Some(p_101.clone()));
 
-        let mut perms_rw = fs::metadata(&p_101).unwrap().permissions();
-        perms_rw.set_readonly(false);
-        fs::set_permissions(&p_101, perms_rw).unwrap();
+        fs::set_permissions(&p_101, orig_perms).unwrap();
 
         cache.enforce_limit(1, None);
         assert!(p_101.exists(), "recently resolved track 101 must survive LRU");
