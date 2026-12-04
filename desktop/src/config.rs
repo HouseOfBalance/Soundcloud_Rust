@@ -1,5 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -305,29 +307,120 @@ pub fn normalize_oauth_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Resolves the config file path and audio cache directory.
-/// Supports portable mode when `config.json` already exists beside the executable.
-pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable_cfg = exe_dir.join("config.json");
-            if portable_cfg.exists() {
-                let cache_dir = exe_dir.join("cache").join("audio");
-                return (portable_cfg, cache_dir);
-            }
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Verifies that `dir` can be created and actually written to (catching read-only `Program Files`,
+/// write-protected USB sticks, and locked cybercafe shares where directory metadata bits lie).
+pub fn probe_dir_writable(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".motly_write_probe_{}_{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut f| {
+            f.write_all(b"ok")?;
+            f.flush()
+        })
+        .is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// Selects a writable audio cache directory: `preferred` if writable, else `proj_cache_root/audio`
+/// if writable, else `%TEMP%/MotlySCL/audio`.
+pub fn resolve_writable_cache_dir_with(
+    preferred: &Path,
+    proj_cache_root: Option<&Path>,
+    temp_root: &Path,
+) -> PathBuf {
+    if probe_dir_writable(preferred) {
+        return preferred.to_path_buf();
+    }
+    if let Some(root) = proj_cache_root {
+        let cand = root.join("audio");
+        if cand != preferred && probe_dir_writable(&cand) {
+            return cand;
+        }
+    }
+    let fallback = temp_root.join("MotlySCL").join("audio");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn resolve_app_paths_with(
+    exe_dir: Option<&Path>,
+    proj_dirs: Option<(&Path, &Path)>,
+    temp_root: &Path,
+) -> (PathBuf, PathBuf) {
+    let proj_cfg_root = proj_dirs.map(|(cfg, _)| cfg);
+    let proj_cache_root = proj_dirs.map(|(_, cache)| cache);
+
+    if let Some(dir) = exe_dir {
+        let portable_cfg = dir.join("config.json");
+        if portable_cfg.exists() {
+            let portable_cache = dir.join("cache").join("audio");
+            let cache_dir =
+                resolve_writable_cache_dir_with(&portable_cache, proj_cache_root, temp_root);
+            let cfg_path = if probe_dir_writable(dir) {
+                portable_cfg
+            } else {
+                let writable_cfg_dir = proj_cfg_root
+                    .filter(|p| probe_dir_writable(p))
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| {
+                        let t = temp_root.join("MotlySCL");
+                        let _ = fs::create_dir_all(&t);
+                        t
+                    });
+                let target_cfg = writable_cfg_dir.join("config.json");
+                if !target_cfg.exists() {
+                    let _ = fs::copy(&portable_cfg, &target_cfg);
+                }
+                target_cfg
+            };
+            return (cfg_path, cache_dir);
         }
     }
 
-    if let Some(proj) = ProjectDirs::from("com", "MotlySCL", "MotlySCL") {
-        let cfg = proj.config_dir().join("config.json");
-        let cache = proj.cache_dir().join("audio");
-        return (cfg, cache);
+    if let Some((cfg_root, cache_root)) = proj_dirs {
+        let cfg_path = if probe_dir_writable(cfg_root) {
+            cfg_root.join("config.json")
+        } else {
+            let t = temp_root.join("MotlySCL");
+            let _ = fs::create_dir_all(&t);
+            t.join("config.json")
+        };
+        let proj_cache = cache_root.join("audio");
+        let cache_dir = resolve_writable_cache_dir_with(&proj_cache, None, temp_root);
+        return (cfg_path, cache_dir);
     }
 
-    (
-        PathBuf::from("config.json"),
-        std::env::temp_dir().join("MotlySCL").join("audio"),
-    )
+    let fallback_root = temp_root.join("MotlySCL");
+    let _ = fs::create_dir_all(fallback_root.join("audio"));
+    (PathBuf::from("config.json"), fallback_root.join("audio"))
+}
+
+/// Resolves the config file path and audio cache directory.
+/// Supports portable mode when `config.json` already exists beside the executable,
+/// falling back to `ProjectDirs` or `%TEMP%\MotlySCL\audio` when the candidate directory is read-only.
+pub fn resolve_app_paths() -> (PathBuf, PathBuf) {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let proj = ProjectDirs::from("com", "MotlySCL", "MotlySCL");
+    let proj_refs = proj.as_ref().map(|p| (p.config_dir(), p.cache_dir()));
+    let temp_root = std::env::temp_dir();
+    resolve_app_paths_with(exe_dir, proj_refs, &temp_root)
 }
 
 fn unprotect_optional_secret<F>(
@@ -472,7 +565,6 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -814,5 +906,85 @@ mod tests {
 
         crate::api::adblock::apply_config(true, false);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_app_paths_and_probe_dir_writable_fallback_on_readonly_dirs() {
+        assert!(!probe_dir_writable(Path::new("")));
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "motly_cfg_ro_paths_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let writable_exe = root.join("portable_rw");
+        let blocked_exe = root.join("portable_blocked");
+        let proj_cfg = root.join("appdata_cfg");
+        let proj_cache = root.join("appdata_cache");
+        let temp_fb = root.join("temp_fb");
+        fs::create_dir_all(&writable_exe).unwrap();
+        fs::create_dir_all(&blocked_exe).unwrap();
+
+        // 1. Writable portable directory uses exe_dir/config.json + exe_dir/cache/audio cleanly.
+        fs::write(writable_exe.join("config.json"), r#"{"volume":0.55}"#).unwrap();
+        let (cfg1, cache1) = resolve_app_paths_with(
+            Some(&writable_exe),
+            Some((&proj_cfg, &proj_cache)),
+            &temp_fb,
+        );
+        assert_eq!(cfg1, writable_exe.join("config.json"));
+        assert_eq!(cache1, writable_exe.join("cache").join("audio"));
+        assert!(probe_dir_writable(&cache1));
+
+        // 2. Portable directory whose cache path cannot be created/written falls back to ProjectDirs cache.
+        fs::write(blocked_exe.join("config.json"), r#"{"volume":0.33}"#).unwrap();
+        // A regular file at `blocked_exe/cache` guarantees `create_dir_all(cache/audio)` fails on all OSes.
+        fs::write(blocked_exe.join("cache"), b"readonly_blocker").unwrap();
+        assert!(!probe_dir_writable(&blocked_exe.join("cache").join("audio")));
+
+        let (_, cache2) = resolve_app_paths_with(
+            Some(&blocked_exe),
+            Some((&proj_cfg, &proj_cache)),
+            &temp_fb,
+        );
+        assert_eq!(cache2, proj_cache.join("audio"));
+        assert!(probe_dir_writable(&cache2));
+
+        // 3. When ProjectDirs cache is also unwritable, falls back to temp_root/MotlySCL/audio.
+        let blocked_proj_cache = root.join("proj_cache_file_blocker");
+        fs::write(&blocked_proj_cache, b"readonly_proj_cache").unwrap();
+        let (_, cache3) = resolve_app_paths_with(
+            Some(&blocked_exe),
+            Some((&proj_cfg, &blocked_proj_cache)),
+            &temp_fb,
+        );
+        assert_eq!(cache3, temp_fb.join("MotlySCL").join("audio"));
+        assert!(probe_dir_writable(&cache3));
+
+        // 4. On Unix (non-root), verify chmod 0o555 read-only portable directory copies config & falls back.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_exe = root.join("portable_chmod_555");
+            fs::create_dir_all(&ro_exe).unwrap();
+            fs::write(ro_exe.join("config.json"), r#"{"volume":0.25}"#).unwrap();
+            fs::set_permissions(&ro_exe, fs::Permissions::from_mode(0o555)).unwrap();
+            if !probe_dir_writable(&ro_exe) {
+                let ro_proj_cfg = root.join("ro_appdata_cfg");
+                let ro_proj_cache = root.join("ro_appdata_cache");
+                let (cfg_ro, cache_ro) = resolve_app_paths_with(
+                    Some(&ro_exe),
+                    Some((&ro_proj_cfg, &ro_proj_cache)),
+                    &temp_fb,
+                );
+                assert_eq!(cfg_ro, ro_proj_cfg.join("config.json"));
+                assert_eq!(cache_ro, ro_proj_cache.join("audio"));
+                assert!(cfg_ro.exists(), "portable seed config.json should be copied");
+            }
+            let _ = fs::set_permissions(&ro_exe, fs::Permissions::from_mode(0o755));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

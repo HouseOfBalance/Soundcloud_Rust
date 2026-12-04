@@ -285,15 +285,8 @@ pub fn response_db(gains: &Gains, f: f32) -> f32 {
     (10.0 * prod.max(1e-12).log10()) as f32
 }
 
-/// Computes automatic pre-attenuation (dB <= 0) so boosted bands stay below 0 dBFS.
-fn headroom_db(gains: &Gains, rate: f64) -> f32 {
-    let local_trig;
-    let trig: &[BandTrig; 10] = if (rate - 48_000.0).abs() < 1e-6 {
-        trig_48k()
-    } else {
-        local_trig = BandTrig::table_for_rate(rate);
-        &local_trig
-    };
+/// Computes automatic pre-attenuation (dB <= 0) using a prebuilt `BandTrig` table for `rate`.
+fn headroom_db_with_trig(gains: &Gains, rate: f64, trig: &[BandTrig; 10]) -> f32 {
     let coefs: [Coefs; 10] = std::array::from_fn(|i| trig[i].design(gains[i]));
     let mut peak = 0.0f64;
     if (rate - 48_000.0).abs() < 1e-6 {
@@ -320,6 +313,18 @@ fn headroom_db(gains: &Gains, rate: f64) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Computes automatic pre-attenuation (dB <= 0) so boosted bands stay below 0 dBFS.
+fn headroom_db(gains: &Gains, rate: f64) -> f32 {
+    let local_trig;
+    let trig: &[BandTrig; 10] = if (rate - 48_000.0).abs() < 1e-6 {
+        trig_48k()
+    } else {
+        local_trig = BandTrig::table_for_rate(rate);
+        &local_trig
+    };
+    headroom_db_with_trig(gains, rate, trig)
 }
 
 /// Lock-free atomic EQ parameters shared between UI and audio decoding threads.
@@ -379,17 +384,32 @@ impl EqParams {
             .any(|g| f32::from_bits(g.load(Ordering::Relaxed)).abs() > 0.05)
     }
 
+    #[cfg(test)]
     fn read_snapshot(&self) -> (u32, Gains, f32) {
+        self.read_snapshot_for_rate(48_000.0, trig_48k())
+    }
+
+    fn read_snapshot_for_rate(&self, rate: f64, band_trig: &[BandTrig; 10]) -> (u32, Gains, f32) {
         let ver = self.version.load(Ordering::Acquire);
         let on = self.enabled.load(Ordering::Relaxed);
         let no_clip = self.no_clip.load(Ordering::Relaxed);
         let gains = if on {
-            std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)))
+            std::array::from_fn(|i| {
+                if band_trig[i].enabled {
+                    f32::from_bits(self.gains[i].load(Ordering::Relaxed))
+                } else {
+                    0.0
+                }
+            })
         } else {
             [0.0; 10]
         };
         let pre = if on && no_clip {
-            f32::from_bits(self.headroom_bits.load(Ordering::Relaxed))
+            if (rate - 48_000.0).abs() < 100.0 {
+                f32::from_bits(self.headroom_bits.load(Ordering::Relaxed))
+            } else {
+                headroom_db_with_trig(&gains, rate, band_trig)
+            }
         } else {
             0.0
         };
@@ -399,6 +419,7 @@ impl EqParams {
 
 struct EqFilter {
     params: Arc<EqParams>,
+    rate: f64,
     band_trig: [BandTrig; 10],
     seen_ver: u32,
     target_gains: Gains,
@@ -422,7 +443,7 @@ impl EqFilter {
         } else {
             BandTrig::table_for_rate(rate_f)
         };
-        let (ver, gains, pre) = params.read_snapshot();
+        let (ver, gains, pre) = params.read_snapshot_for_rate(rate_f, &band_trig);
         let coefs = std::array::from_fn(|i| band_trig[i].design(gains[i]));
         let active = gains.iter().any(|g| g.abs() > 0.001) || pre.abs() > 0.001;
         let ch = channels.max(1) as usize;
@@ -433,6 +454,7 @@ impl EqFilter {
         };
         Self {
             params,
+            rate: rate_f,
             band_trig,
             seen_ver: ver,
             target_gains: gains,
@@ -452,7 +474,8 @@ impl EqFilter {
     fn update_block(&mut self) {
         let ver = self.params.version.load(Ordering::Acquire);
         if ver != self.seen_ver {
-            let (new_ver, gains, pre) = self.params.read_snapshot();
+            let (new_ver, gains, pre) =
+                self.params.read_snapshot_for_rate(self.rate, &self.band_trig);
             self.seen_ver = new_ver;
             self.target_gains = gains;
             self.target_pre = pre;
@@ -823,6 +846,69 @@ mod tests {
         assert_eq!(surround_eq.extra_state.len(), 2);
         for ch in 0..4 {
             assert!(surround_eq.process(0.25, ch).is_finite());
+        }
+    }
+
+    #[test]
+    fn eq_filter_headroom_at_8khz_ignores_nyquist_bands_and_scales_across_sample_rates() {
+        // Boost ONLY 4 kHz, 8 kHz, and 16 kHz (+9 dB each) with auto-headroom enabled:
+        // at 8 kHz (0.45 * 8000 = 3600 Hz), all 3 bands are inactive and must NOT attenuate!
+        let params = Arc::new(EqParams::default());
+        let treble_only = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0, 9.0];
+        params.set(true, &treble_only, true);
+
+        let mut eq_8k = EqFilter::new(params.clone(), 8_000, 1);
+        let eq_48k = EqFilter::new(params.clone(), 48_000, 1);
+        assert_eq!(
+            eq_8k.target_pre, 0.0,
+            "8 kHz filter must ignore boosted 4k..16k bands above 3600 Hz"
+        );
+        assert!(!eq_8k.active, "8 kHz filter with only >3.6kHz boosts must bypass");
+        assert!(
+            eq_48k.target_pre < -8.0,
+            "48 kHz filter must attenuate boosted 4k..16k stack, got {}",
+            eq_48k.target_pre
+        );
+        let gain_1k_at_8k = sine_gain_db(&mut eq_8k, 1000.0, 8_000.0);
+        assert!(
+            gain_1k_at_8k.abs() < 0.01,
+            "8 kHz 1 kHz tone must stay at 0 dB, got {gain_1k_at_8k}"
+        );
+
+        // Live version update at 8 kHz, 44.1 kHz, 96 kHz, and 192 kHz computes exact rate headroom.
+        let mixed_curve = [0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 12.0, 12.0, 12.0];
+        params.set(true, &mixed_curve, true);
+        // Trigger a block boundary on eq_8k so update_block picks up the new version.
+        for _ in 0..BLOCK_FRAMES {
+            let _ = eq_8k.process(0.1, 0);
+        }
+        let expected_8k = headroom_db(&[0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0], 8_000.0);
+        assert!(
+            (eq_8k.target_pre - expected_8k).abs() < 1e-5,
+            "8 kHz live update headroom {} != expected {expected_8k}",
+            eq_8k.target_pre
+        );
+        assert!(
+            eq_8k.target_pre > -5.0,
+            "8 kHz headroom must reflect only +4 dB @ 1kHz, not +12 dB treble"
+        );
+
+        for rate in [16_000u32, 44_100, 96_000, 192_000] {
+            let eq_r = EqFilter::new(params.clone(), rate, 2);
+            let trig = BandTrig::table_for_rate(rate as f64);
+            let active_gains: Gains = std::array::from_fn(|i| {
+                if trig[i].enabled {
+                    mixed_curve[i]
+                } else {
+                    0.0
+                }
+            });
+            let expected = headroom_db(&active_gains, rate as f64);
+            assert!(
+                (eq_r.target_pre - expected).abs() < 1e-5,
+                "rate={rate}: target_pre {} != expected {expected}",
+                eq_r.target_pre
+            );
         }
     }
 }
