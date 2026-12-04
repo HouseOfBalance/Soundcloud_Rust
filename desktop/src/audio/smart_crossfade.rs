@@ -22,7 +22,7 @@ use std::time::Duration;
 use rodio::source::SeekError;
 use rodio::{Decoder, Source};
 
-use crate::audio::decode::{is_ogg_opus, open_raw_cached_source, OpusSource, PanicSafeSource};
+use crate::audio::decode::{is_ogg_opus, open_raw_cached_source, OpusSource};
 use crate::audio::dsp::DspParams;
 
 /// Minimum track length eligible for automatic outro silence/fade trimming.
@@ -200,18 +200,32 @@ fn collect_tail_ring<S: Source>(
                 cancelled: true,
             };
         }
-        let mut sum_sq = 0.0f64;
-        let mut count = 0usize;
-        for _ in 0..win_samples {
-            let Some(s) = source.next() else {
+        let win_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut sum_sq = 0.0f64;
+            let mut count = 0usize;
+            let mut hit_eof = false;
+            for _ in 0..win_samples {
+                let Some(s) = source.next() else {
+                    hit_eof = true;
+                    break;
+                };
+                if s.is_finite() {
+                    let v = s as f64;
+                    sum_sq += v * v;
+                }
+                count += 1;
+            }
+            (sum_sq, count, hit_eof)
+        }));
+        let (sum_sq, count, hit_eof) = match win_res {
+            Ok(v) => v,
+            Err(_) => {
                 eof_reached = true;
                 break;
-            };
-            if s.is_finite() {
-                let v = s as f64;
-                sum_sq += v * v;
             }
-            count += 1;
+        };
+        if hit_eof {
+            eof_reached = true;
         }
         if count == 0 {
             eof_reached = true;
@@ -243,16 +257,21 @@ fn collect_tail_ring<S: Source>(
         // Distinguish an exact `max_scan_windows` track length (or tiny trailing codec padding
         // `< win_samples / 2`) from a truncated mid-song cap hit on a long mix.
         let pad_limit = win_samples / 2;
-        let mut extra = 0usize;
-        loop {
-            if source.next().is_none() {
-                eof_reached = true;
-                break;
+        let hit_eof = catch_unwind(AssertUnwindSafe(|| {
+            let mut extra = 0usize;
+            loop {
+                if source.next().is_none() {
+                    return true;
+                }
+                extra += 1;
+                if extra >= pad_limit {
+                    return false;
+                }
             }
-            extra += 1;
-            if extra >= pad_limit {
-                break;
-            }
+        }))
+        .unwrap_or(true);
+        if hit_eof {
+            eof_reached = true;
         }
     }
 
@@ -439,8 +458,8 @@ impl Seek for TailWindowReader {
 }
 
 enum TailSliceSource {
-    Opus(Box<PanicSafeSource<OpusSource<BufReader<TailWindowReader>>>>),
-    Standard(Box<PanicSafeSource<Decoder<BufReader<TailWindowReader>>>>),
+    Opus(Box<OpusSource<BufReader<TailWindowReader>>>),
+    Standard(Box<Decoder<BufReader<TailWindowReader>>>),
 }
 
 impl Iterator for TailSliceSource {
@@ -682,18 +701,25 @@ fn open_tail_slice_source(path: &Path, byte_len: u64, head: &[u8]) -> Option<Tai
         let buffered = BufReader::with_capacity(TAIL_READ_BUF_BYTES, reader);
 
         if is_ogg_opus(head) {
-            let source =
-                catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered))).ok()?.ok()?;
-            let safe = PanicSafeSource::try_new(source).ok()?;
-            Some(TailSliceSource::Opus(Box::new(safe)))
+            let source = catch_unwind(AssertUnwindSafe(|| {
+                let s = OpusSource::from_reader(buffered).ok()?;
+                let _ = (s.channels(), s.sample_rate());
+                Some(s)
+            }))
+            .ok()??;
+            Some(TailSliceSource::Opus(Box::new(source)))
         } else {
             let builder = Decoder::builder()
                 .with_data(buffered)
                 .with_seekable(false)
                 .with_byte_len(total_len);
-            let source = catch_unwind(AssertUnwindSafe(|| builder.build())).ok()?.ok()?;
-            let safe = PanicSafeSource::try_new(source).ok()?;
-            Some(TailSliceSource::Standard(Box::new(safe)))
+            let source = catch_unwind(AssertUnwindSafe(|| {
+                let s = builder.build().ok()?;
+                let _ = (s.channels(), s.sample_rate());
+                Some(s)
+            }))
+            .ok()??;
+            Some(TailSliceSource::Standard(Box::new(source)))
         }
     } else {
         file.seek(SeekFrom::Start(raw_start)).ok()?;
@@ -713,9 +739,13 @@ fn open_tail_slice_source(path: &Path, byte_len: u64, head: &[u8]) -> Option<Tai
             .with_data(buffered)
             .with_seekable(false)
             .with_byte_len(tail_len);
-        let source = catch_unwind(AssertUnwindSafe(|| builder.build())).ok()?.ok()?;
-        let safe = PanicSafeSource::try_new(source).ok()?;
-        Some(TailSliceSource::Standard(Box::new(safe)))
+        let source = catch_unwind(AssertUnwindSafe(|| {
+            let s = builder.build().ok()?;
+            let _ = (s.channels(), s.sample_rate());
+            Some(s)
+        }))
+        .ok()??;
+        Some(TailSliceSource::Standard(Box::new(source)))
     }
 }
 
@@ -1523,25 +1553,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        // 1) Build 2,000 valid silent MPEG-1 Layer 3 frames (44.1 kHz, 128 kbps, Mono => 417 B/frame,
-        //    total 834 KB > TAIL_SLICE_BYTES 640 KB, ~52.24 s >= 45 s).
-        //    `raw_start = 834_000 - 655_360 = 178_640` lands mid-frame (`178_640 % 417 == 164`),
+        // 1) Build 2,400 valid silent MPEG-1 Layer 3 frames (44.1 kHz, 128 kbps, Mono => 417 B/frame,
+        //    total 1,000,800 B > TAIL_SLICE_BYTES 640 KB, ~62.69 s >= 45 s, 2,764,800 total samples).
+        //    `raw_start = 1_000_800 - 655_360 = 345_440` lands mid-frame (`345_440 % 417 == 164`),
         //    exercising `find_stream_frame_sync` + `TailWindowReader` + `scan_source_tail`!
         let mp3_path = tmp_dir.join("tail_scan_test.mp3");
-        let mut mp3_bytes = Vec::with_capacity(2_000 * 417);
-        for _ in 0..2_000 {
+        let total_mp3_frames = 2_400usize;
+        let mut mp3_bytes = Vec::with_capacity(total_mp3_frames * 417);
+        for _ in 0..total_mp3_frames {
             mp3_bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
             mp3_bytes.resize(mp3_bytes.len() + 413, 0);
         }
         std::fs::write(&mp3_path, &mp3_bytes).unwrap();
 
         let head = &mp3_bytes[..64];
-        let t0 = std::time::Instant::now();
-        let mut tail_src =
-            open_tail_slice_source(&mp3_path, mp3_bytes.len() as u64, head)
-                .expect("open_tail_slice_source must sync mid-stream MP3 frames");
-        let tail_res = scan_source_tail(&mut tail_src, 52.24, &|| false);
-        let tail_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let pulled_tail = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tail_src = open_tail_slice_source(&mp3_path, mp3_bytes.len() as u64, head)
+            .expect("open_tail_slice_source must sync mid-stream MP3 frames");
+        let mut counted_tail = CountingSource {
+            inner: tail_src,
+            pulled_samples: pulled_tail.clone(),
+            hide_duration: false,
+        };
+        let tail_res = scan_source_tail(&mut counted_tail, 62.69, &|| false);
         match tail_res {
             TailScanResult::Trim(t) => assert!(
                 (t - MAX_OUTRO_TRIM_SECS).abs() < 1e-6,
@@ -1549,13 +1583,17 @@ mod tests {
             ),
             _ => panic!("expected TailScanResult::Trim from raw byte-tail slice"),
         }
-        // End-to-end file API must also succeed rapidly.
-        let file_trim = analyze_file_outro_trim(&mp3_path, 52.24, &|| false);
-        assert!((file_trim - MAX_OUTRO_TRIM_SECS).abs() < 1e-6);
+        // Deterministically prove only the ~640 KB tail (~1,571 frames = ~1.81M samples) was decoded,
+        // skipping the leading ~345 KB (~829 frames = ~955k samples)!
+        let decoded_tail_samples = pulled_tail.load(Ordering::Relaxed);
+        let full_track_samples = total_mp3_frames * 1_152;
         assert!(
-            tail_ms < 500.0,
-            "tail slice scan took unexpectedly long in debug test ({tail_ms:.1} ms)"
+            decoded_tail_samples > 0 && decoded_tail_samples < (full_track_samples * 72) / 100,
+            "tail slice should decode only final ~640KB, got {decoded_tail_samples}/{full_track_samples} samples"
         );
+        // End-to-end file API must also succeed rapidly via container seek / tail slice.
+        let file_trim = analyze_file_outro_trim(&mp3_path, 62.69, &|| false);
+        assert!((file_trim - MAX_OUTRO_TRIM_SECS).abs() < 1e-6);
 
         // 2) Verify ADTS two-frame sync skips false 0xFF 0xF1 bytes inside mid-frame payload.
         let mut adts_probe = vec![0x11, 0x22, 0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC, 0xAA];
