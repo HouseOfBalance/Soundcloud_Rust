@@ -136,6 +136,15 @@ pub enum DiscoverEvent {
     WaveformUnavailable {
         track_id: u64,
     },
+    // [smart-radio]
+    SmartRadioLoaded {
+        seed_id: u64,
+        tracks: Vec<Track>,
+    },
+    SmartMixLoaded {
+        tracks: Vec<Track>,
+    },
+    SmartMixFailed(String),
 }
 
 #[derive(Debug, Deserialize)]

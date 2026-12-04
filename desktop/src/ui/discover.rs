@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 
@@ -14,11 +16,38 @@ use crate::api::discover::{
     parse_soundcloud_link, pick_radio_tracks, ChartKind, DiscoverEvent, Resolved,
     PLAYLIST_SEARCH_PAGE, RADIO_FETCH_LIMIT,
 };
+use crate::api::smart_radio::{
+    effective_artist_key, filter_fresh_preserving_spacing, format_smart_mix_toast,
+    publish_global_summary, select_radio_seeds, SmartRadioRequest, TasteProfile, TasteSummary,
+    FAST_SKIP_THRESHOLD_SECS,
+};
 use crate::api::SoundCloudClient;
 use crate::audio::PlaybackSnapshot;
 use crate::i18n::{dtr, playing_from_link_toast, resolve_failed_toast};
+use crate::library::unix_now;
 use crate::models::{AppEvent, NavTab, Playlist, RepeatMode, ToastKind, Track};
 use crate::ui::MotlyApp;
+
+/// Tracks cumulative real listening duration for the currently loaded track so seeks, pauses,
+/// unfocused repaints, and gapless/crossfade transitions never misclassify fast-skips vs completions.
+pub struct ActiveListenSession {
+    pub track: Track,
+    pub listened_secs: f64,
+    pub playing_since: Option<Instant>,
+    pub started_in_session: bool,
+    pub completed_recorded: bool,
+}
+
+impl ActiveListenSession {
+    fn flush_elapsed(&mut self, speed: f32) {
+        if let Some(since) = self.playing_since.take() {
+            let dt = since.elapsed().as_secs_f64() * f64::from(speed.clamp(0.5, 2.0));
+            if dt.is_finite() && dt > 0.0 {
+                self.listened_secs += dt;
+            }
+        }
+    }
+}
 
 /// Sub-sections of the Home tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +96,13 @@ pub struct DiscoverState {
     pub wave_dur_secs: f64,
     pub wave_drag: Option<f64>,
     pub pending_seek: Option<f64>,
+
+    // [smart-radio] Behavioral TasteProfile & 1-click Smart Mix state
+    pub taste_path: PathBuf,
+    pub taste: TasteProfile,
+    pub taste_summary: TasteSummary,
+    pub active_listen: Option<ActiveListenSession>,
+    pub smart_mix_busy: bool,
 }
 
 /// Discover-specific UI intents (common ones reuse `MainViewAction` fields).
@@ -79,6 +115,7 @@ pub struct DiscoverAction {
     pub open_playlist: Option<Playlist>,
     pub play_playlist: Option<Playlist>,
     pub close_playlist: bool,
+    pub start_smart_mix: bool, // [smart-radio]
 }
 
 fn set_liked(list: &mut [Track], track_id: u64, liked: bool) {
@@ -129,9 +166,188 @@ impl MotlyApp {
         self.user.is_some() && self.config.oauth_token.is_some()
     }
 
+    /// [smart-radio] Loads `taste.json` next to `config.json` on startup and syncs tray state.
+    pub(super) fn discover_init(&mut self) {
+        self.discover.taste_path = self.cfg_path.with_file_name("taste.json");
+        self.discover.taste = TasteProfile::load(&self.discover.taste_path);
+        let summary = self.discover.taste.summary(unix_now());
+        self.discover.taste_summary = summary;
+        publish_global_summary(summary);
+        if let Some(restored) = self.current_track().cloned() {
+            self.discover.active_listen = Some(ActiveListenSession {
+                track: restored,
+                listened_secs: 0.0,
+                playing_since: None,
+                started_in_session: false,
+                completed_recorded: false,
+            });
+        }
+        self.discover_sync_headless();
+    }
+
+    /// [smart-radio] Mirrors Smart Radio toggle, learned `TasteProfile`, and recent history into tray state.
+    pub(super) fn discover_sync_headless(&self) {
+        let recent_history: Vec<Track> = self
+            .library
+            .history
+            .entries
+            .iter()
+            .take(24)
+            .map(|e| e.track.clone())
+            .collect();
+        self.headless.sync_smart_radio(
+            self.config.smart_radio,
+            self.discover.taste.clone(),
+            recent_history,
+        );
+    }
+
+    fn discover_save_taste(&mut self) {
+        let now = unix_now();
+        let _ = self
+            .discover
+            .taste
+            .save_atomic(&self.discover.taste_path, now);
+        let summary = self.discover.taste.summary(now);
+        self.discover.taste_summary = summary;
+        publish_global_summary(summary);
+        self.discover_sync_headless();
+    }
+
+    /// [smart-radio] Resets the persisted `TasteProfile` from Settings -> Account & General.
+    pub(super) fn discover_reset_taste(&mut self, ctx: &egui::Context) {
+        self.discover.taste.clear();
+        self.discover_save_taste();
+        let msg = dtr(self.config.language).toast_taste_reset;
+        self.show_toast(ctx, ToastKind::Success, msg);
+    }
+
+    /// [smart-radio] Records natural full completion (`AppEvent::AudioEnded` / gapless `AutoAdvanced`)
+    /// before `play_next(true)` switches `queue_index`.
+    pub(super) fn discover_on_audio_ended(&mut self) {
+        let speed = self.config.playback_speed;
+        let now = unix_now();
+        let completed_track = if let Some(ref mut sess) = self.discover.active_listen {
+            sess.flush_elapsed(speed);
+            if sess.completed_recorded {
+                None
+            } else {
+                sess.completed_recorded = true;
+                Some((sess.track.clone(), sess.listened_secs))
+            }
+        } else {
+            self.current_track()
+                .cloned()
+                .map(|t| {
+                    let dur_s = t.duration_ms as f64 / 1000.0;
+                    (t, dur_s)
+                })
+        };
+        if let Some((track, secs)) = completed_track {
+            self.discover.taste.record_listen(&track, secs, true, now);
+            self.discover_save_taste();
+        }
+    }
+
+    /// [smart-radio] Flushes behavioral listen/skip telemetry for the outgoing track right before
+    /// `play_queue_at(index)` starts a new track.
+    pub(super) fn discover_before_play_index(&mut self, next_index: usize) {
+        let Some(next_track) = self.queue.get(next_index).cloned() else {
+            return;
+        };
+        let speed = self.config.playback_speed;
+        if let Some(mut prev) = self.discover.active_listen.take() {
+            prev.flush_elapsed(speed);
+            if !prev.completed_recorded && prev.started_in_session {
+                let now = unix_now();
+                self.discover
+                    .taste
+                    .record_listen(&prev.track, prev.listened_secs, false, now);
+                self.discover_save_taste();
+            }
+        }
+        self.discover.active_listen = Some(ActiveListenSession {
+            track: next_track,
+            listened_secs: 0.0,
+            playing_since: None,
+            started_in_session: true,
+            completed_recorded: false,
+        });
+    }
+
+    fn discover_update_listen_tracker(&mut self, snap: &PlaybackSnapshot) {
+        let tray_signals = self.headless.take_smart_radio_signals();
+        if !tray_signals.is_empty() {
+            for sig in tray_signals {
+                self.discover.taste.record_listen(
+                    &sig.track,
+                    sig.listened_secs,
+                    sig.ended_naturally,
+                    sig.at_unix,
+                );
+            }
+            self.discover_save_taste();
+            self.discover.active_listen = self.current_track().cloned().map(|t| ActiveListenSession {
+                track: t,
+                listened_secs: 0.0,
+                playing_since: (snap.has_track && snap.is_playing && !self.is_buffering)
+                    .then(Instant::now),
+                started_in_session: snap.is_playing || self.is_buffering,
+                completed_recorded: false,
+            });
+            return;
+        }
+
+        let speed = self.config.playback_speed;
+        let actively_playing = snap.has_track && snap.is_playing && !self.is_buffering;
+        let cur_track = self.current_track().cloned();
+
+        match (self.discover.active_listen.take(), cur_track) {
+            (Some(mut sess), Some(cur)) if sess.track.id == cur.id => {
+                sess.flush_elapsed(speed);
+                if actively_playing {
+                    sess.started_in_session = true;
+                    sess.playing_since = Some(Instant::now());
+                }
+                self.discover.active_listen = Some(sess);
+            }
+            (Some(mut prev), next_opt) => {
+                prev.flush_elapsed(speed);
+                let should_record = !prev.completed_recorded
+                    && prev.started_in_session
+                    && (next_opt.is_some() || prev.listened_secs >= FAST_SKIP_THRESHOLD_SECS);
+                if should_record {
+                    let now = unix_now();
+                    self.discover
+                        .taste
+                        .record_listen(&prev.track, prev.listened_secs, false, now);
+                    self.discover_save_taste();
+                }
+                self.discover.active_listen = next_opt.map(|t| ActiveListenSession {
+                    track: t,
+                    listened_secs: 0.0,
+                    playing_since: actively_playing.then(Instant::now),
+                    started_in_session: actively_playing || self.is_buffering,
+                    completed_recorded: false,
+                });
+            }
+            (None, Some(cur)) => {
+                self.discover.active_listen = Some(ActiveListenSession {
+                    track: cur,
+                    listened_secs: 0.0,
+                    playing_since: actively_playing.then(Instant::now),
+                    started_in_session: actively_playing || self.is_buffering,
+                    completed_recorded: false,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
     /// Per-frame hook (before the main stage renders): mirrors playback for the waveform bar
     /// and lazily fetches the current track's waveform while Now Playing is visible.
     pub(super) fn discover_pre_frame(&mut self, snap: &PlaybackSnapshot) {
+        self.discover_update_listen_tracker(snap); // [smart-radio]
         self.discover.wave_has_track = snap.has_track;
         self.discover.wave_pos_secs = snap.position_secs;
         self.discover.wave_dur_secs = snap.duration_secs;
@@ -189,6 +405,9 @@ impl MotlyApp {
         }
         if let Some(pl) = act.play_playlist {
             self.discover_play_playlist(pl);
+        }
+        if act.start_smart_mix {
+            self.discover_start_smart_mix();
         }
         if self.active_tab == NavTab::Home && !self.profile_view_open && !self.now_playing_open {
             self.discover_ensure_home_loaded();
@@ -340,26 +559,96 @@ impl MotlyApp {
     }
 
     /// Hook in `play_next`: when the queue ended (Repeat Off), fetch related tracks for the
-    /// last played track and keep playing.
+    /// last played track (multi-seed Smart Radio when enabled) and keep playing.
     pub(super) fn discover_start_radio(&mut self) {
         if !self.config.autoplay_radio || self.repeat != RepeatMode::Off || self.discover.radio_busy
         {
             return;
         }
-        let Some(seed_id) = self.current_track().map(|t| t.id) else {
+        let Some(seed_track) = self.current_track().cloned() else {
             return;
         };
+        let seed_id = seed_track.id;
         self.discover.radio_busy = true;
         let client = self.client.clone();
+
+        if self.config.smart_radio {
+            let req = SmartRadioRequest::from_app_state(
+                Some(&seed_track),
+                &self.queue,
+                &self.library.history,
+                &self.likes_tracks,
+                &self.discover.charts,
+                &self.discover.taste,
+                unix_now(),
+            );
+            self.discover_spawn(async move {
+                match client.fetch_smart_radio_tracks(&req).await {
+                    Ok(tracks) => DiscoverEvent::SmartRadioLoaded { seed_id, tracks },
+                    Err(_) => DiscoverEvent::RadioFailed { seed_id },
+                }
+            });
+        } else {
+            self.discover_spawn(async move {
+                match client.fetch_related_tracks(seed_id, RADIO_FETCH_LIMIT).await {
+                    Ok(tracks) => DiscoverEvent::RadioLoaded { seed_id, tracks },
+                    Err(_) => DiscoverEvent::RadioFailed { seed_id },
+                }
+            });
+        }
+    }
+
+    /// [smart-radio] Launches a fresh 1-click Smart Mix queue from Home using top learned
+    /// favorite artists/tracks, recent history, likes, or trending fallback seeds.
+    fn discover_start_smart_mix(&mut self) {
+        if self.discover.smart_mix_busy {
+            return;
+        }
+        self.discover.smart_mix_busy = true;
+
+        let mut fallback_pool: Vec<Track> = Vec::new();
+        if let Some(cur) = self.current_track().cloned() {
+            fallback_pool.push(cur);
+        }
+        extend_unique(&mut fallback_pool, self.discover.stream.clone());
+        extend_unique(&mut fallback_pool, self.discover.charts.clone());
+        extend_unique(&mut fallback_pool, self.search_results.clone());
+
+        let mut req = SmartRadioRequest::from_app_state(
+            None,
+            &[],
+            &self.library.history,
+            &self.likes_tracks,
+            &fallback_pool,
+            &self.discover.taste,
+            unix_now(),
+        );
+        let client = self.client.clone();
         self.discover_spawn(async move {
-            match client.fetch_related_tracks(seed_id, RADIO_FETCH_LIMIT).await {
-                Ok(tracks) => DiscoverEvent::RadioLoaded { seed_id, tracks },
-                Err(_) => DiscoverEvent::RadioFailed { seed_id },
+            if req.seeds.is_empty() {
+                match client.fetch_chart_page(ChartKind::Trending, 0, None).await {
+                    Ok((chart_tracks, _)) => {
+                        req.seeds = select_radio_seeds(
+                            None,
+                            &[],
+                            &[],
+                            &chart_tracks,
+                            &req.taste,
+                            req.now_unix,
+                        );
+                    }
+                    Err(e) => return DiscoverEvent::SmartMixFailed(e),
+                }
+            }
+            match client.fetch_smart_radio_tracks(&req).await {
+                Ok(tracks) => DiscoverEvent::SmartMixLoaded { tracks },
+                Err(e) => DiscoverEvent::SmartMixFailed(e),
             }
         });
     }
 
-    /// Hook at the end of `apply_like_state`: keeps hearts in discover lists in sync.
+    /// Hook at the end of `apply_like_state`: keeps hearts in discover lists in sync and
+    /// records explicit like/unlike boosts (`+2.5` / `-2.0`) in `TasteProfile`.
     pub(super) fn discover_apply_like_state(&mut self, track_id: u64, liked: bool) {
         set_liked(&mut self.discover.stream, track_id, liked);
         set_liked(&mut self.discover.charts, track_id, liked);
@@ -371,6 +660,22 @@ impl MotlyApp {
         {
             set_liked(&mut pl.tracks, track_id, liked);
         }
+
+        // [smart-radio] Locate track metadata so artist & token affinities update alongside track_id.
+        let found = self
+            .queue
+            .iter()
+            .chain(self.likes_tracks.iter())
+            .chain(self.search_results.iter())
+            .chain(self.discover.stream.iter())
+            .chain(self.discover.charts.iter())
+            .chain(self.library.history.entries.iter().map(|e| &e.track))
+            .find(|t| t.id == track_id)
+            .cloned();
+        self.discover
+            .taste
+            .record_like(found.as_ref(), track_id, liked, unix_now());
+        self.discover_save_taste();
     }
 
     /// Hook in `drain_events` for `AppEvent::Discover`.
@@ -553,6 +858,49 @@ impl MotlyApp {
                 if self.discover.wave_track_id == Some(track_id) {
                     self.discover.wave_bars = Vec::new();
                 }
+            }
+            // [smart-radio]
+            DiscoverEvent::SmartRadioLoaded { seed_id, tracks } => {
+                self.discover.radio_busy = false;
+                let still_at_end = self.current_track().map(|t| t.id) == Some(seed_id)
+                    && self.queue_index.is_some_and(|i| i + 1 >= self.queue.len())
+                    && !self.is_buffering
+                    && !self.audio.snapshot().is_playing;
+                if !still_at_end {
+                    return;
+                }
+                let prev_artist = self.current_track().and_then(effective_artist_key);
+                let existing: HashSet<u64> = self.queue.iter().map(|t| t.id).collect();
+                let picked = filter_fresh_preserving_spacing(tracks, &existing, prev_artist);
+                if picked.is_empty() {
+                    self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_radio_none);
+                    return;
+                }
+                let start = self.queue.len();
+                self.queue.extend(picked);
+                self.play_queue_at(start);
+                self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_smart_radio_continue);
+            }
+            DiscoverEvent::SmartMixLoaded { tracks } => {
+                self.discover.smart_mix_busy = false;
+                if tracks.is_empty() {
+                    self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_radio_none);
+                    return;
+                }
+                let count = tracks.len();
+                self.queue = tracks;
+                self.shuffle = false;
+                self.repeat = RepeatMode::Off;
+                self.play_queue_at(0);
+                self.show_toast(
+                    ctx,
+                    ToastKind::Success,
+                    format_smart_mix_toast(lang, count),
+                );
+            }
+            DiscoverEvent::SmartMixFailed(err) => {
+                self.discover.smart_mix_busy = false;
+                self.show_toast(ctx, ToastKind::Error, err);
             }
         }
     }
