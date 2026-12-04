@@ -217,6 +217,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 ui,
                 top_rect,
                 props.search_query,
+                *props.search_mode,
                 props.search_busy,
                 props.user,
                 props.accent,
@@ -466,6 +467,7 @@ fn render_top_bar(
     ui: &mut Ui,
     rect: Rect,
     search_query: &mut String,
+    search_mode: SearchMode,
     search_busy: bool,
     user: Option<&User>,
     accent: Color32,
@@ -513,6 +515,11 @@ fn render_top_bar(
         pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
         pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
     );
+    let hint = if search_mode == SearchMode::Users {
+        s.search_placeholder
+    } else {
+        s.search_placeholder_links
+    };
     let edit = ui.put(
         text_rect,
         egui::TextEdit::singleline(search_query)
@@ -520,7 +527,7 @@ fn render_top_bar(
             .frame(false)
             .font(regular(13.5))
             .hint_text(
-                egui::RichText::new(s.search_placeholder_links)
+                egui::RichText::new(hint)
                     .font(regular(13.5))
                     .color(TEXT_MUTED),
             ),
