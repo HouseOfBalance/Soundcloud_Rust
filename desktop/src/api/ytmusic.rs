@@ -1660,7 +1660,8 @@ impl SoundCloudClient {
                     .resolve_canonical_songs_to_tracks(&songs[..take_n], trimmed, limit)
                     .await;
                 if !resolved.is_empty() {
-                    return Ok((resolved, has_more_canonical || resolved.len() >= 8));
+                    let has_more = has_more_canonical || resolved.len() >= 8;
+                    return Ok((resolved, has_more));
                 }
             }
         }
