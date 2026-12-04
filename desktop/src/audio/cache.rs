@@ -683,31 +683,32 @@ impl StreamSink for DiskStreamSink {
         }
         let flushed_delta = {
             let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.sniff.len() < AUDIO_SNIFF_LEN {
-                let take = (AUDIO_SNIFF_LEN - guard.sniff.len()).min(bytes.len());
-                guard.sniff.extend_from_slice(&bytes[..take]);
+            let state = &mut *guard;
+            if state.sniff.len() < AUDIO_SNIFF_LEN {
+                let take = (AUDIO_SNIFF_LEN - state.sniff.len()).min(bytes.len());
+                state.sniff.extend_from_slice(&bytes[..take]);
             }
-            let writer = guard
+            let writer = state
                 .writer
                 .as_mut()
                 .ok_or_else(|| "Stream writer already closed".to_string())?;
             writer
                 .write_all(bytes)
                 .map_err(|e| format!("Disk cache write failed: {e}"))?;
-            guard.unflushed_bytes += bytes.len();
+            state.unflushed_bytes += bytes.len();
 
-            let should_flush = (guard.total_flushed < INITIAL_FAST_FLUSH_LIMIT
-                && guard.unflushed_bytes >= INITIAL_FAST_FLUSH_CHUNK)
+            let should_flush = (state.total_flushed < INITIAL_FAST_FLUSH_LIMIT
+                && state.unflushed_bytes >= INITIAL_FAST_FLUSH_CHUNK)
                 || is_stream_waiting()
-                || guard.unflushed_bytes >= FLUSH_THRESHOLD_BYTES;
+                || state.unflushed_bytes >= FLUSH_THRESHOLD_BYTES;
 
             if should_flush {
                 writer
                     .flush()
                     .map_err(|e| format!("Disk cache flush failed: {e}"))?;
-                let delta = guard.unflushed_bytes as u64;
-                guard.unflushed_bytes = 0;
-                guard.total_flushed += delta;
+                let delta = state.unflushed_bytes as u64;
+                state.unflushed_bytes = 0;
+                state.total_flushed += delta;
                 delta
             } else {
                 0
@@ -719,6 +720,28 @@ impl StreamSink for DiskStreamSink {
             self.live.add_written(flushed_delta);
         }
         Ok(())
+    }
+}
+
+fn atomic_saturating_sub_u64(atom: &AtomicU64, sub: u64) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(sub);
+        match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn atomic_saturating_sub_usize(atom: &AtomicUsize, sub: usize) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(sub);
+        match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -797,12 +820,7 @@ impl CacheState {
                     if size >= old {
                         self.total_bytes.fetch_add(size - old, Ordering::AcqRel);
                     } else {
-                        let diff = old - size;
-                        let _ = self.total_bytes.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |cur| Some(cur.saturating_sub(diff)),
-                        );
+                        atomic_saturating_sub_u64(&self.total_bytes, old - size);
                     }
                 }
                 None => {
@@ -815,16 +833,8 @@ impl CacheState {
 
     fn sub_file(&self, size: u64) {
         if self.initialized.load(Ordering::Acquire) {
-            let _ = self.total_bytes.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(size)),
-            );
-            let _ = self.track_count.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(1)),
-            );
+            atomic_saturating_sub_u64(&self.total_bytes, size);
+            atomic_saturating_sub_usize(&self.track_count, 1);
         }
     }
 
