@@ -307,6 +307,9 @@ pub enum AppEvent {
         track_id: u64,
         error: String,
     },
+    // [opt-05]
+    OutputDevicesLoaded(Vec<String>),
+    BrowserCookieImported(Result<String, String>),
 }
 
 // [audio] Right-column view switcher inside Now Playing (`Up Next | Lyrics`).

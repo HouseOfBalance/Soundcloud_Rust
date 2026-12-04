@@ -1,8 +1,9 @@
 //! One-click browser SoundCloud OAuth ("Allow") flow and local Firefox-family cookie import.
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,9 +203,41 @@ pub(crate) async fn fetch_scnative_me(
     map_scnative_me(&val)
 }
 
-/// Scans local Firefox / LibreWolf / Zen / Floorp profile directories (read-only temp copy)
-/// for an active SoundCloud `oauth_token` (`2-...`) cookie without locking the running browser.
-pub fn import_firefox_oauth_token() -> Option<String> {
+const TOKEN_SCAN_WINDOW: usize = 220;
+const COOKIE_CHUNK_BYTES: usize = 64 * 1024;
+static COOKIE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn scan_cookie_file(candidate_path: &Path) -> std::io::Result<Option<String>> {
+    let seq = COOKIE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "motly_sc_cookies_{}_{seq}.tmp",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(tmp.clone());
+    let read_path = if fs::copy(candidate_path, &tmp).is_ok() {
+        tmp.as_path()
+    } else {
+        candidate_path
+    };
+    let file = fs::File::open(read_path)?;
+    scan_reader_for_oauth_token(file)
+}
+
+/// Scans local Firefox / LibreWolf / Zen / Floorp / Waterfox profile directories
+/// (via a unique read-only temp copy streamed in 64 KiB chunks) for an active SoundCloud
+/// `oauth_token` (`2-...`) cookie without locking the running browser or stalling the UI thread.
+///
+/// Returns `Err(String::new())` when no SoundCloud cookie is present (so the UI shows its
+/// localized hint), or a non-empty `Err` when all candidate files failed with OS I/O errors.
+pub fn import_firefox_oauth_token() -> Result<String, String> {
     let mut roots = Vec::<PathBuf>::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let base = PathBuf::from(appdata);
@@ -240,42 +273,80 @@ pub fn import_firefox_oauth_token() -> Option<String> {
     // Prefer the most recently modified browser profile first.
     db_files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
+    let mut attempted_any = false;
+    let mut readable_any = false;
+    let mut last_err: Option<String> = None;
+
     for (_, db_path) in db_files {
         for candidate_path in [db_path.with_file_name("cookies.sqlite-wal"), db_path] {
             if !candidate_path.is_file() {
                 continue;
             }
-            let tmp = std::env::temp_dir().join(format!(
-                "motly_sc_cookies_{}.tmp",
-                std::process::id()
-            ));
-            let copy_ok = fs::copy(&candidate_path, &tmp).is_ok();
-            let bytes = if copy_ok {
-                let data = fs::read(&tmp).ok();
-                let _ = fs::remove_file(&tmp);
-                data
-            } else {
-                fs::read(&candidate_path).ok()
-            };
-            if let Some(raw) = bytes {
-                if let Some(tok) = scan_bytes_for_oauth_token(&raw) {
-                    return Some(tok);
+            attempted_any = true;
+            match scan_cookie_file(&candidate_path) {
+                Ok(Some(tok)) => return Ok(tok),
+                Ok(None) => {
+                    readable_any = true;
+                }
+                Err(e) => {
+                    last_err = Some(format!("Cookie file read error: {e}"));
                 }
             }
         }
     }
-    None
+
+    if attempted_any && !readable_any {
+        return Err(last_err.unwrap_or_default());
+    }
+    Err(String::new())
 }
 
-/// Scans binary SQLite cookie records for a valid SoundCloud `oauth_token` string near `oauth_token`.
-pub fn scan_bytes_for_oauth_token(raw: &[u8]) -> Option<String> {
-    let mut search_from = 0usize;
-    let needle = b"oauth_token";
+/// Streams binary SQLite / WAL cookie data in 64 KiB chunks with a 219-byte carry window
+/// so 10–50 MB `cookies.sqlite` files never allocate multi-megabyte buffers on the heap.
+pub fn scan_reader_for_oauth_token<R: Read>(mut reader: R) -> std::io::Result<Option<String>> {
+    let mut buf = vec![0u8; COOKIE_CHUNK_BYTES];
+    let mut filled = 0usize;
     let mut best: Option<String> = None;
 
-    while let Some(rel) = raw[search_from..].windows(needle.len()).position(|w| w == needle) {
+    loop {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            if let Some(tok) = scan_bytes_for_oauth_token(&buf[..filled]) {
+                best = Some(tok);
+            }
+            break;
+        }
+        filled += n;
+        if filled >= TOKEN_SCAN_WINDOW {
+            let safe_starts_end = filled - TOKEN_SCAN_WINDOW + 1;
+            if let Some(tok) = scan_bytes_for_oauth_token_up_to(&buf[..filled], safe_starts_end) {
+                best = Some(tok);
+            }
+            buf.copy_within(safe_starts_end..filled, 0);
+            filled -= safe_starts_end;
+        }
+    }
+
+    Ok(best)
+}
+
+fn scan_bytes_for_oauth_token_up_to(raw: &[u8], max_needle_start: usize) -> Option<String> {
+    let needle = b"oauth_token";
+    if raw.len() < needle.len() || max_needle_start == 0 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    let mut best: Option<String> = None;
+
+    while search_from < max_needle_start {
+        let Some(rel) = raw[search_from..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
         let pos = search_from + rel;
-        let win_end = (pos + 220).min(raw.len());
+        if pos >= max_needle_start {
+            break;
+        }
+        let win_end = (pos + TOKEN_SCAN_WINDOW).min(raw.len());
         let win = &raw[pos..win_end];
         let text = String::from_utf8_lossy(win);
         if let Some(tok) = crate::config::extract_smart_token(&text) {
@@ -287,6 +358,11 @@ pub fn scan_bytes_for_oauth_token(raw: &[u8]) -> Option<String> {
     }
 
     best
+}
+
+/// Scans binary SQLite cookie records for a valid SoundCloud `oauth_token` string near `oauth_token`.
+pub fn scan_bytes_for_oauth_token(raw: &[u8]) -> Option<String> {
+    scan_bytes_for_oauth_token_up_to(raw, raw.len())
 }
 
 #[cfg(test)]
@@ -301,6 +377,41 @@ mod tests {
             scan_bytes_for_oauth_token(&fake_sqlite).as_deref(),
             Some("2-298612-102030-ValidToken9999")
         );
+    }
+
+    #[test]
+    fn streaming_reader_matches_token_straddling_64k_chunk_boundaries() {
+        let record = b"oauth_token\x02\x002-555777-888999-BoundaryTokenAbcd1234\x00soundcloud.com";
+        for offset in [
+            COOKIE_CHUNK_BYTES - 5,
+            COOKIE_CHUNK_BYTES - 11,
+            COOKIE_CHUNK_BYTES - 25,
+            COOKIE_CHUNK_BYTES - 219,
+            COOKIE_CHUNK_BYTES - 220,
+        ] {
+            let mut blob = vec![b'x'; offset];
+            blob.extend_from_slice(record);
+            blob.resize(blob.len() + 512, b'z');
+            let from_reader = scan_reader_for_oauth_token(std::io::Cursor::new(&blob))
+                .expect("cursor read");
+            assert_eq!(
+                from_reader.as_deref(),
+                Some("2-555777-888999-BoundaryTokenAbcd1234"),
+                "failed at boundary offset {offset}"
+            );
+            assert_eq!(from_reader, scan_bytes_for_oauth_token(&blob));
+        }
+
+        // Also verify temp-copy file scan cleans up its temp file and extracts the latest WAL token.
+        let tmp_src = std::env::temp_dir().join(format!("motly_test_src_{}.sqlite", std::process::id()));
+        let mut payload = vec![0u8; 1024];
+        payload.extend_from_slice(b"oauth_token\x002-111111-222222-OlderToken0000001\x00");
+        payload.resize(payload.len() + COOKIE_CHUNK_BYTES, 0u8);
+        payload.extend_from_slice(b"oauth_token\x002-111111-222222-NewestWalToken999\x00");
+        fs::write(&tmp_src, &payload).expect("write test sqlite");
+        let got = scan_cookie_file(&tmp_src).expect("scan_cookie_file");
+        let _ = fs::remove_file(&tmp_src);
+        assert_eq!(got.as_deref(), Some("2-111111-222222-NewestWalToken999"));
     }
 
     #[test]
