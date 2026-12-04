@@ -819,6 +819,30 @@ fn render_account_tab(
             });
         },
     );
+
+    // [discover] Autoplay Radio (persisted as `config.autoplay_radio`, default ON).
+    let d = crate::i18n::dtr(lang);
+    section_card(ui, d.autoplay_card_title, d.autoplay_card_sub, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(d.autoplay_title)
+                        .font(semibold(13.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(d.autoplay_sub)
+                        .font(regular(12.0))
+                        .color(TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, "autoplay_radio", &mut config.autoplay_radio, accent) {
+                    action.config_changed = true;
+                }
+            });
+        });
+    });
 }
 
 fn render_about_tab(

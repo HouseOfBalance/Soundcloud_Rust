@@ -96,6 +96,8 @@ pub struct MainViewProps<'a> {
     pub sidebar_hidden: bool,
     pub time: f64,
     pub frameless: bool,
+    /// [discover] Home / Playlists search / waveform state.
+    pub discover: &'a mut crate::ui::discover::DiscoverState,
 }
 
 #[derive(Default)]
@@ -123,6 +125,7 @@ pub struct MainViewAction {
     pub profile: ProfileViewAction,
     pub now_playing: NowPlayingAction,
     pub settings: SettingsAction,
+    pub discover: crate::ui::discover::DiscoverAction, // [discover]
 }
 
 pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainViewAction {
@@ -171,6 +174,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         slide_t: props.now_playing_t,
                         frameless: props.frameless,
                         lang: props.config.language,
+                        discover: &mut *props.discover, // [discover]
                     },
                 );
                 return;
@@ -283,6 +287,47 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 );
             } else {
                 match props.active_tab {
+                    // [discover] Home tab + Playlists & Albums search / opened playlist detail
+                    NavTab::Home => crate::ui::home_view::render_home_tab(
+                        &mut body,
+                        crate::ui::home_view::HomeViewProps {
+                            state: &mut *props.discover,
+                            signed_in: props.user.is_some(),
+                            can_stream: props.user.is_some() && props.config.oauth_token.is_some(),
+                            current_id,
+                            is_playing: props.is_playing,
+                            compact,
+                            artwork: props.artwork,
+                            accent: props.accent,
+                            time: props.time,
+                            lang,
+                        },
+                        &mut action,
+                    ),
+                    NavTab::Search
+                        if crate::ui::home_view::search_override_active(
+                            props.discover,
+                            *props.search_mode,
+                        ) =>
+                    {
+                        crate::ui::home_view::render_search_discover(
+                            &mut body,
+                            crate::ui::home_view::SearchDiscoverProps {
+                                state: &*props.discover,
+                                mode: props.search_mode,
+                                busy: props.search_busy,
+                                error: props.search_error,
+                                current_id,
+                                is_playing: props.is_playing,
+                                compact,
+                                artwork: props.artwork,
+                                accent: props.accent,
+                                time: props.time,
+                                lang,
+                            },
+                            &mut action,
+                        )
+                    }
                     NavTab::Search => render_search_tab(
                         &mut body,
                         props.search_mode,
@@ -580,6 +625,19 @@ fn render_search_tab(
             && *mode != SearchMode::Users
         {
             *mode = SearchMode::Users;
+            action.search_mode_changed = true;
+        }
+        // [discover] Playlists & Albums search mode
+        if chip_toggle(
+            ui,
+            crate::i18n::dtr(lang).search_tab_playlists,
+            *mode == SearchMode::Playlists,
+            accent,
+        )
+        .clicked()
+            && *mode != SearchMode::Playlists
+        {
+            *mode = SearchMode::Playlists;
             action.search_mode_changed = true;
         }
     });

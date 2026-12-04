@@ -12,6 +12,10 @@ pub mod sidebar;
 pub mod theme;
 pub mod titlebar;
 pub mod widgets;
+// [discover] SoundCloud signature experience (Radio, Home, Playlist search, Resolve, Waveform)
+pub mod discover;
+pub mod home_view;
+pub mod waveform;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -153,6 +157,9 @@ pub struct MotlyApp {
 
     toast: Option<Toast>,
     explicit_quit: bool,
+
+    // [discover] Home / Radio / Playlist search / Resolve / Waveform state
+    discover: discover::DiscoverState,
 }
 
 impl MotlyApp {
@@ -339,6 +346,7 @@ impl MotlyApp {
             last_frame_time: 0.0,
             toast: None,
             explicit_quit: false,
+            discover: discover::DiscoverState::default(), // [discover]
         };
 
         if has_saved_token {
@@ -400,6 +408,7 @@ impl MotlyApp {
             self.active_load_gen,
             self.is_buffering,
         );
+        self.headless.set_autoplay_radio(self.config.autoplay_radio); // [discover]
     }
 
     fn show_toast(&mut self, ctx: &egui::Context, kind: ToastKind, msg: impl Into<String>) {
@@ -559,6 +568,10 @@ impl MotlyApp {
         if trimmed.is_empty() || self.search_busy {
             return;
         }
+        // [discover] Pasted soundcloud.com links are resolved and opened/played directly.
+        if self.discover_intercept_search(&trimmed, append) {
+            return;
+        }
         self.active_tab = NavTab::Search;
         self.profile_view_open = false;
         self.now_playing_open = false;
@@ -576,6 +589,14 @@ impl MotlyApp {
             SearchMode::Users => {
                 if append {
                     self.search_users.len()
+                } else {
+                    0
+                }
+            }
+            // [discover]
+            SearchMode::Playlists => {
+                if append {
+                    self.discover.search_playlists_offset
                 } else {
                     0
                 }
@@ -613,6 +634,10 @@ impl MotlyApp {
                             let _ = tx.send(AppEvent::UserSearchFailed(e));
                         }
                     }
+                }
+                // [discover]
+                SearchMode::Playlists => {
+                    discover::run_playlist_search(&client, &trimmed, offset, append, &tx).await;
                 }
             }
             wake();
@@ -950,6 +975,10 @@ impl MotlyApp {
         if let Some(idx) = next_idx {
             self.play_queue_at(idx);
         }
+        // [discover] Autoplay Radio when the queue ended (Repeat Off).
+        if next_idx.is_none() && from_ended {
+            self.discover_start_radio();
+        }
     }
 
     fn play_prev(&mut self) {
@@ -1033,6 +1062,7 @@ impl MotlyApp {
                 }
             }
         }
+        self.discover_apply_like_state(track_id, liked); // [discover]
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1040,6 +1070,7 @@ impl MotlyApp {
             self.queue_index = synced.queue_index;
             self.active_load_gen = synced.active_load_gen;
             self.is_buffering = synced.is_buffering;
+            self.queue.extend(synced.radio_appended); // [discover] tray Autoplay Radio
         }
 
         while let Ok(ev) = self.event_rx.try_recv() {
@@ -1329,6 +1360,7 @@ impl MotlyApp {
                 AppEvent::AudioEnded => {
                     self.play_next(true);
                 }
+                AppEvent::Discover(ev) => self.discover_handle_event(ctx, ev), // [discover]
             }
         }
 
@@ -1728,6 +1760,7 @@ impl NativeApp for MotlyApp {
         }
 
         // ── 4. Floating Rounded Liquid Glass Main Stage / Now Playing ────────
+        self.discover_pre_frame(&snap); // [discover] waveform playback mirror + lazy fetch
         let selected_pl = self
             .selected_playlist_id
             .and_then(|id| self.playlists.iter().find(|p| p.id == id))
@@ -1802,6 +1835,7 @@ impl NativeApp for MotlyApp {
                 sidebar_hidden,
                 time: now,
                 frameless: self.frameless,
+                discover: &mut self.discover, // [discover]
             },
         );
 
@@ -1809,11 +1843,14 @@ impl NativeApp for MotlyApp {
         if let Some(q) = main_action.submit_search {
             self.trigger_search(q, false);
         }
+        // [discover] Home / Playlists search / waveform seek intents (+ lazy Home loading)
+        self.discover_handle_action(main_action.discover);
         if main_action.search_mode_changed {
             let q = self.search_query.trim().to_string();
             let empty_target = match self.search_mode {
                 SearchMode::Tracks => self.search_results.is_empty(),
                 SearchMode::Users => self.search_users.is_empty(),
+                SearchMode::Playlists => self.discover.search_playlists.is_empty(), // [discover]
             };
             if !q.is_empty() && empty_target {
                 self.trigger_search(q, false);

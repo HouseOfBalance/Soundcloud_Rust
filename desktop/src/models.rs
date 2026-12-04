@@ -87,6 +87,8 @@ pub enum SearchMode {
     #[default]
     Tracks,
     Users,
+    /// [discover] Playlists & Albums search.
+    Playlists,
 }
 
 /// Sub-tabs inside a viewed artist / user profile page.
@@ -107,6 +109,8 @@ pub enum NavTab {
     Playlists,
     Queue,
     Settings,
+    /// [discover] Home: Stream feed + Charts.
+    Home,
 }
 
 /// Sections inside the Settings view.
@@ -288,4 +292,6 @@ pub enum AppEvent {
         error: String,
     },
     AudioEnded,
+    /// [discover] Radio / Home / Playlist search / Resolve / Waveform results.
+    Discover(crate::api::discover::DiscoverEvent),
 }

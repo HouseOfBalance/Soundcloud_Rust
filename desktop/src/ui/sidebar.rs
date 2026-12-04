@@ -152,6 +152,25 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
 
             body.add_space(14.0);
 
+            // [discover] Home destination on top (self-drawn pill, so the sliding indicator
+            // indices of the rows below stay unchanged).
+            let home_selected = !props.now_playing_open && *props.active_tab == NavTab::Home;
+            if render_nav_row(
+                &mut body,
+                NavTab::Home,
+                crate::i18n::dtr(props.lang).nav_home,
+                None,
+                home_selected,
+                true,
+                is_rail,
+                label_alpha,
+                panel_alpha,
+                props.accent,
+            ) {
+                *props.active_tab = NavTab::Home;
+                action.tab_clicked = Some(NavTab::Home);
+            }
+
             // ── Animated Sliding Active Indicator & Primary Navigation ───────
             let nav_items = [
                 (NavTab::Search, s.nav_search, None),
@@ -453,6 +472,15 @@ fn render_nav_row(
             ui.ctx(),
             ui.painter(),
             LUCIDE_SETTINGS,
+            icon_center,
+            18.0,
+            icon_col,
+        ),
+        // [discover]
+        NavTab::Home => paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            crate::ui::home_view::LUCIDE_HOME,
             icon_center,
             18.0,
             icon_col,

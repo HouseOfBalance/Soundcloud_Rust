@@ -18,6 +18,7 @@ use crate::api::SoundCloudClient;
 use crate::audio::engine::{AudioEngine, PlayTrackRequest};
 use crate::audio::media_keys::{MediaAction, MediaController};
 use crate::models::{AppEvent, RepeatMode, Track};
+use crate::api::discover::{pick_radio_tracks, RADIO_FETCH_LIMIT}; // [discover]
 
 #[derive(Debug, Clone)]
 pub enum BgAction {
@@ -50,6 +51,8 @@ pub struct HeadlessSnapshot {
     pub queue_index: Option<usize>,
     pub active_load_gen: u64,
     pub is_buffering: bool,
+    /// [discover] Autoplay Radio tracks appended while hidden (UI appends them to its queue).
+    pub radio_appended: Vec<Track>,
 }
 
 #[derive(Default)]
@@ -62,6 +65,9 @@ struct SharedInner {
     active_load_gen: u64,
     is_buffering: bool,
     dirty: bool,
+    // [discover]
+    autoplay_radio: bool,
+    radio_appended: Vec<Track>,
 }
 
 #[derive(Clone)]
@@ -140,7 +146,14 @@ impl HeadlessController {
             queue_index: g.queue_index,
             active_load_gen: g.active_load_gen,
             is_buffering: g.is_buffering,
+            radio_appended: std::mem::take(&mut g.radio_appended), // [discover]
         })
+    }
+
+    /// [discover] Mirrors the Autoplay Radio setting for tray (hidden-window) playback.
+    pub fn set_autoplay_radio(&self, on: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.autoplay_radio = on;
     }
 }
 
@@ -221,6 +234,10 @@ fn handle_bg_action(
             if let Some(idx) = next_idx {
                 play_index_locked(state, idx, client, audio, media);
             }
+            // [discover] Autoplay Radio when the queue ends while hidden to tray.
+            if next_idx.is_none() {
+                autoplay_radio_locked(state, _rt, client, audio, media);
+            }
         }
         BgAction::Previous => {
             let snap = audio.snapshot();
@@ -280,4 +297,46 @@ fn play_index_locked(
 
     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
     g.active_load_gen = gen;
+}
+
+/// [discover] Autoplay Radio for tray playback: fetches related tracks for the last played
+/// track (this thread is a plain std thread, so blocking on the runtime handle is safe),
+/// appends them to the shared queue, records them for the UI, and continues playback.
+fn autoplay_radio_locked(
+    state: &Arc<Mutex<SharedInner>>,
+    rt: &tokio::runtime::Handle,
+    client: &SoundCloudClient,
+    audio: &AudioEngine,
+    media: &MediaController,
+) {
+    let (seed_id, existing) = {
+        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.autoplay_radio || g.repeat != RepeatMode::Off {
+            return;
+        }
+        let Some(seed) = g.queue_index.and_then(|i| g.queue.get(i)) else {
+            return;
+        };
+        let existing: std::collections::HashSet<u64> = g.queue.iter().map(|t| t.id).collect();
+        (seed.id, existing)
+    };
+    let Ok(candidates) = rt.block_on(client.fetch_related_tracks(seed_id, RADIO_FETCH_LIMIT)) else {
+        return;
+    };
+    let picked = pick_radio_tracks(candidates, &existing);
+    if picked.is_empty() {
+        return;
+    }
+    let start = {
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        // Bail out if the queue moved on while the request was in flight.
+        if g.queue_index.and_then(|i| g.queue.get(i)).map(|t| t.id) != Some(seed_id) {
+            return;
+        }
+        let start = g.queue.len();
+        g.queue.extend(picked.iter().cloned());
+        g.radio_appended.extend(picked);
+        start
+    };
+    play_index_locked(state, start, client, audio, media);
 }

@@ -862,6 +862,119 @@ pub fn cleared_cache_toast(lang: Language, count: usize) -> String {
     }
 }
 
+// ── [discover] SoundCloud signature experience (Home, Radio, Resolve, Waveform) ──
+
+pub struct DiscoverStrings {
+    pub nav_home: &'static str,
+    pub home_title: &'static str,
+    pub home_stream_tab: &'static str,
+    pub home_charts_tab: &'static str,
+    pub home_refresh_tip: &'static str,
+    pub stream_signin_title: &'static str,
+    pub stream_signin_sub: &'static str,
+    pub stream_token_title: &'static str,
+    pub stream_token_sub: &'static str,
+    pub stream_empty_title: &'static str,
+    pub stream_empty_sub: &'static str,
+    pub browse_trending_btn: &'static str,
+    pub chart_kind_trending: &'static str,
+    pub chart_kind_newest: &'static str,
+    pub genre_all: &'static str,
+    pub charts_empty_title: &'static str,
+    pub charts_empty_sub: &'static str,
+    pub search_tab_playlists: &'static str,
+    pub search_playlists_label: &'static str,
+    pub search_playlists_empty_title: &'static str,
+    pub search_playlists_empty_sub: &'static str,
+    pub toast_radio_continue: &'static str,
+    pub toast_radio_none: &'static str,
+    pub autoplay_card_title: &'static str,
+    pub autoplay_card_sub: &'static str,
+    pub autoplay_title: &'static str,
+    pub autoplay_sub: &'static str,
+}
+
+static ENGLISH_DISCOVER: DiscoverStrings = DiscoverStrings {
+    nav_home: "Home",
+    home_title: "Home",
+    home_stream_tab: "Your Stream",
+    home_charts_tab: "Charts",
+    home_refresh_tip: "Refresh",
+    stream_signin_title: "Sign in to see your Stream",
+    stream_signin_sub: "New uploads and reposts from artists you follow show up here.",
+    stream_token_title: "Your Stream needs a direct SoundCloud token",
+    stream_token_sub: "Browser Allow sessions can't read the feed. Use cookie import or paste an oauth_token in Settings.",
+    stream_empty_title: "Your Stream is empty",
+    stream_empty_sub: "Follow some artists to fill your feed with new tracks.",
+    browse_trending_btn: "Browse Charts",
+    chart_kind_trending: "Trending",
+    chart_kind_newest: "Newest",
+    genre_all: "All music",
+    charts_empty_title: "Nothing here right now",
+    charts_empty_sub: "Try another genre or refresh in a moment.",
+    search_tab_playlists: "Playlists & Albums",
+    search_playlists_label: "Playlists & Albums",
+    search_playlists_empty_title: "Search playlists & albums",
+    search_playlists_empty_sub: "Type a name, or paste a soundcloud.com link to open it directly.",
+    toast_radio_continue: "Autoplay: continuing with related tracks",
+    toast_radio_none: "Autoplay: no related tracks found",
+    autoplay_card_title: "Playback",
+    autoplay_card_sub: "SoundCloud-style continuous listening.",
+    autoplay_title: "Autoplay Radio",
+    autoplay_sub: "When the queue ends, keep playing related tracks.",
+};
+
+static VIETNAMESE_DISCOVER: DiscoverStrings = DiscoverStrings {
+    nav_home: "Trang chủ",
+    home_title: "Trang chủ",
+    home_stream_tab: "Bảng tin",
+    home_charts_tab: "Bảng xếp hạng",
+    home_refresh_tip: "Làm mới",
+    stream_signin_title: "Đăng nhập để xem Bảng tin",
+    stream_signin_sub: "Bài mới và repost từ các nghệ sĩ bạn theo dõi sẽ hiện ở đây.",
+    stream_token_title: "Bảng tin cần token SoundCloud trực tiếp",
+    stream_token_sub: "Phiên Browser Allow không đọc được bảng tin. Hãy nhập cookie hoặc dán oauth_token trong Cài đặt.",
+    stream_empty_title: "Bảng tin đang trống",
+    stream_empty_sub: "Hãy theo dõi vài nghệ sĩ để nhận bài hát mới.",
+    browse_trending_btn: "Xem Bảng xếp hạng",
+    chart_kind_trending: "Thịnh hành",
+    chart_kind_newest: "Mới nhất",
+    genre_all: "Tất cả",
+    charts_empty_title: "Chưa có gì ở đây",
+    charts_empty_sub: "Hãy thử thể loại khác hoặc làm mới sau ít phút.",
+    search_tab_playlists: "Playlist & Album",
+    search_playlists_label: "Playlist & Album",
+    search_playlists_empty_title: "Tìm playlist & album",
+    search_playlists_empty_sub: "Nhập tên, hoặc dán liên kết soundcloud.com để mở trực tiếp.",
+    toast_radio_continue: "Tự động phát: tiếp tục với các bài liên quan",
+    toast_radio_none: "Tự động phát: không tìm thấy bài liên quan",
+    autoplay_card_title: "Phát nhạc",
+    autoplay_card_sub: "Nghe liên tục theo phong cách SoundCloud.",
+    autoplay_title: "Tự động phát (Radio)",
+    autoplay_sub: "Khi hết hàng đợi, tự động phát tiếp các bài liên quan.",
+};
+
+pub const fn dtr(lang: Language) -> &'static DiscoverStrings {
+    match lang {
+        Language::English => &ENGLISH_DISCOVER,
+        Language::Vietnamese => &VIETNAMESE_DISCOVER,
+    }
+}
+
+pub fn resolve_failed_toast(lang: Language, err: &str) -> String {
+    match lang {
+        Language::English => format!("Couldn't open SoundCloud link: {err}"),
+        Language::Vietnamese => format!("Không mở được liên kết SoundCloud: {err}"),
+    }
+}
+
+pub fn playing_from_link_toast(lang: Language, title: &str) -> String {
+    match lang {
+        Language::English => format!("Playing from link: {title}"),
+        Language::Vietnamese => format!("Đang phát từ liên kết: {title}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

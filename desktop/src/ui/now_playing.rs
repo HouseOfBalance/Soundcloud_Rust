@@ -33,6 +33,8 @@ pub struct NowPlayingProps<'a> {
     pub slide_t: f32,
     pub frameless: bool,
     pub lang: Language,
+    /// [discover] Waveform seek bar state for the current track.
+    pub discover: &'a mut crate::ui::discover::DiscoverState,
 }
 
 #[derive(Default)]
@@ -112,6 +114,8 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
         pos2(area.left() + 36.0, header_rect.bottom() + 20.0),
         pos2(area.right() - 36.0, area.bottom() - 20.0),
     );
+    // [discover] Reserve a full-width SoundCloud-style waveform seek band under both columns.
+    let (content, wave_rect) = crate::ui::waveform::split_now_playing_stage(content);
     let wide = content.width() >= 760.0;
     let left_w = if wide {
         (content.width() * 0.48).clamp(300.0, 460.0)
@@ -369,6 +373,9 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                 }
             });
     }
+
+    // [discover] Waveform seek bar (click / drag to seek; flat fallback without waveform).
+    crate::ui::waveform::render_waveform_seek(ui, wave_rect, props.discover, props.accent);
 
     action
 }

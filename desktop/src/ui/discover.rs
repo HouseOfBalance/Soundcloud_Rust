@@ -1,0 +1,590 @@
+//! [discover] Glue between `MotlyApp` and the SoundCloud signature-experience features:
+//! Autoplay Radio, the Home tab (Stream + Charts), Playlists & Albums search, pasted-link
+//! resolve, and the current track's waveform seek bar.
+//!
+//! This is a child module of `ui`, so it can use `MotlyApp` internals directly; the hub
+//! files (`ui/mod.rs`, `main_view.rs`, ...) only carry one-line hooks into these functions.
+
+use std::collections::HashSet;
+use std::future::Future;
+
+use crossbeam_channel::Sender;
+
+use crate::api::discover::{
+    parse_soundcloud_link, pick_radio_tracks, ChartKind, DiscoverEvent, Resolved,
+    PLAYLIST_SEARCH_PAGE, RADIO_FETCH_LIMIT,
+};
+use crate::api::SoundCloudClient;
+use crate::audio::PlaybackSnapshot;
+use crate::i18n::{dtr, playing_from_link_toast, resolve_failed_toast};
+use crate::models::{AppEvent, NavTab, Playlist, RepeatMode, ToastKind, Track};
+use crate::ui::MotlyApp;
+
+/// Sub-sections of the Home tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeSection {
+    #[default]
+    Stream,
+    Charts,
+}
+
+/// All UI-thread state owned by the discover feature group (one field on `MotlyApp`).
+#[derive(Default)]
+pub struct DiscoverState {
+    // Home
+    pub home_initialized: bool,
+    pub home_section: HomeSection,
+    pub stream: Vec<Track>,
+    pub stream_next: Option<String>,
+    pub stream_loaded_for: Option<u64>,
+    pub stream_busy: bool,
+    pub stream_error: Option<String>,
+    pub chart_kind: ChartKind,
+    pub chart_genre: usize,
+    pub charts: Vec<Track>,
+    pub charts_next: Option<String>,
+    pub charts_key: Option<(ChartKind, usize)>,
+    pub charts_busy: bool,
+    pub charts_error: Option<String>,
+
+    // Search: Playlists & Albums + resolved / opened playlist detail
+    pub search_playlists: Vec<Playlist>,
+    pub search_playlists_has_more: bool,
+    pub search_playlists_offset: usize,
+    pub open_playlist: Option<Playlist>,
+    pub open_playlist_busy: bool,
+    pub pending_play_playlist: Option<u64>,
+
+    // Autoplay Radio
+    pub radio_busy: bool,
+
+    // Waveform seek bar (current track only)
+    pub wave_track_id: Option<u64>,
+    pub wave_requested: bool,
+    pub wave_bars: Vec<f32>,
+    pub wave_has_track: bool,
+    pub wave_pos_secs: f64,
+    pub wave_dur_secs: f64,
+    pub wave_drag: Option<f64>,
+    pub pending_seek: Option<f64>,
+}
+
+/// Discover-specific UI intents (common ones reuse `MainViewAction` fields).
+#[derive(Default)]
+pub struct DiscoverAction {
+    pub refresh_stream: bool,
+    pub load_more_stream: bool,
+    pub reload_charts: bool,
+    pub load_more_charts: bool,
+    pub open_playlist: Option<Playlist>,
+    pub play_playlist: Option<Playlist>,
+    pub close_playlist: bool,
+}
+
+fn set_liked(list: &mut [Track], track_id: u64, liked: bool) {
+    for t in list.iter_mut().filter(|t| t.id == track_id) {
+        t.liked = liked;
+    }
+}
+
+fn extend_unique(target: &mut Vec<Track>, more: Vec<Track>) {
+    let mut seen: HashSet<u64> = target.iter().map(|t| t.id).collect();
+    target.extend(more.into_iter().filter(|t| seen.insert(t.id)));
+}
+
+/// Runs a Playlists & Albums search page (spawned from `MotlyApp::trigger_search`).
+pub(super) async fn run_playlist_search(
+    client: &SoundCloudClient,
+    query: &str,
+    offset: usize,
+    append: bool,
+    tx: &Sender<AppEvent>,
+) {
+    let ev = match client.search_playlists_and_albums(query, offset).await {
+        Ok((playlists, has_more)) => DiscoverEvent::PlaylistSearchResults {
+            playlists,
+            has_more,
+            append,
+        },
+        Err(e) => DiscoverEvent::PlaylistSearchFailed(e),
+    };
+    let _ = tx.send(AppEvent::Discover(ev));
+}
+
+impl MotlyApp {
+    fn discover_spawn<F>(&self, fut: F)
+    where
+        F: Future<Output = DiscoverEvent> + Send + 'static,
+    {
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let ev = fut.await;
+            let _ = tx.send(AppEvent::Discover(ev));
+            wake();
+        });
+    }
+
+    fn discover_can_stream(&self) -> bool {
+        self.user.is_some() && self.config.oauth_token.is_some()
+    }
+
+    /// Per-frame hook (before the main stage renders): mirrors playback for the waveform bar
+    /// and lazily fetches the current track's waveform while Now Playing is visible.
+    pub(super) fn discover_pre_frame(&mut self, snap: &PlaybackSnapshot) {
+        self.discover.wave_has_track = snap.has_track;
+        self.discover.wave_pos_secs = snap.position_secs;
+        self.discover.wave_dur_secs = snap.duration_secs;
+
+        let cur = self
+            .queue_index
+            .and_then(|i| self.queue.get(i))
+            .map(|t| t.id);
+        if self.discover.wave_track_id != cur {
+            self.discover.wave_track_id = cur;
+            self.discover.wave_bars = Vec::new();
+            self.discover.wave_requested = false;
+            self.discover.wave_drag = None;
+        }
+        if self.now_playing_open && !self.discover.wave_requested {
+            if let Some(track_id) = cur {
+                self.discover.wave_requested = true;
+                let client = self.client.clone();
+                self.discover_spawn(async move {
+                    match client.fetch_waveform_bars(track_id).await {
+                        Ok(bars) => DiscoverEvent::WaveformLoaded { track_id, bars },
+                        Err(_) => DiscoverEvent::WaveformUnavailable { track_id },
+                    }
+                });
+            }
+        }
+    }
+
+    /// Per-frame hook (after the main stage renders): applies discover intents, waveform
+    /// seeks, and lazily loads Home data when the tab is visible.
+    pub(super) fn discover_handle_action(&mut self, act: DiscoverAction) {
+        if let Some(secs) = self.discover.pending_seek.take() {
+            let playing = self.audio.snapshot().is_playing;
+            self.seek_to(secs, playing);
+        }
+        if act.refresh_stream {
+            self.discover_load_stream(false);
+        }
+        if act.load_more_stream {
+            self.discover_load_stream(true);
+        }
+        if act.reload_charts {
+            self.discover.charts_key = None;
+            self.discover_load_charts(false);
+        }
+        if act.load_more_charts {
+            self.discover_load_charts(true);
+        }
+        if act.close_playlist {
+            self.discover.open_playlist = None;
+            self.discover.open_playlist_busy = false;
+        }
+        if let Some(pl) = act.open_playlist {
+            self.discover_open_playlist(pl);
+        }
+        if let Some(pl) = act.play_playlist {
+            self.discover_play_playlist(pl);
+        }
+        if self.active_tab == NavTab::Home && !self.profile_view_open && !self.now_playing_open {
+            self.discover_ensure_home_loaded();
+        }
+    }
+
+    fn discover_ensure_home_loaded(&mut self) {
+        let can_stream = self.discover_can_stream();
+        if !self.discover.home_initialized {
+            self.discover.home_initialized = true;
+            self.discover.home_section = if can_stream {
+                HomeSection::Stream
+            } else {
+                HomeSection::Charts
+            };
+        }
+        match self.discover.home_section {
+            HomeSection::Stream => {
+                let uid = self.user.as_ref().map(|u| u.id);
+                if can_stream && self.discover.stream_loaded_for != uid && !self.discover.stream_busy
+                {
+                    self.discover_load_stream(false);
+                }
+            }
+            HomeSection::Charts => {
+                let key = (self.discover.chart_kind, self.discover.chart_genre);
+                if self.discover.charts_key != Some(key) && !self.discover.charts_busy {
+                    self.discover_load_charts(false);
+                }
+            }
+        }
+    }
+
+    fn discover_load_stream(&mut self, append: bool) {
+        if self.discover.stream_busy || !self.discover_can_stream() {
+            return;
+        }
+        let next = if append {
+            let Some(n) = self.discover.stream_next.clone() else {
+                return;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        self.discover.stream_busy = true;
+        self.discover.stream_error = None;
+        let client = self.client.clone();
+        self.discover_spawn(async move {
+            match client.fetch_stream_page(next.as_deref()).await {
+                Ok((tracks, next_href)) => DiscoverEvent::StreamPage {
+                    tracks,
+                    next_href,
+                    append,
+                },
+                Err(e) => DiscoverEvent::StreamFailed(e),
+            }
+        });
+    }
+
+    fn discover_load_charts(&mut self, append: bool) {
+        if self.discover.charts_busy {
+            return;
+        }
+        let next = if append {
+            let Some(n) = self.discover.charts_next.clone() else {
+                return;
+            };
+            Some(n)
+        } else {
+            None
+        };
+        let (kind, genre) = (self.discover.chart_kind, self.discover.chart_genre);
+        self.discover.charts_busy = true;
+        self.discover.charts_error = None;
+        let client = self.client.clone();
+        self.discover_spawn(async move {
+            match client.fetch_chart_page(kind, genre, next.as_deref()).await {
+                Ok((tracks, next_href)) => DiscoverEvent::ChartsPage {
+                    kind,
+                    genre,
+                    tracks,
+                    next_href,
+                    append,
+                },
+                Err(error) => DiscoverEvent::ChartsFailed { kind, genre, error },
+            }
+        });
+    }
+
+    fn discover_open_playlist(&mut self, pl: Playlist) {
+        let pid = pl.id;
+        let needs_tracks = pl.tracks.is_empty() || pl.tracks.len() < pl.track_count;
+        self.active_tab = NavTab::Search;
+        self.profile_view_open = false;
+        self.now_playing_open = false;
+        self.discover.open_playlist = Some(pl);
+        self.discover.open_playlist_busy = false;
+        if needs_tracks {
+            self.discover.open_playlist_busy = true;
+            self.discover_fetch_playlist_tracks(pid);
+        }
+    }
+
+    fn discover_play_playlist(&mut self, pl: Playlist) {
+        if !pl.tracks.is_empty() && pl.tracks.len() >= pl.track_count {
+            self.queue = pl.tracks;
+            self.play_queue_at(0);
+        } else {
+            self.discover.pending_play_playlist = Some(pl.id);
+            self.discover_fetch_playlist_tracks(pl.id);
+        }
+    }
+
+    fn discover_fetch_playlist_tracks(&mut self, playlist_id: u64) {
+        let client = self.client.clone();
+        self.discover_spawn(async move {
+            match client.fetch_playlist_tracks(playlist_id).await {
+                Ok(tracks) => DiscoverEvent::PlaylistTracksLoaded {
+                    playlist_id,
+                    tracks,
+                },
+                Err(error) => DiscoverEvent::PlaylistTracksFailed { playlist_id, error },
+            }
+        });
+    }
+
+    /// Hook at the top of `trigger_search`: resolves pasted SoundCloud links instead of
+    /// running a text search. Returns `true` when the query was handled here.
+    pub(super) fn discover_intercept_search(&mut self, query: &str, append: bool) -> bool {
+        if append {
+            return false;
+        }
+        let Some(link) = parse_soundcloud_link(query) else {
+            self.discover.open_playlist = None;
+            self.discover.open_playlist_busy = false;
+            return false;
+        };
+        self.search_busy = true;
+        self.search_error = None;
+        let client = self.client.clone();
+        self.discover_spawn(async move {
+            match client.resolve_link(&link).await {
+                Ok(resolved) => DiscoverEvent::Resolved(resolved),
+                Err(e) => DiscoverEvent::ResolveFailed(e),
+            }
+        });
+        true
+    }
+
+    /// Hook in `play_next`: when the queue ended (Repeat Off), fetch related tracks for the
+    /// last played track and keep playing.
+    pub(super) fn discover_start_radio(&mut self) {
+        if !self.config.autoplay_radio || self.repeat != RepeatMode::Off || self.discover.radio_busy
+        {
+            return;
+        }
+        let Some(seed_id) = self.current_track().map(|t| t.id) else {
+            return;
+        };
+        self.discover.radio_busy = true;
+        let client = self.client.clone();
+        self.discover_spawn(async move {
+            match client.fetch_related_tracks(seed_id, RADIO_FETCH_LIMIT).await {
+                Ok(tracks) => DiscoverEvent::RadioLoaded { seed_id, tracks },
+                Err(_) => DiscoverEvent::RadioFailed { seed_id },
+            }
+        });
+    }
+
+    /// Hook at the end of `apply_like_state`: keeps hearts in discover lists in sync.
+    pub(super) fn discover_apply_like_state(&mut self, track_id: u64, liked: bool) {
+        set_liked(&mut self.discover.stream, track_id, liked);
+        set_liked(&mut self.discover.charts, track_id, liked);
+        for pl in self
+            .discover
+            .search_playlists
+            .iter_mut()
+            .chain(self.discover.open_playlist.iter_mut())
+        {
+            set_liked(&mut pl.tracks, track_id, liked);
+        }
+    }
+
+    /// Hook in `drain_events` for `AppEvent::Discover`.
+    pub(super) fn discover_handle_event(&mut self, ctx: &egui::Context, ev: DiscoverEvent) {
+        let lang = self.config.language;
+        match ev {
+            DiscoverEvent::RadioLoaded { seed_id, tracks } => {
+                self.discover.radio_busy = false;
+                let still_at_end = self.current_track().map(|t| t.id) == Some(seed_id)
+                    && self.queue_index.is_some_and(|i| i + 1 >= self.queue.len())
+                    && !self.is_buffering
+                    && !self.audio.snapshot().is_playing;
+                if !still_at_end {
+                    return;
+                }
+                let existing: HashSet<u64> = self.queue.iter().map(|t| t.id).collect();
+                let picked = pick_radio_tracks(tracks, &existing);
+                if picked.is_empty() {
+                    self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_radio_none);
+                    return;
+                }
+                let start = self.queue.len();
+                self.queue.extend(picked);
+                self.play_queue_at(start);
+                self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_radio_continue);
+            }
+            DiscoverEvent::RadioFailed { seed_id } => {
+                self.discover.radio_busy = false;
+                if self.current_track().map(|t| t.id) == Some(seed_id) {
+                    self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_radio_none);
+                }
+            }
+            DiscoverEvent::StreamPage {
+                tracks,
+                next_href,
+                append,
+            } => {
+                self.discover.stream_busy = false;
+                self.discover.stream_next = next_href;
+                if append {
+                    extend_unique(&mut self.discover.stream, tracks);
+                } else {
+                    self.discover.stream = tracks;
+                    self.discover.stream_loaded_for = self.user.as_ref().map(|u| u.id);
+                }
+            }
+            DiscoverEvent::StreamFailed(err) => {
+                self.discover.stream_busy = false;
+                self.discover.stream_loaded_for = self.user.as_ref().map(|u| u.id);
+                self.discover.stream_error = Some(err);
+            }
+            DiscoverEvent::ChartsPage {
+                kind,
+                genre,
+                tracks,
+                next_href,
+                append,
+            } => {
+                self.discover.charts_busy = false;
+                let key = (kind, genre);
+                if key == (self.discover.chart_kind, self.discover.chart_genre) {
+                    self.discover.charts_next = next_href;
+                    if append && self.discover.charts_key == Some(key) {
+                        extend_unique(&mut self.discover.charts, tracks);
+                    } else {
+                        self.discover.charts = tracks;
+                    }
+                    self.discover.charts_key = Some(key);
+                }
+            }
+            DiscoverEvent::ChartsFailed { kind, genre, error } => {
+                self.discover.charts_busy = false;
+                let key = (kind, genre);
+                if key == (self.discover.chart_kind, self.discover.chart_genre) {
+                    self.discover.charts_key = Some(key);
+                    self.discover.charts.clear();
+                    self.discover.charts_next = None;
+                    self.discover.charts_error = Some(error);
+                }
+            }
+            DiscoverEvent::PlaylistSearchResults {
+                playlists,
+                has_more,
+                append,
+            } => {
+                self.search_busy = false;
+                self.discover.search_playlists_has_more = has_more;
+                if append {
+                    let mut seen: HashSet<u64> =
+                        self.discover.search_playlists.iter().map(|p| p.id).collect();
+                    self.discover
+                        .search_playlists
+                        .extend(playlists.into_iter().filter(|p| seen.insert(p.id)));
+                    self.discover.search_playlists_offset += PLAYLIST_SEARCH_PAGE;
+                } else {
+                    self.discover.search_playlists = playlists;
+                    self.discover.search_playlists_offset = PLAYLIST_SEARCH_PAGE;
+                }
+            }
+            DiscoverEvent::PlaylistSearchFailed(err) => {
+                self.search_busy = false;
+                self.search_error = Some(err.clone());
+                self.show_toast(ctx, ToastKind::Error, err);
+            }
+            DiscoverEvent::PlaylistTracksLoaded {
+                playlist_id,
+                tracks,
+            } => {
+                if let Some(pl) = self
+                    .discover
+                    .open_playlist
+                    .as_mut()
+                    .filter(|p| p.id == playlist_id)
+                {
+                    pl.tracks = tracks.clone();
+                    if pl.track_count < pl.tracks.len() {
+                        pl.track_count = pl.tracks.len();
+                    }
+                    self.discover.open_playlist_busy = false;
+                }
+                if self.discover.pending_play_playlist == Some(playlist_id) {
+                    self.discover.pending_play_playlist = None;
+                    if !tracks.is_empty() {
+                        self.queue = tracks;
+                        self.play_queue_at(0);
+                    }
+                }
+            }
+            DiscoverEvent::PlaylistTracksFailed { playlist_id, error } => {
+                if self
+                    .discover
+                    .open_playlist
+                    .as_ref()
+                    .is_some_and(|p| p.id == playlist_id)
+                {
+                    self.discover.open_playlist_busy = false;
+                }
+                if self.discover.pending_play_playlist == Some(playlist_id) {
+                    self.discover.pending_play_playlist = None;
+                }
+                self.show_toast(ctx, ToastKind::Error, error);
+            }
+            DiscoverEvent::Resolved(resolved) => {
+                self.search_busy = false;
+                // The pasted link has been consumed; clearing it avoids re-resolving it when
+                // the search mode changes.
+                self.search_query.clear();
+                match resolved {
+                    Resolved::Track(track) => {
+                        let msg = playing_from_link_toast(lang, &track.title);
+                        let idx = match self.queue_index {
+                            Some(i) if i < self.queue.len() => {
+                                self.queue.insert(i + 1, *track);
+                                i + 1
+                            }
+                            _ => {
+                                self.queue.push(*track);
+                                self.queue.len() - 1
+                            }
+                        };
+                        self.play_queue_at(idx);
+                        self.show_toast(ctx, ToastKind::Success, msg);
+                    }
+                    Resolved::Playlist(pl) => self.discover_open_playlist(*pl),
+                    Resolved::User(user_id) => self.open_profile(user_id, false),
+                }
+            }
+            DiscoverEvent::ResolveFailed(err) => {
+                self.search_busy = false;
+                let msg = resolve_failed_toast(lang, &err);
+                self.search_error = Some(msg.clone());
+                self.show_toast(ctx, ToastKind::Error, msg);
+            }
+            DiscoverEvent::WaveformLoaded { track_id, bars } => {
+                if self.discover.wave_track_id == Some(track_id) {
+                    self.discover.wave_bars = bars;
+                }
+            }
+            DiscoverEvent::WaveformUnavailable { track_id } => {
+                if self.discover.wave_track_id == Some(track_id) {
+                    self.discover.wave_bars = Vec::new();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn autoplay_radio_defaults_on_for_new_and_legacy_configs() {
+        assert!(AppConfig::default().autoplay_radio);
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"volume":0.5,"prefer_hq":true}"#).expect("legacy config");
+        assert!(legacy.autoplay_radio);
+        let off: AppConfig =
+            serde_json::from_str(r#"{"autoplay_radio":false}"#).expect("config with flag");
+        assert!(!off.autoplay_radio);
+    }
+
+    #[test]
+    fn discover_lists_dedupe_on_append() {
+        let mk = |id: u64| -> Track {
+            let raw: crate::api::catalog::RawTrackDto =
+                serde_json::from_value(serde_json::json!({"id": id, "title": "x"})).expect("raw");
+            crate::api::catalog::map_raw_track(raw, false).expect("track")
+        };
+        let mut list = vec![mk(1), mk(2)];
+        extend_unique(&mut list, vec![mk(2), mk(3), mk(3)]);
+        assert_eq!(list.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        set_liked(&mut list, 3, true);
+        assert!(list[2].liked && !list[0].liked);
+    }
+}

@@ -149,6 +149,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     pub sidebar_collapsed: bool,
+
+    // [discover] Autoplay Radio: continue with related tracks when the queue ends.
+    #[serde(default = "default_true")]
+    pub autoplay_radio: bool,
 }
 
 impl Default for AppConfig {
@@ -174,6 +178,7 @@ impl Default for AppConfig {
             frameless_titlebar: default_frameless(),
             close_to_tray: true,
             sidebar_collapsed: false,
+            autoplay_radio: true, // [discover]
         }
     }
 }
