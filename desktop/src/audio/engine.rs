@@ -2288,7 +2288,7 @@ impl AudioEngine {
             let outgoing_bass_duck = tr
                 .active_bass_duck
                 .replace(incoming_duck)
-                .unwrap_or_else(BassDuckControl::new);
+                .unwrap_or_default();
             tr.auto_advanced = Some(AutoAdvanced {
                 track_id: next_track_id,
                 generation,
