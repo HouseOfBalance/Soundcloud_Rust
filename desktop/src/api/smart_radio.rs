@@ -3076,7 +3076,7 @@ fn build_sc_resolve_query(item: &YtmAutomixTrack) -> String {
 }
 
 impl SoundCloudClient {
-    async fn post_ytm_innertube(
+    async fn post_automix_innertube(
         &self,
         url: &str,
         body: &serde_json::Value,
@@ -3145,7 +3145,7 @@ impl SoundCloudClient {
 
         let timeout_budget = Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS);
         let raw_items = tokio::time::timeout(timeout_budget, async {
-            let search_json = self.post_ytm_innertube(YTM_SEARCH_URL, &search_body).await?;
+            let search_json = self.post_automix_innertube(YTM_SEARCH_URL, &search_body).await?;
             let video_id =
                 parse_ytm_search_seed_video_id(&search_json, anchor_sig, allow_derivative)
                     .ok_or_else(|| "No YTM seed videoId".to_string())?;
@@ -3155,7 +3155,7 @@ impl SoundCloudClient {
                 "playlistId": format!("RDAMVM{video_id}"),
                 "isAudioOnly": true,
             });
-            let next_json = self.post_ytm_innertube(YTM_NEXT_URL, &next_body).await?;
+            let next_json = self.post_automix_innertube(YTM_NEXT_URL, &next_body).await?;
             Ok::<Vec<YtmAutomixTrack>, String>(extract_raw_ytm_panel_items(&next_json))
         })
         .await
