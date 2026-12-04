@@ -16,8 +16,8 @@ use crate::audio::SleepStatus; // [audio]
 use crate::config::AppConfig;
 use crate::i18n::{tracks_count, tr, Language};
 use crate::models::{
-    LoginBrowserTab, NavTab, NowPlayingPane, Playlist, ProfileTab, SearchMode, SettingsTab,
-    StreamQuality, Track, User, UserProfile,
+    LoginBrowserTab, NavTab, NowPlayingPane, Playlist, ProfileTab, SearchMode, SearchSource,
+    SettingsTab, StreamQuality, Track, User, UserProfile,
 };
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X};
 use crate::ui::lyrics_view::LyricsViewState; // [audio]
@@ -27,7 +27,7 @@ use crate::ui::profile_view::{
 };
 use crate::ui::settings_view::{render_settings_view, SettingsAction, SettingsViewProps};
 use crate::ui::theme::{
-    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, with_alpha, ERROR_RED,
+    anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha, ERROR_RED,
     GREEN_GO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
@@ -137,6 +137,9 @@ pub struct MainViewAction {
     pub now_playing: NowPlayingAction,
     pub settings: SettingsAction,
     pub discover: crate::ui::discover::DiscoverAction, // [discover]
+    // [ytm-search]
+    pub search_source_changed: bool,
+    pub play_single_search_track: Option<Track>,
 }
 
 pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainViewAction {
@@ -333,6 +336,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                             crate::ui::home_view::SearchDiscoverProps {
                                 state: &*props.discover,
                                 mode: props.search_mode,
+                                source: &mut props.config.search_source, // [ytm-search]
                                 busy: props.search_busy,
                                 error: props.search_error,
                                 current_id,
@@ -349,6 +353,7 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                     NavTab::Search => render_search_tab(
                         &mut body,
                         props.search_mode,
+                        &mut props.config.search_source,
                         props.search_results,
                         props.search_has_more,
                         props.search_users,
@@ -515,7 +520,7 @@ fn render_top_bar(
             .frame(false)
             .font(regular(13.5))
             .hint_text(
-                egui::RichText::new(s.search_placeholder)
+                egui::RichText::new(s.search_placeholder_links)
                     .font(regular(13.5))
                     .color(TEXT_MUTED),
             ),
@@ -620,40 +625,80 @@ fn render_top_bar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_search_tab(
+/// Lucide `sparkles` icon for the `YT Music (Official)` search source chip.
+const LUCIDE_SPARKLES: &str =
+    "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3zM5 3v4M3 5h4M19 17v4M17 19h4";
+/// Lucide `cloud` icon for the `SoundCloud` search source chip.
+const LUCIDE_CLOUD: &str = "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z";
+
+fn source_chip_toggle(
+    ui: &mut Ui,
+    icon_d: &'static str,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> egui::Response {
+    let font = semibold(12.5);
+    let fg = if selected { Color32::WHITE } else { TEXT_SECONDARY };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let icon_sz = 13.5_f32;
+    let gap = 5.5_f32;
+    let content_w = icon_sz + gap + galley.size().x;
+    let size = vec2(content_w + 22.0, galley.size().y + 12.0);
+
+    let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
+    let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.16));
+    let sc = if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+    let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
+    let r = (rect.height() * 0.5).round() as u8;
+
+    let fill = lerp_color(glass(0.06 + 0.06 * h), with_alpha(accent, 0.24), s);
+    let border = lerp_color(glass(0.11 + 0.06 * h), with_alpha(accent, 0.78), s);
+    ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(r), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    let text_col = lerp_color(TEXT_SECONDARY, Color32::WHITE, (h + s).min(1.0));
+    let icon_col = lerp_color(TEXT_SECONDARY, accent, s * 0.85 + h * 0.15);
+    let start_x = rect.center().x - content_w * 0.5;
+    paint_lucide(
+        ui.ctx(),
+        ui.painter(),
+        icon_d,
+        pos2(start_x + icon_sz * 0.5, rect.center().y),
+        icon_sz,
+        if selected { Color32::WHITE } else { icon_col },
+    );
+    ui.painter().galley(
+        pos2(start_x + icon_sz + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
+    resp
+}
+
+/// Shared Search page mode + source selector bar (`Tracks | Artists & Users | Playlists & Albums`
+/// alongside `YT Music (Official) | SoundCloud`).
+pub(crate) fn render_search_header_chips(
     ui: &mut Ui,
     mode: &mut SearchMode,
-    results: &[Track],
-    has_more: bool,
-    user_results: &[UserProfile],
-    user_has_more: bool,
-    busy: bool,
-    error: Option<&str>,
-    current_id: Option<u64>,
-    is_playing: bool,
-    compact: bool,
-    artwork: &mut ArtworkCache,
+    source: &mut SearchSource,
     accent: Color32,
-    time: f64,
     lang: Language,
     action: &mut MainViewAction,
 ) {
     let s = tr(lang);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         if chip_toggle(ui, s.search_tab_tracks, *mode == SearchMode::Tracks, accent).clicked()
             && *mode != SearchMode::Tracks
         {
             *mode = SearchMode::Tracks;
             action.search_mode_changed = true;
         }
-        if chip_toggle(
-            ui,
-            s.search_tab_users,
-            *mode == SearchMode::Users,
-            accent,
-        )
-        .clicked()
+        if chip_toggle(ui, s.search_tab_users, *mode == SearchMode::Users, accent).clicked()
             && *mode != SearchMode::Users
         {
             *mode = SearchMode::Users;
@@ -672,7 +717,70 @@ fn render_search_tab(
             *mode = SearchMode::Playlists;
             action.search_mode_changed = true;
         }
+
+        // [ytm-search] Subtle vertical glass divider + SearchSource selector chips
+        let (sep_rect, _) = ui.allocate_exact_size(vec2(8.0, 24.0), Sense::hover());
+        ui.painter().line_segment(
+            [
+                pos2(sep_rect.center().x, sep_rect.top() + 4.0),
+                pos2(sep_rect.center().x, sep_rect.bottom() - 4.0),
+            ],
+            Stroke::new(1.0_f32, glass(0.14)),
+        );
+
+        if source_chip_toggle(
+            ui,
+            LUCIDE_SPARKLES,
+            s.search_source_ytm,
+            *source == SearchSource::YtMusic,
+            accent,
+        )
+        .on_hover_text(s.search_source_ytm_tip)
+        .clicked()
+            && *source != SearchSource::YtMusic
+        {
+            *source = SearchSource::YtMusic;
+            action.search_source_changed = true;
+        }
+        if source_chip_toggle(
+            ui,
+            LUCIDE_CLOUD,
+            s.search_source_sc,
+            *source == SearchSource::SoundCloud,
+            accent,
+        )
+        .on_hover_text(s.search_source_sc_tip)
+        .clicked()
+            && *source != SearchSource::SoundCloud
+        {
+            *source = SearchSource::SoundCloud;
+            action.search_source_changed = true;
+        }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search_tab(
+    ui: &mut Ui,
+    mode: &mut SearchMode,
+    source: &mut SearchSource,
+    results: &[Track],
+    has_more: bool,
+    user_results: &[UserProfile],
+    user_has_more: bool,
+    busy: bool,
+    error: Option<&str>,
+    current_id: Option<u64>,
+    is_playing: bool,
+    compact: bool,
+    artwork: &mut ArtworkCache,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    action: &mut MainViewAction,
+) {
+    let s = tr(lang);
+    render_search_header_chips(ui, mode, source, accent, lang, action);
     ui.add_space(10.0);
 
     if let Some(err) = error {
@@ -760,6 +868,8 @@ fn render_search_tab(
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 paint_spinner(ui.painter(), r.center(), 11.0, time, accent);
             });
+        } else if *source == SearchSource::YtMusic {
+            empty_state(ui, s.search_empty_title_ytm, s.search_empty_sub_ytm);
         } else {
             empty_state(
                 ui,
@@ -777,6 +887,9 @@ fn render_search_tab(
                 .color(TEXT_PRIMARY),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
+                action.play_shuffled_list = Some(results.to_vec());
+            }
             if pill_button(ui, s.play_all, true, accent).clicked() {
                 action.play_track_in_list = Some((0, results.to_vec()));
             }
@@ -805,7 +918,7 @@ fn render_search_tab(
                     lang,
                 );
                 if r.play {
-                    action.play_track_in_list = Some((i, results.to_vec()));
+                    action.play_single_search_track = Some(t.clone());
                 }
                 if r.toggle_like {
                     action.toggle_like = Some((t.id, !t.liked));

@@ -21,8 +21,9 @@ pub mod history_view;
 pub mod playlist_picker;
 pub mod lyrics_view; // [audio]
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,10 +31,14 @@ use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::api::discover::{pick_radio_tracks, DiscoverEvent, RADIO_FETCH_LIMIT}; // [ytm-search]
 use crate::api::lyrics::fetch_lyrics_for_track; // [audio]
 use crate::api::oauth_login::{
     import_firefox_oauth_token, run_browser_oauth_flow, OAuthLoginMode,
 };
+use crate::api::smart_radio::{
+    effective_artist_key, filter_fresh_preserving_spacing, SmartRadioRequest,
+}; // [ytm-search]
 use crate::api::{SoundCloudClient, MOTLY_AUTH_API_HOST};
 use crate::artwork::{ArtworkCache, ArtworkPalette};
 use crate::audio::{
@@ -43,11 +48,12 @@ use crate::audio::{
 use crate::config::{extract_smart_token, normalize_oauth_token, AppConfig, BackdropStyle};
 use crate::i18n::{
     added_to_queue_toast, audio_output_toast, cleared_cache_toast, playback_failed_toast,
-    signed_in_oauth_toast, signed_in_toast, tr,
+    signed_in_oauth_toast, signed_in_toast, tr, Language,
 };
 use crate::models::{
     AppEvent, LoginBrowserTab, NavTab, NowPlayingPane, Playlist, ProfileTab, RepeatMode,
-    SearchMode, SettingsTab, StreamQuality, Toast, ToastKind, Track, User, UserProfile,
+    SearchMode, SearchSource, SettingsTab, StreamQuality, Toast, ToastKind, Track, User,
+    UserProfile,
 };
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::ui::backdrop::DynamicBackdrop;
@@ -144,6 +150,7 @@ pub struct MotlyApp {
     search_users_has_more: bool,
     search_busy: bool,
     search_error: Option<String>,
+    search_gen: Arc<AtomicU64>, // [ytm-search]
 
     profile_view_open: bool,
     active_profile: Option<UserProfile>,
@@ -351,6 +358,7 @@ impl MotlyApp {
             search_users_has_more: false,
             search_busy: false,
             search_error: None,
+            search_gen: Arc::new(AtomicU64::new(0)), // [ytm-search]
             profile_view_open: false,
             active_profile: None,
             profile_tab: ProfileTab::Popular,
@@ -653,9 +661,16 @@ impl MotlyApp {
         self.show_toast(ctx, ToastKind::Info, msg);
     }
 
+    fn ytm_hl(&self) -> &'static str {
+        match self.config.language {
+            Language::Vietnamese => "vi",
+            Language::English => "en",
+        }
+    }
+
     fn trigger_search(&mut self, query: String, append: bool) {
         let trimmed = query.trim().to_string();
-        if trimmed.is_empty() || self.search_busy {
+        if trimmed.is_empty() || (append && self.search_busy) {
             return;
         }
         // [discover] Pasted soundcloud.com links are resolved and opened/played directly.
@@ -668,6 +683,14 @@ impl MotlyApp {
         self.search_busy = true;
         self.search_error = None;
         let mode = self.search_mode;
+        let source = self.config.search_source;
+        let hl = self.ytm_hl();
+        let my_gen = if append {
+            self.search_gen.load(Ordering::Acquire)
+        } else {
+            self.search_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        let gen_guard = Arc::clone(&self.search_gen);
         let offset = match mode {
             SearchMode::Tracks => {
                 if append {
@@ -698,7 +721,25 @@ impl MotlyApp {
         self.rt.spawn(async move {
             match mode {
                 SearchMode::Tracks => {
-                    match client.search_tracks(&trimmed, SEARCH_PAGE_SIZE, offset).await {
+                    let res = match source {
+                        SearchSource::YtMusic => {
+                            client
+                                .search_ytm_official_tracks(
+                                    &trimmed,
+                                    crate::api::ytmusic::DEFAULT_YTM_RESOLVE_LIMIT,
+                                    offset,
+                                    hl,
+                                )
+                                .await
+                        }
+                        SearchSource::SoundCloud => {
+                            client.search_tracks(&trimmed, SEARCH_PAGE_SIZE, offset).await
+                        }
+                    };
+                    if gen_guard.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    match res {
                         Ok((tracks, has_more)) => {
                             let _ = tx.send(AppEvent::SearchResults {
                                 tracks,
@@ -712,7 +753,11 @@ impl MotlyApp {
                     }
                 }
                 SearchMode::Users => {
-                    match client.search_users(&trimmed, SEARCH_PAGE_SIZE, offset).await {
+                    let res = client.search_users(&trimmed, SEARCH_PAGE_SIZE, offset).await;
+                    if gen_guard.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    match res {
                         Ok((users, has_more)) => {
                             let _ = tx.send(AppEvent::UserSearchResults {
                                 users,
@@ -725,12 +770,99 @@ impl MotlyApp {
                         }
                     }
                 }
-                // [discover]
-                SearchMode::Playlists => {
-                    discover::run_playlist_search(&client, &trimmed, offset, append, &tx).await;
-                }
+                // [discover] + [ytm-search]
+                SearchMode::Playlists => match source {
+                    SearchSource::YtMusic => {
+                        let res = client
+                            .search_ytm_official_playlists(&trimmed, offset, hl)
+                            .await;
+                        if gen_guard.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
+                        let ev = match res {
+                            Ok((playlists, has_more)) => DiscoverEvent::PlaylistSearchResults {
+                                playlists,
+                                has_more,
+                                append,
+                            },
+                            Err(e) => DiscoverEvent::PlaylistSearchFailed(e),
+                        };
+                        let _ = tx.send(AppEvent::Discover(ev));
+                    }
+                    SearchSource::SoundCloud => {
+                        if gen_guard.load(Ordering::Acquire) == my_gen {
+                            discover::run_playlist_search(&client, &trimmed, offset, append, &tx)
+                                .await;
+                        }
+                    }
+                },
             }
             wake();
+        });
+    }
+
+    /// [ytm-search] Resolves tracks for a synthetic YouTube Music playlist/album card.
+    fn spawn_ytm_playlist_tracks(&self, playlist_id: u64) {
+        let client = self.client.clone();
+        let hl = self.ytm_hl();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let ev = match client.fetch_ytm_playlist_tracks_by_id(playlist_id, hl).await {
+                Ok(tracks) => DiscoverEvent::PlaylistTracksLoaded {
+                    playlist_id,
+                    tracks,
+                },
+                Err(error) => DiscoverEvent::PlaylistTracksFailed { playlist_id, error },
+            };
+            let _ = tx.send(AppEvent::Discover(ev));
+            wake();
+        });
+    }
+
+    /// [ytm-search] Immediately prefills Up Next with 12+ diverse related songs when the user
+    /// clicks a single track row in Search Results, without interrupting track #0 playback.
+    fn prefill_single_track_radio(&mut self, seed_track: Track) {
+        let seed_id = seed_track.id;
+        let use_smart = self.config.smart_radio;
+        let smart_req = use_smart.then(|| {
+            SmartRadioRequest::from_app_state(
+                Some(&seed_track),
+                &self.queue,
+                &self.library.history,
+                &self.likes_tracks,
+                &self.discover.charts,
+                &self.discover.taste,
+                crate::library::unix_now(),
+            )
+        });
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            let mut raw_tracks = Vec::new();
+            if let Some(ref req) = smart_req {
+                if let Ok(list) = client.fetch_smart_radio_tracks(req).await {
+                    raw_tracks = list;
+                }
+            }
+            if raw_tracks.is_empty() {
+                if let Ok(list) = client.fetch_related_tracks(seed_id, RADIO_FETCH_LIMIT).await {
+                    raw_tracks = list;
+                }
+            }
+            // Strip covers/remixes of the exact same seed song so Up Next stays genuinely diverse!
+            let diverse: Vec<Track> = raw_tracks
+                .into_iter()
+                .filter(|cand| !crate::api::ytmusic::is_same_song_variant(&seed_track, cand))
+                .collect();
+            if !diverse.is_empty() {
+                let _ = tx.send(AppEvent::SearchRadioPrefilled {
+                    seed_id,
+                    tracks: diverse,
+                });
+                wake();
+            }
         });
     }
 
@@ -1242,12 +1374,21 @@ impl MotlyApp {
                     }
                 }
                 AppEvent::SearchResults {
-                    tracks,
+                    mut tracks,
                     has_more,
                     append,
                 } => {
                     self.search_busy = false;
                     self.search_has_more = has_more;
+                    if !self.likes_tracks.is_empty() {
+                        let liked_ids: HashSet<u64> =
+                            self.likes_tracks.iter().map(|t| t.id).collect();
+                        for t in &mut tracks {
+                            if liked_ids.contains(&t.id) {
+                                t.liked = true;
+                            }
+                        }
+                    }
                     if append {
                         self.search_results.extend(tracks);
                     } else {
@@ -1461,7 +1602,31 @@ impl MotlyApp {
                     self.discover_on_audio_ended(); // [smart-radio]
                     self.play_next(true);
                 }
-                AppEvent::Discover(ev) => self.discover_handle_event(ctx, ev), // [discover]
+                AppEvent::Discover(ev) => {
+                    if let DiscoverEvent::PlaylistTracksLoaded {
+                        playlist_id,
+                        ref tracks,
+                    } = ev
+                    {
+                        if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
+                            if let Some(pl) = self
+                                .discover
+                                .open_playlist
+                                .as_mut()
+                                .filter(|p| p.id == playlist_id)
+                            {
+                                pl.track_count = tracks.len();
+                            }
+                            for pl in &mut self.discover.search_playlists {
+                                if pl.id == playlist_id {
+                                    pl.tracks = tracks.clone();
+                                    pl.track_count = tracks.len();
+                                }
+                            }
+                        }
+                    }
+                    self.discover_handle_event(ctx, ev); // [discover]
+                }
                 // [library]
                 AppEvent::Library(lib_ev) => {
                     self.handle_library_event(ctx, lib_ev);
@@ -1497,6 +1662,30 @@ impl MotlyApp {
                             Err(err) => {
                                 self.auth_error = Some(err.clone());
                                 self.show_toast(ctx, ToastKind::Error, err);
+                            }
+                        }
+                    }
+                }
+                // [ytm-search] Append diverse Up Next radio tracks behind single-clicked search track
+                AppEvent::SearchRadioPrefilled { seed_id, tracks } => {
+                    if self.current_track().map(|t| t.id) == Some(seed_id) {
+                        let existing: HashSet<u64> = self.queue.iter().map(|t| t.id).collect();
+                        let picked = if self.config.smart_radio {
+                            let prev_artist = self.current_track().and_then(effective_artist_key);
+                            filter_fresh_preserving_spacing(tracks, &existing, prev_artist)
+                        } else {
+                            pick_radio_tracks(tracks, &existing)
+                        };
+                        if !picked.is_empty() {
+                            let already_ended = !self.is_buffering
+                                && !self.audio.snapshot().is_playing
+                                && self.queue_index.is_some_and(|i| i + 1 >= self.queue.len());
+                            let start = self.queue.len();
+                            self.queue.extend(picked);
+                            if already_ended {
+                                self.play_queue_at(start);
+                            } else {
+                                self.sync_headless();
                             }
                         }
                     }
@@ -2150,11 +2339,61 @@ impl NativeApp for MotlyApp {
         );
 
         // Handle main view actions
+        let mut discover_act = main_action.discover;
+        // [ytm-search] Intercept YT Music synthetic playlists before SoundCloud `/playlists/{id}`
+        if discover_act
+            .open_playlist
+            .as_ref()
+            .is_some_and(|pl| crate::api::ytmusic::is_ytm_playlist_id(pl.id))
+        {
+            if let Some(pl) = discover_act.open_playlist.take() {
+                let pid = pl.id;
+                let needs_tracks = pl.tracks.is_empty();
+                self.active_tab = NavTab::Search;
+                self.profile_view_open = false;
+                self.now_playing_open = false;
+                self.discover.open_playlist = Some(pl);
+                self.discover.open_playlist_busy = needs_tracks;
+                if needs_tracks {
+                    self.spawn_ytm_playlist_tracks(pid);
+                }
+            }
+        }
+        if discover_act
+            .play_playlist
+            .as_ref()
+            .is_some_and(|pl| crate::api::ytmusic::is_ytm_playlist_id(pl.id))
+        {
+            if let Some(pl) = discover_act.play_playlist.take() {
+                if !pl.tracks.is_empty() {
+                    self.queue = pl.tracks;
+                    self.play_queue_at(0);
+                } else {
+                    self.discover.pending_play_playlist = Some(pl.id);
+                    self.spawn_ytm_playlist_tracks(pl.id);
+                }
+            }
+        }
+
         if let Some(q) = main_action.submit_search {
             self.trigger_search(q, false);
         }
         // [discover] Home / Playlists search / waveform seek intents (+ lazy Home loading)
-        self.discover_handle_action(main_action.discover);
+        self.discover_handle_action(discover_act);
+        if main_action.search_source_changed {
+            self.save_config();
+            self.discover.open_playlist = None;
+            self.discover.open_playlist_busy = false;
+            self.search_results.clear();
+            self.search_has_more = false;
+            self.discover.search_playlists.clear();
+            self.discover.search_playlists_has_more = false;
+            self.discover.search_playlists_offset = 0;
+            let q = self.search_query.trim().to_string();
+            if !q.is_empty() && self.search_mode != SearchMode::Users {
+                self.trigger_search(q, false);
+            }
+        }
         if main_action.search_mode_changed {
             let q = self.search_query.trim().to_string();
             let empty_target = match self.search_mode {
@@ -2169,6 +2408,16 @@ impl NativeApp for MotlyApp {
         if main_action.load_more_search {
             let q = self.search_query.clone();
             self.trigger_search(q, true);
+        }
+        // [ytm-search] Single-track search click: play ONLY that 1 song + prefill Smart Radio Up Next!
+        if let Some(track) = main_action.play_single_search_track {
+            let seed = track.clone();
+            self.shuffle = false;
+            self.queue = vec![track];
+            self.play_queue_at(0);
+            if self.config.autoplay_radio {
+                self.prefill_single_track_radio(seed);
+            }
         }
         if let Some((idx, list)) = main_action
             .play_track_in_list

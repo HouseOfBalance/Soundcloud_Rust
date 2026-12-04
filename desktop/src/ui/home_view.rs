@@ -11,7 +11,7 @@ use crate::api::discover::{ChartKind, CHART_GENRES};
 use crate::api::smart_radio::format_home_hero_subtitle;
 use crate::artwork::ArtworkCache;
 use crate::i18n::{dtr, tr, Language};
-use crate::models::{SearchMode, Track};
+use crate::models::{SearchMode, SearchSource, Track};
 use crate::ui::discover::{DiscoverState, HomeSection};
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH};
 use crate::ui::main_view::MainViewAction;
@@ -44,6 +44,7 @@ pub struct HomeViewProps<'a> {
 pub struct SearchDiscoverProps<'a> {
     pub state: &'a DiscoverState,
     pub mode: &'a mut SearchMode,
+    pub source: &'a mut SearchSource, // [ytm-search]
     pub busy: bool,
     pub error: Option<&'a str>,
     pub current_id: Option<u64>,
@@ -434,6 +435,7 @@ pub fn render_search_discover(ui: &mut Ui, props: SearchDiscoverProps<'_>, actio
     let SearchDiscoverProps {
         state,
         mode,
+        source,
         busy,
         error,
         current_id,
@@ -488,18 +490,7 @@ pub fn render_search_discover(ui: &mut Ui, props: SearchDiscoverProps<'_>, actio
         return;
     }
 
-    ui.horizontal(|ui| {
-        for (m, label) in [
-            (SearchMode::Tracks, s.search_tab_tracks),
-            (SearchMode::Users, s.search_tab_users),
-            (SearchMode::Playlists, d.search_tab_playlists),
-        ] {
-            if chip_toggle(ui, label, *mode == m, accent).clicked() && *mode != m {
-                *mode = m;
-                action.search_mode_changed = true;
-            }
-        }
-    });
+    crate::ui::main_view::render_search_header_chips(ui, mode, source, accent, lang, action);
     ui.add_space(10.0);
 
     if let Some(err) = error {

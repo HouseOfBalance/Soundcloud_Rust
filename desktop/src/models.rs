@@ -310,6 +310,11 @@ pub enum AppEvent {
     // [opt-05]
     OutputDevicesLoaded(Vec<String>),
     BrowserCookieImported(Result<String, String>),
+    // [ytm-search] Background Up Next radio prefill after a single-track search click.
+    SearchRadioPrefilled {
+        seed_id: u64,
+        tracks: Vec<Track>,
+    },
 }
 
 // [audio] Right-column view switcher inside Now Playing (`Up Next | Lyrics`).
@@ -318,4 +323,15 @@ pub enum NowPlayingPane {
     #[default]
     UpNext,
     Lyrics,
+}
+
+// [ytm-search] Search catalog source (`Official YT Music` vs raw `SoundCloud`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSource {
+    #[default]
+    #[serde(alias = "YtMusic")]
+    YtMusic,
+    #[serde(alias = "SoundCloud")]
+    SoundCloud,
 }

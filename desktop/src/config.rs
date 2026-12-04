@@ -173,6 +173,9 @@ pub struct AppConfig {
     // [opt-07] Low-Spec / Potato PC mode: disables multi-pass blur shadows, glass meshes & Kawarp animation.
     #[serde(default)]
     pub low_spec: bool,
+    // [ytm-search] Active search source (`YtMusic` official resolver vs raw `SoundCloud`).
+    #[serde(default)]
+    pub search_source: crate::models::SearchSource,
 }
 
 impl Default for AppConfig {
@@ -208,6 +211,7 @@ impl Default for AppConfig {
             smart_crossfade: true, // [smart-crossfade]
             smart_radio: true, // [smart-radio]
             low_spec: false, // [opt-07]
+            search_source: crate::models::SearchSource::default(), // [ytm-search]
         }
     }
 }
@@ -741,6 +745,29 @@ mod tests {
         cfg.save_to(&path).expect("save_to must succeed");
         let loaded = AppConfig::load_from(&path);
         assert!(loaded.low_spec);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [ytm-search]
+    #[test]
+    fn search_source_defaults_to_ytmusic_and_roundtrips() {
+        assert_eq!(
+            AppConfig::default().search_source,
+            crate::models::SearchSource::YtMusic
+        );
+        let legacy: AppConfig = serde_json::from_str(r#"{"volume":0.75}"#).expect("legacy");
+        assert_eq!(legacy.search_source, crate::models::SearchSource::YtMusic);
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("motly_cfg_ytmsrc_{}_{}", std::process::id(), seq));
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            search_source: crate::models::SearchSource::SoundCloud,
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).expect("save_to must succeed");
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.search_source, crate::models::SearchSource::SoundCloud);
         let _ = fs::remove_dir_all(&dir);
     }
 }

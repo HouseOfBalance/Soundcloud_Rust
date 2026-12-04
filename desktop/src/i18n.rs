@@ -301,6 +301,14 @@ pub struct Strings {
     // [opt-07]
     pub low_spec_title: &'static str,
     pub low_spec_sub: &'static str,
+    // [ytm-search]
+    pub search_placeholder_links: &'static str,
+    pub search_source_ytm: &'static str,
+    pub search_source_sc: &'static str,
+    pub search_source_ytm_tip: &'static str,
+    pub search_source_sc_tip: &'static str,
+    pub search_empty_title_ytm: &'static str,
+    pub search_empty_sub_ytm: &'static str,
 }
 
 static ENGLISH_STRINGS: Strings = Strings {
@@ -562,6 +570,14 @@ static ENGLISH_STRINGS: Strings = Strings {
     // [opt-07]
     low_spec_title: "Low-Spec / Potato PC Mode",
     low_spec_sub: "Disables blur shadows, glass meshes, animated backdrops, and high-rate repaints for smooth 60 FPS on old iGPUs.",
+    // [ytm-search]
+    search_placeholder_links: "Search songs, artists, or paste Spotify / YouTube / SoundCloud link...",
+    search_source_ytm: "YT Music (Official)",
+    search_source_sc: "SoundCloud",
+    search_source_ytm_tip: "Official song & artist metadata via YouTube Music, streamed from SoundCloud",
+    search_source_sc_tip: "Raw SoundCloud catalog search (remixes, DJ sets & indie uploads)",
+    search_empty_title_ytm: "Search Official Songs & Playlists",
+    search_empty_sub_ytm: "Finds original artists via YouTube Music — or paste a Spotify / YouTube / SoundCloud link.",
 };
 
 static VIETNAMESE_STRINGS: Strings = Strings {
@@ -823,6 +839,14 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     // [opt-07]
     low_spec_title: "Chế độ Máy yếu (Siêu mượt)",
     low_spec_sub: "Tắt đổ bóng mờ, lớp kính đa giác, nền động và giảm tần suất vẽ lại để mượt 60 FPS trên iGPU đời cũ.",
+    // [ytm-search]
+    search_placeholder_links: "Tìm bài hát, nghệ sĩ hoặc dán link Spotify / YouTube / SoundCloud...",
+    search_source_ytm: "YT Music (Chính thức)",
+    search_source_sc: "SoundCloud",
+    search_source_ytm_tip: "Chuẩn tên bài & ca sĩ gốc từ YouTube Music, phát luồng nhạc từ SoundCloud",
+    search_source_sc_tip: "Tìm trực tiếp trên SoundCloud (bản remix, DJ set & nhạc indie)",
+    search_empty_title_ytm: "Tìm bài hát & Playlist chính thức",
+    search_empty_sub_ytm: "Ưu tiên bản gốc chính chủ từ YouTube Music — hoặc dán link Spotify / YouTube / SoundCloud.",
 };
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -1249,5 +1273,18 @@ mod tests {
         assert!(!en.low_spec_sub.is_empty());
         assert!(!vi.low_spec_sub.is_empty());
         assert_ne!(en.low_spec_sub, vi.low_spec_sub);
+    }
+
+    // [ytm-search]
+    #[test]
+    fn ytm_search_strings_are_bilingual_and_mention_links() {
+        let en = tr(Language::English);
+        let vi = tr(Language::Vietnamese);
+        assert!(en.search_placeholder_links.contains("Spotify"));
+        assert!(en.search_placeholder_links.contains("YouTube"));
+        assert!(en.search_placeholder_links.contains("SoundCloud"));
+        assert!(vi.search_placeholder_links.contains("Spotify"));
+        assert_ne!(en.search_source_ytm, vi.search_source_ytm);
+        assert_ne!(en.search_empty_title_ytm, vi.search_empty_title_ytm);
     }
 }

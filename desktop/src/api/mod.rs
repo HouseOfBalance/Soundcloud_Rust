@@ -10,6 +10,7 @@ pub mod discover; // [discover]
 pub mod playlists_edit;
 pub mod lyrics; // [audio]
 pub mod smart_radio; // [smart-radio]
+pub mod ytmusic; // [ytm-search]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
