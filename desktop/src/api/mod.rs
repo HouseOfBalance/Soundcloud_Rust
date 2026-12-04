@@ -441,6 +441,7 @@ pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -477,3 +478,5 @@ mod tests {
         );
     }
 }
+
+pub mod external_import; // [spotify-yt-import]
