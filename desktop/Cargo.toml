@@ -94,3 +94,15 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.image-webp]
 opt-level = 3
+[profile.release.package.rodio]
+opt-level = 3
+[profile.release.package.cpal]
+opt-level = 3
+[profile.release.package.dasp_sample]
+opt-level = 3
+[profile.release.package.ogg]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3

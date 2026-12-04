@@ -52,21 +52,51 @@ const INV_SBOX: [u8; 256] = [
 const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 #[inline]
-fn xtime(x: u8) -> u8 {
+const fn xtime(x: u8) -> u8 {
     (x << 1) ^ (if x & 0x80 != 0 { 0x1b } else { 0 })
 }
 
-#[inline]
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            p ^= a;
+const fn build_mul_table(c1: bool, c2: bool, c4: bool, c8: bool) -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let x = i as u8;
+        let x2 = xtime(x);
+        let x4 = xtime(x2);
+        let x8 = xtime(x4);
+        let mut acc = 0u8;
+        if c1 {
+            acc ^= x;
         }
-        a = xtime(a);
-        b >>= 1;
+        if c2 {
+            acc ^= x2;
+        }
+        if c4 {
+            acc ^= x4;
+        }
+        if c8 {
+            acc ^= x8;
+        }
+        table[i] = acc;
+        i += 1;
     }
-    p
+    table
+}
+
+const MUL9: [u8; 256] = build_mul_table(true, false, false, true);
+const MUL11: [u8; 256] = build_mul_table(true, true, false, true);
+const MUL13: [u8; 256] = build_mul_table(true, false, true, true);
+const MUL14: [u8; 256] = build_mul_table(false, true, true, true);
+
+/// Pre-expanded AES-128 round key schedule (11 × 16-byte round keys) cached across HLS segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpandedAes128Key([[u8; 16]; 11]);
+
+impl ExpandedAes128Key {
+    #[inline]
+    pub fn new(key: &[u8; 16]) -> Self {
+        Self(expand_aes128_key(key))
+    }
 }
 
 fn expand_aes128_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
@@ -100,15 +130,16 @@ fn expand_aes128_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
     rounds
 }
 
+#[inline]
 fn xor_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
     for (s, &k) in state.iter_mut().zip(rk.iter()) {
         *s ^= k;
     }
 }
 
-fn decrypt_block(rounds: &[[u8; 16]; 11], block: &[u8]) -> [u8; 16] {
-    let mut s = [0u8; 16];
-    s.copy_from_slice(&block[..16]);
+#[inline]
+fn decrypt_block(rounds: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16] {
+    let mut s = *block;
 
     xor_round_key(&mut s, &rounds[10]);
 
@@ -133,14 +164,19 @@ fn decrypt_block(rounds: &[[u8; 16]; 11], block: &[u8]) -> [u8; 16] {
         }
         xor_round_key(&mut s, &rounds[r]);
 
-        // InvMixColumns
+        // InvMixColumns via branchless GF(2^8) lookup tables
         for col in 0..4 {
             let i = col * 4;
-            let (s0, s1, s2, s3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
-            s[i] = gf_mul(s0, 0x0e) ^ gf_mul(s1, 0x0b) ^ gf_mul(s2, 0x0d) ^ gf_mul(s3, 0x09);
-            s[i + 1] = gf_mul(s0, 0x09) ^ gf_mul(s1, 0x0e) ^ gf_mul(s2, 0x0b) ^ gf_mul(s3, 0x0d);
-            s[i + 2] = gf_mul(s0, 0x0d) ^ gf_mul(s1, 0x09) ^ gf_mul(s2, 0x0e) ^ gf_mul(s3, 0x0b);
-            s[i + 3] = gf_mul(s0, 0x0b) ^ gf_mul(s1, 0x0d) ^ gf_mul(s2, 0x09) ^ gf_mul(s3, 0x0e);
+            let (s0, s1, s2, s3) = (
+                s[i] as usize,
+                s[i + 1] as usize,
+                s[i + 2] as usize,
+                s[i + 3] as usize,
+            );
+            s[i] = MUL14[s0] ^ MUL11[s1] ^ MUL13[s2] ^ MUL9[s3];
+            s[i + 1] = MUL9[s0] ^ MUL14[s1] ^ MUL11[s2] ^ MUL13[s3];
+            s[i + 2] = MUL13[s0] ^ MUL9[s1] ^ MUL14[s2] ^ MUL11[s3];
+            s[i + 3] = MUL11[s0] ^ MUL13[s1] ^ MUL9[s2] ^ MUL14[s3];
         }
     }
 
@@ -165,7 +201,43 @@ fn decrypt_block(rounds: &[[u8; 16]; 11], block: &[u8]) -> [u8; 16] {
     s
 }
 
+/// Decrypts an AES-128-CBC encrypted HLS segment in place and strips PKCS#7 padding.
+pub fn decrypt_aes128_cbc_pkcs7_in_place(
+    buf: &mut Vec<u8>,
+    round_keys: &ExpandedAes128Key,
+    iv: &[u8; 16],
+) -> Result<(), String> {
+    if buf.is_empty() || !buf.len().is_multiple_of(16) {
+        return Err(format!(
+            "AES-128-CBC ciphertext length {} is not a non-zero multiple of 16",
+            buf.len()
+        ));
+    }
+
+    let mut prev = *iv;
+    for chunk in buf.as_chunks_mut::<16>().0 {
+        let ct = *chunk;
+        let mut plain = decrypt_block(&round_keys.0, &ct);
+        for (p, &v) in plain.iter_mut().zip(prev.iter()) {
+            *p ^= v;
+        }
+        *chunk = plain;
+        prev = ct;
+    }
+
+    let pad = *buf.last().unwrap_or(&0) as usize;
+    if pad == 0 || pad > 16 || pad > buf.len() {
+        return Err("Invalid PKCS#7 padding in decrypted HLS segment".to_string());
+    }
+    if buf[buf.len() - pad..].iter().any(|&b| b as usize != pad) {
+        return Err("Corrupt PKCS#7 padding bytes in decrypted HLS segment".to_string());
+    }
+    buf.truncate(buf.len() - pad);
+    Ok(())
+}
+
 /// Decrypts an AES-128-CBC encrypted HLS segment and strips PKCS#7 padding.
+#[allow(dead_code)]
 pub fn decrypt_aes128_cbc_pkcs7(
     ciphertext: &[u8],
     key: &[u8; 16],
@@ -177,28 +249,9 @@ pub fn decrypt_aes128_cbc_pkcs7(
             ciphertext.len()
         ));
     }
-
-    let rounds = expand_aes128_key(key);
-    let mut out = Vec::with_capacity(ciphertext.len());
-    let mut prev = *iv;
-
-    for chunk in ciphertext.as_chunks::<16>().0 {
-        let mut plain = decrypt_block(&rounds, chunk);
-        for (p, &v) in plain.iter_mut().zip(prev.iter()) {
-            *p ^= v;
-        }
-        prev.copy_from_slice(chunk);
-        out.extend_from_slice(&plain);
-    }
-
-    let pad = *out.last().unwrap_or(&0) as usize;
-    if pad == 0 || pad > 16 || pad > out.len() {
-        return Err("Invalid PKCS#7 padding in decrypted HLS segment".to_string());
-    }
-    if out[out.len() - pad..].iter().any(|&b| b as usize != pad) {
-        return Err("Corrupt PKCS#7 padding bytes in decrypted HLS segment".to_string());
-    }
-    out.truncate(out.len() - pad);
+    let round_keys = ExpandedAes128Key::new(key);
+    let mut out = ciphertext.to_vec();
+    decrypt_aes128_cbc_pkcs7_in_place(&mut out, &round_keys, iv)?;
     Ok(out)
 }
 
@@ -299,19 +352,23 @@ pub fn resolve_master_m3u8_variant(content: &str, base_url: &str) -> Option<Stri
     best.map(|(_, url)| url)
 }
 
-/// Strips 188-byte MPEG-TS containers into raw elementary audio packets (ADTS AAC / MP3)
-/// so Symphonia can decode `.ts` HLS audio segments seamlessly.
-pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 188 || data[0] != 0x47 || (data.len() >= 376 && data[188] != 0x47) {
-        return None;
+/// Strips 188-byte MPEG-TS containers in place into raw elementary audio packets (ADTS AAC / MP3)
+/// so Symphonia can decode `.ts` HLS audio segments with zero extra heap allocations.
+/// Leaves `buf` unchanged if it is not an MPEG-TS segment or contains no audio payload.
+pub fn unwrap_mpeg_ts_audio_in_place(buf: &mut Vec<u8>) {
+    if buf.len() < 188 || buf[0] != 0x47 || (buf.len() >= 376 && buf[188] != 0x47) {
+        return;
     }
 
+    let num_pkts = buf.len() / 188;
     let mut pmt_pid: Option<u16> = None;
     let mut audio_pid: Option<u16> = None;
-    let mut out = Vec::with_capacity(data.len());
     let mut active_audio_stream = false;
+    let mut write_pos = 0usize;
 
-    for pkt in data.as_chunks::<188>().0 {
+    for pkt_idx in 0..num_pkts {
+        let pkt_start = pkt_idx * 188;
+        let pkt = &buf[pkt_start..pkt_start + 188];
         if pkt[0] != 0x47 {
             continue;
         }
@@ -323,7 +380,7 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
         }
         let mut offset = 4usize;
         if afc == 3 {
-            let adapt_len = pkt.get(4).copied().unwrap_or(0) as usize;
+            let adapt_len = pkt[4] as usize;
             offset = 5 + adapt_len;
         }
         if offset >= 188 {
@@ -333,15 +390,27 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
 
         // Parse PAT (PID 0) to locate PMT PID
         if pid == 0 && pmt_pid.is_none() && pusi {
-            let ptr_field = *payload.first()? as usize;
-            let table = payload.get(1 + ptr_field..)?;
+            let Some(&ptr_field) = payload.first() else {
+                if write_pos == 0 {
+                    return;
+                }
+                continue;
+            };
+            let Some(table) = payload.get(1 + ptr_field as usize..) else {
+                if write_pos == 0 {
+                    return;
+                }
+                continue;
+            };
             if table.len() >= 12 && table[0] == 0x00 {
-                let sec_len = ((((table[1] & 0x0F) as usize) << 8) | table[2] as usize).min(table.len() - 3);
+                let sec_len =
+                    ((((table[1] & 0x0F) as usize) << 8) | table[2] as usize).min(table.len() - 3);
                 let mut pos = 8;
                 let end = 3 + sec_len.saturating_sub(4);
                 while pos + 4 <= end && pos + 4 <= table.len() {
                     let prog = u16::from_be_bytes([table[pos], table[pos + 1]]);
-                    let candidate_pid = (((table[pos + 2] & 0x1F) as u16) << 8) | table[pos + 3] as u16;
+                    let candidate_pid =
+                        (((table[pos + 2] & 0x1F) as u16) << 8) | table[pos + 3] as u16;
                     if prog != 0 {
                         pmt_pid = Some(candidate_pid);
                         break;
@@ -357,9 +426,10 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
             if let Some(&ptr_field) = payload.first() {
                 if let Some(table) = payload.get(1 + ptr_field as usize..) {
                     if table.len() >= 12 && table[0] == 0x02 {
-                        let sec_len =
-                            ((((table[1] & 0x0F) as usize) << 8) | table[2] as usize).min(table.len() - 3);
-                        let prog_info_len = (((table[10] & 0x0F) as usize) << 8) | table[11] as usize;
+                        let sec_len = ((((table[1] & 0x0F) as usize) << 8) | table[2] as usize)
+                            .min(table.len() - 3);
+                        let prog_info_len =
+                            (((table[10] & 0x0F) as usize) << 8) | table[11] as usize;
                         let mut pos = 12 + prog_info_len;
                         let end = 3 + sec_len.saturating_sub(4);
                         while pos + 5 <= end && pos + 5 <= table.len() {
@@ -387,6 +457,7 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
 
+        let mut copy_range: Option<(usize, usize)> = None;
         if pusi {
             if payload.len() >= 9
                 && payload[0] == 0x00
@@ -400,26 +471,145 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
                 }
                 let hdr_len = 9 + payload[8] as usize;
                 if hdr_len < payload.len() {
-                    out.extend_from_slice(&payload[hdr_len..]);
+                    copy_range = Some((pkt_start + offset + hdr_len, pkt_start + 188));
                 }
             } else {
                 active_audio_stream = false;
             }
         } else if active_audio_stream {
-            out.extend_from_slice(payload);
+            copy_range = Some((pkt_start + offset, pkt_start + 188));
+        }
+
+        if let Some((src_start, src_end)) = copy_range {
+            let count = src_end - src_start;
+            buf.copy_within(src_start..src_end, write_pos);
+            write_pos += count;
         }
     }
 
-    (!out.is_empty()).then_some(out)
+    if write_pos > 0 {
+        buf.truncate(write_pos);
+    }
+}
+
+/// Strips 188-byte MPEG-TS containers into raw elementary audio packets (ADTS AAC / MP3)
+/// so Symphonia can decode `.ts` HLS audio segments seamlessly.
+#[allow(dead_code)]
+pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 188 || data[0] != 0x47 || (data.len() >= 376 && data[188] != 0x47) {
+        return None;
+    }
+    let orig_len = data.len();
+    let mut buf = data.to_vec();
+    unwrap_mpeg_ts_audio_in_place(&mut buf);
+    (buf.len() < orig_len).then_some(buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            a = xtime(a);
+            b >>= 1;
+        }
+        p
+    }
+
+    fn encrypt_block_for_test(rounds: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16] {
+        let mut s = *block;
+        xor_round_key(&mut s, &rounds[0]);
+
+        for round in &rounds[1..10] {
+            for b in &mut s {
+                *b = SBOX[*b as usize];
+            }
+            let t1 = s[1];
+            s[1] = s[5];
+            s[5] = s[9];
+            s[9] = s[13];
+            s[13] = t1;
+            s.swap(2, 10);
+            s.swap(6, 14);
+            let t3 = s[15];
+            s[15] = s[11];
+            s[11] = s[7];
+            s[7] = s[3];
+            s[3] = t3;
+
+            for col in 0..4 {
+                let i = col * 4;
+                let (s0, s1, s2, s3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                let t = s0 ^ s1 ^ s2 ^ s3;
+                s[i] = s0 ^ t ^ xtime(s0 ^ s1);
+                s[i + 1] = s1 ^ t ^ xtime(s1 ^ s2);
+                s[i + 2] = s2 ^ t ^ xtime(s2 ^ s3);
+                s[i + 3] = s3 ^ t ^ xtime(s3 ^ s0);
+            }
+            xor_round_key(&mut s, round);
+        }
+
+        for b in &mut s {
+            *b = SBOX[*b as usize];
+        }
+        let t1 = s[1];
+        s[1] = s[5];
+        s[5] = s[9];
+        s[9] = s[13];
+        s[13] = t1;
+        s.swap(2, 10);
+        s.swap(6, 14);
+        let t3 = s[15];
+        s[15] = s[11];
+        s[11] = s[7];
+        s[7] = s[3];
+        s[3] = t3;
+        xor_round_key(&mut s, &rounds[10]);
+        s
+    }
+
+    fn encrypt_aes128_cbc_pkcs7_for_test(
+        plaintext: &[u8],
+        key: &[u8; 16],
+        iv: &[u8; 16],
+    ) -> Vec<u8> {
+        let rounds = expand_aes128_key(key);
+        let pad = 16 - (plaintext.len() % 16);
+        let mut padded = Vec::with_capacity(plaintext.len() + pad);
+        padded.extend_from_slice(plaintext);
+        padded.resize(plaintext.len() + pad, pad as u8);
+
+        let mut prev = *iv;
+        for chunk in padded.as_chunks_mut::<16>().0 {
+            for (b, &v) in chunk.iter_mut().zip(prev.iter()) {
+                *b ^= v;
+            }
+            let ct = encrypt_block_for_test(&rounds, chunk);
+            *chunk = ct;
+            prev = ct;
+        }
+        padded
+    }
+
     fn inv_sbox_matches_sbox() {
         for (i, &s) in SBOX.iter().enumerate() {
             assert_eq!(INV_SBOX[s as usize] as usize, i);
+        }
+    }
+
+    #[test]
+    fn gf_mul_const_tables_match_bitwise_gf_mul_for_all_256_inputs() {
+        for x in 0u8..=255u8 {
+            let idx = x as usize;
+            assert_eq!(MUL9[idx], gf_mul(x, 0x09), "MUL9 mismatch at {x:#04x}");
+            assert_eq!(MUL11[idx], gf_mul(x, 0x0b), "MUL11 mismatch at {x:#04x}");
+            assert_eq!(MUL13[idx], gf_mul(x, 0x0d), "MUL13 mismatch at {x:#04x}");
+            assert_eq!(MUL14[idx], gf_mul(x, 0x0e), "MUL14 mismatch at {x:#04x}");
         }
     }
 
@@ -444,6 +634,7 @@ mod tests {
             0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
             0x07, 0x34,
         ];
+        assert_eq!(encrypt_block_for_test(&rounds, &pt), ct);
         assert_eq!(decrypt_block(&rounds, &ct), pt);
 
         // RFC 3602 Case #1 (key = 06a92140..., iv = 3dafba42..., pt = "Single block msg" [16 bytes])
@@ -463,6 +654,39 @@ mod tests {
         let mut block = decrypt_block(&rfc_rounds, &rfc_ct);
         xor_round_key(&mut block, &rfc_iv);
         assert_eq!(&block, b"Single block msg");
+    }
+
+    #[test]
+    fn aes128_cbc_pkcs7_in_place_decrypts_multi_block_without_reallocation() {
+        let key: [u8; 16] = [
+            0xc2, 0x86, 0x69, 0x6d, 0x88, 0x7c, 0x9a, 0xa0, 0x61, 0x1b, 0xbb, 0x3e, 0x20, 0x25,
+            0xa4, 0x5a,
+        ];
+        let iv: [u8; 16] = [
+            0x56, 0x2e, 0x17, 0x99, 0x6d, 0x09, 0x3d, 0x28, 0xdd, 0xb3, 0xba, 0x69, 0x5a, 0x2e,
+            0x6f, 0x58,
+        ];
+        let expanded = ExpandedAes128Key::new(&key);
+
+        for len in [1usize, 15, 16, 31, 32, 100, 512] {
+            let expected: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
+            let ct = encrypt_aes128_cbc_pkcs7_for_test(&expected, &key, &iv);
+            let via_wrapper = decrypt_aes128_cbc_pkcs7(&ct, &key, &iv).unwrap();
+            assert_eq!(via_wrapper, expected);
+
+            let mut in_place = ct;
+            let orig_ptr = in_place.as_ptr();
+            decrypt_aes128_cbc_pkcs7_in_place(&mut in_place, &expanded, &iv).unwrap();
+            assert_eq!(in_place.as_ptr(), orig_ptr, "must decrypt in place without reallocating");
+            assert_eq!(in_place, expected);
+        }
+
+        let mut bad_len = vec![0u8; 17];
+        assert!(decrypt_aes128_cbc_pkcs7_in_place(&mut bad_len, &expanded, &iv).is_err());
+
+        let mut corrupt_pad = encrypt_aes128_cbc_pkcs7_for_test(b"hello world", &key, &iv);
+        *corrupt_pad.last_mut().unwrap() ^= 0x01;
+        assert!(decrypt_aes128_cbc_pkcs7_in_place(&mut corrupt_pad, &expanded, &iv).is_err());
     }
 
     #[test]
@@ -509,5 +733,82 @@ high/playlist.m3u8
         ts[13..19].copy_from_slice(b"ADTS99");
         let extracted = unwrap_mpeg_ts_audio(&ts).expect("audio extracted");
         assert!(extracted.starts_with(b"ADTS99"));
+    }
+
+    #[test]
+    fn unwrap_mpeg_ts_audio_in_place_extracts_pat_pmt_pes_without_reallocation() {
+        let mut ts = vec![0u8; 188 * 5];
+
+        // Packet 0: PAT (PID 0x0000 -> Program 1 PMT at PID 0x1000)
+        ts[0] = 0x47;
+        ts[1] = 0x40;
+        ts[2] = 0x00;
+        ts[3] = 0x10;
+        ts[4] = 0x00; // pointer_field = 0
+        // table_id=0x00, section_length=13 (0x000D), tsid=1, ver/cur=0xC1, sec=0, last=0, prog=1, pmt_pid=0x1000, crc=0
+        ts[5..21].copy_from_slice(&[
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ]);
+
+        // Packet 1: PMT (PID 0x1000 -> ADTS AAC stream_type=0x0F at PID 0x0101)
+        let p1 = 188;
+        ts[p1] = 0x47;
+        ts[p1 + 1] = 0x50; // PUSI + PID 0x1000
+        ts[p1 + 2] = 0x00;
+        ts[p1 + 3] = 0x10;
+        ts[p1 + 4] = 0x00; // pointer_field = 0
+        // table_id=0x02, section_length=18 (0x0012), prog=1, ver=0xC1, sec=0, last=0, pcr=0xE101, prog_info_len=0,
+        // stream_type=0x0F, es_pid=0xE101 (0x0101), es_info_len=0, crc=0
+        ts[p1 + 5..p1 + 26].copy_from_slice(&[
+            0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00, 0x0F, 0xE1,
+            0x01, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+
+        // Packet 2: Non-audio PID 0x0102 (must be skipped)
+        let p2 = 188 * 2;
+        ts[p2] = 0x47;
+        ts[p2 + 1] = 0x41;
+        ts[p2 + 2] = 0x02;
+        ts[p2 + 3] = 0x10;
+        ts[p2 + 4..p2 + 16].copy_from_slice(b"VIDEO_IGNORE");
+
+        // Packet 3: Audio PID 0x0101 PUSI with 4-byte adaptation field + PES header + payload1
+        let p3 = 188 * 3;
+        ts[p3] = 0x47;
+        ts[p3 + 1] = 0x41; // PUSI + PID 0x0101
+        ts[p3 + 2] = 0x01;
+        ts[p3 + 3] = 0x30; // adaptation + payload (afc = 3)
+        ts[p3 + 4] = 3; // adaptation_field_length = 3 -> payload starts at offset 8
+        ts[p3 + 8..p3 + 17].copy_from_slice(&[0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00]);
+        let chunk1: Vec<u8> = (0..(188 - 17)).map(|i| (i as u8) ^ 0x5A).collect();
+        ts[p3 + 17..p3 + 188].copy_from_slice(&chunk1);
+
+        // Packet 4: Audio PID 0x0101 continuation packet (PUSI = 0)
+        let p4 = 188 * 4;
+        ts[p4] = 0x47;
+        ts[p4 + 1] = 0x01; // PID 0x0101, PUSI = 0
+        ts[p4 + 2] = 0x01;
+        ts[p4 + 3] = 0x10; // payload only
+        let chunk2: Vec<u8> = (0..184).map(|i| (i as u8).wrapping_add(11)).collect();
+        ts[p4 + 4..p4 + 188].copy_from_slice(&chunk2);
+
+        let mut expected = chunk1;
+        expected.extend_from_slice(&chunk2);
+
+        let wrapped_res = unwrap_mpeg_ts_audio(&ts).expect("allocating wrapper extracts audio");
+        assert_eq!(wrapped_res, expected);
+
+        let orig_ptr = ts.as_ptr();
+        unwrap_mpeg_ts_audio_in_place(&mut ts);
+        assert_eq!(ts.as_ptr(), orig_ptr, "must unwrap TS in place without reallocating");
+        assert_eq!(ts, expected);
+
+        // Non-TS buffers (e.g. fMP4 / Ogg) must remain completely untouched.
+        let mut fmp4 = b"\x00\x00\x00\x18ftypiso5\x00\x00\x00\x00iso5mp41".to_vec();
+        let before = fmp4.clone();
+        unwrap_mpeg_ts_audio_in_place(&mut fmp4);
+        assert_eq!(fmp4, before);
+        assert!(unwrap_mpeg_ts_audio(&fmp4).is_none());
     }
 }
