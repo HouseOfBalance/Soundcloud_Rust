@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -15,6 +15,7 @@ const THUMB_SIZE_PX: u32 = 96;
 pub const HERO_SIZE_PX: u32 = 500;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_FAILED_CACHE: usize = 96;
+const MAX_ACCENT_CACHE: usize = 160;
 const MAX_PALETTE_CACHE: usize = 160;
 
 /// Three perceptually distinct cover-art colors extracted via k-means (ported from `soundcloud_mod`).
@@ -39,6 +40,7 @@ impl ArtworkPalette {
 struct LoadedArtwork {
     url: String,
     is_hero: bool,
+    epoch: u64,
     image: Option<ColorImage>,
     accent: Option<Color32>,
     palette: Option<ArtworkPalette>,
@@ -46,11 +48,11 @@ struct LoadedArtwork {
 
 /// Asynchronous cover-art loader backed by a strict 28-entry LRU texture cache
 /// (`96×96` RGBA ≈ 1.03 MB total) plus at most 1 active `500×500` HD hero texture (≈ 0.95 MB)
-/// and tiny `ArtworkPalette` structs (12 bytes/track) for the moving Liquid Glass backdrop.
+/// and bounded 160-entry LRU color/palette caches for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, TextureHandle>,
-    accents: HashMap<String, Color32>,
-    palettes: HashMap<String, ArtworkPalette>,
+    accents: lru::LruCache<String, Color32>,
+    palettes: lru::LruCache<String, ArtworkPalette>,
     hero: Option<(String, TextureHandle)>,
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
@@ -61,6 +63,7 @@ pub struct ArtworkCache {
     sem: Arc<Semaphore>,
     rt: tokio::runtime::Handle,
     window_hidden: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl ArtworkCache {
@@ -72,8 +75,8 @@ impl ArtworkCache {
         let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             textures: lru::LruCache::new(NonZeroUsize::new(ARTWORK_LRU_CAPACITY).unwrap()),
-            accents: HashMap::new(),
-            palettes: HashMap::new(),
+            accents: lru::LruCache::new(NonZeroUsize::new(MAX_ACCENT_CACHE).unwrap()),
+            palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
             hero_inflight: None,
             inflight: HashSet::new(),
@@ -84,21 +87,30 @@ impl ArtworkCache {
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             rt,
             window_hidden,
+            epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Drops all decoded thumbnail & hero GPU textures when hiding to System Tray.
-    /// Lightweight 12-byte palettes are preserved so colors resume immediately on show.
+    /// Drops all decoded thumbnail & hero GPU textures AND drains any queued `ColorImage`s
+    /// when hiding to System Tray, bumping `epoch` so in-flight decodes abort instead of
+    /// accumulating 1 MB `ColorImage` buffers in RAM while hidden.
+    /// Lightweight 12-byte palettes & accents stay in their 160-entry LRUs for instant restore.
     pub fn release_gpu_textures(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.textures.clear();
         self.hero = None;
         self.hero_inflight = None;
         self.inflight.clear();
+        while self.rx.try_recv().is_ok() {}
     }
 
     /// Uploads newly decoded images onto GPU textures; evicted LRU entries drop immediately.
     pub fn drain_ready(&mut self, ctx: &Context) {
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
         while let Ok(item) = self.rx.try_recv() {
+            if item.epoch != cur_epoch {
+                continue;
+            }
             if item.is_hero {
                 let still_wanted = self.hero_inflight.as_deref() == Some(item.url.as_str());
                 if still_wanted {
@@ -126,11 +138,7 @@ impl ArtworkCache {
             self.inflight.remove(&item.url);
             if let Some(color_img) = item.image {
                 let handle = ctx.load_texture(&item.url, color_img, TextureOptions::LINEAR);
-                if let Some((evicted_url, _)) = self.textures.push(item.url.clone(), handle) {
-                    if evicted_url != item.url {
-                        self.accents.remove(&evicted_url);
-                    }
-                }
+                self.textures.put(item.url.clone(), handle);
                 self.record_color_meta(&item.url, item.accent, item.palette);
             } else {
                 if self.failed.len() >= MAX_FAILED_CACHE {
@@ -148,13 +156,10 @@ impl ArtworkCache {
         palette: Option<ArtworkPalette>,
     ) {
         if let Some(acc) = accent {
-            self.accents.insert(url.to_string(), acc);
+            self.accents.put(url.to_string(), acc);
         }
         if let Some(pal) = palette {
-            if self.palettes.len() >= MAX_PALETTE_CACHE {
-                self.palettes.clear();
-            }
-            self.palettes.insert(url.to_string(), pal);
+            self.palettes.put(url.to_string(), pal);
         }
     }
 
@@ -218,24 +223,24 @@ impl ArtworkCache {
     pub fn accent_for(&self, raw_url: Option<&str>) -> Option<Color32> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(&c) = self.accents.get(&compact) {
+            if let Some(&c) = self.accents.peek(&compact) {
                 return Some(c);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.accents.get(&hero).copied()
+        self.accents.peek(&hero).copied()
     }
 
     /// Returns the 3-color k-means palette for the moving cover-color backdrop if decoded.
     pub fn palette_for(&self, raw_url: Option<&str>) -> Option<ArtworkPalette> {
         let raw = raw_url?;
         if let Some(compact) = compact_artwork_url(Some(raw)) {
-            if let Some(&p) = self.palettes.get(&compact) {
+            if let Some(&p) = self.palettes.peek(&compact) {
                 return Some(p);
             }
         }
         let hero = hero_artwork_url(raw);
-        self.palettes.get(&hero).copied()
+        self.palettes.peek(&hero).copied()
     }
 
     fn spawn_fetch(&self, ctx: Context, url: String, size_px: u32, is_hero: bool) {
@@ -243,42 +248,58 @@ impl ArtworkCache {
         let http = self.http.clone();
         let sem = self.sem.clone();
         let hidden = self.window_hidden.clone();
+        let epoch = self.epoch.clone();
+        let fetch_epoch = epoch.load(Ordering::Acquire);
 
         self.rt.spawn(async move {
             let Ok(_permit) = sem.acquire().await else {
-                let _ = tx.send(LoadedArtwork {
-                    url,
-                    is_hero,
-                    image: None,
-                    accent: None,
-                    palette: None,
-                });
+                if epoch.load(Ordering::Acquire) == fetch_epoch {
+                    let _ = tx.send(LoadedArtwork {
+                        url,
+                        is_hero,
+                        epoch: fetch_epoch,
+                        image: None,
+                        accent: None,
+                        palette: None,
+                    });
+                }
                 return;
             };
+            if epoch.load(Ordering::Acquire) != fetch_epoch {
+                return;
+            }
             let decoded = match http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => tokio::task::spawn_blocking(move || {
-                        let dyn_img = image::load_from_memory(&bytes).ok()?;
-                        let resized = if dyn_img.width() == size_px && dyn_img.height() == size_px {
-                            dyn_img.to_rgba8()
-                        } else {
-                            dyn_img
-                                .resize_to_fill(size_px, size_px, FilterType::Triangle)
-                                .to_rgba8()
-                        };
-                        let size = [resized.width() as usize, resized.height() as usize];
-                        let color = ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
-                        let accent = extract_accent_color(&color);
-                        let palette = extract_artwork_palette(&color);
-                        Some((color, accent, palette))
-                    })
-                    .await
-                    .ok()
-                    .flatten(),
+                    Ok(bytes) => {
+                        if epoch.load(Ordering::Acquire) != fetch_epoch {
+                            return;
+                        }
+                        let epoch_decode = epoch.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
+                                return None;
+                            }
+                            let color = decode_bytes_low_ram(&bytes, size_px);
+                            drop(bytes);
+                            let color = color?;
+                            if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
+                                return None;
+                            }
+                            let accent = extract_accent_color(&color);
+                            let palette = extract_artwork_palette(&color);
+                            Some((color, accent, palette))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    }
                     Err(_) => None,
                 },
                 _ => None,
             };
+            if epoch.load(Ordering::Acquire) != fetch_epoch {
+                return;
+            }
             let (image, accent, palette) = match decoded {
                 Some((img, acc, pal)) => (Some(img), acc, Some(pal)),
                 None => (None, None, None),
@@ -286,6 +307,7 @@ impl ArtworkCache {
             let _ = tx.send(LoadedArtwork {
                 url,
                 is_hero,
+                epoch: fetch_epoch,
                 image,
                 accent,
                 palette,
@@ -316,15 +338,15 @@ impl ArtworkCache {
         if let Some(compact) = compact_artwork_url(Some(raw_url)) {
             let handle = ctx.load_texture(&compact, color_img, TextureOptions::LINEAR);
             self.textures.put(compact.clone(), handle);
-            self.accents.insert(compact.clone(), accent);
-            self.palettes.insert(compact, palette);
+            self.accents.put(compact.clone(), accent);
+            self.palettes.put(compact, palette);
         }
         if let Some(hero) = hero_img {
             let hero_url = hero_artwork_url(raw_url);
             let handle = ctx.load_texture(format!("hero:{hero_url}"), hero, TextureOptions::LINEAR);
             self.hero = Some((hero_url.clone(), handle));
-            self.accents.insert(hero_url.clone(), accent);
-            self.palettes.insert(hero_url, palette);
+            self.accents.put(hero_url.clone(), accent);
+            self.palettes.put(hero_url, palette);
         }
     }
 }
@@ -360,6 +382,22 @@ pub fn hero_artwork_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Decodes and resizes cover bytes while dropping intermediate `DynamicImage` buffers immediately
+/// before converting `RgbaImage::into_raw()` -> `ColorImage`, minimizing peak decode RAM.
+fn decode_bytes_low_ram(bytes: &[u8], size_px: u32) -> Option<ColorImage> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = if dyn_img.width() == size_px && dyn_img.height() == size_px {
+        dyn_img.into_rgba8()
+    } else {
+        let scaled = dyn_img.resize_to_fill(size_px, size_px, FilterType::Triangle);
+        drop(dyn_img);
+        scaled.into_rgba8()
+    };
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let raw = rgba.into_raw();
+    Some(ColorImage::from_rgba_unmultiplied(size, &raw))
+}
+
 #[cfg(test)]
 pub fn decode_and_resize_rgba(bytes: &[u8]) -> Option<ColorImage> {
     decode_and_resize_to(bytes, THUMB_SIZE_PX)
@@ -367,15 +405,7 @@ pub fn decode_and_resize_rgba(bytes: &[u8]) -> Option<ColorImage> {
 
 #[cfg(test)]
 pub fn decode_and_resize_to(bytes: &[u8], size_px: u32) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let resized = if img.width() == size_px && img.height() == size_px {
-        img.to_rgba8()
-    } else {
-        img.resize_to_fill(size_px, size_px, FilterType::Triangle)
-            .to_rgba8()
-    };
-    let size = [resized.width() as usize, resized.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
+    decode_bytes_low_ram(bytes, size_px)
 }
 
 fn perceived_luma(c: [f32; 3]) -> f32 {
@@ -689,6 +719,7 @@ mod tests {
             .send(LoadedArtwork {
                 url: hero_a.clone(),
                 is_hero: true,
+                epoch: 0,
                 image: Some(hd.clone()),
                 accent: None,
                 palette: None,
@@ -708,6 +739,7 @@ mod tests {
             .send(LoadedArtwork {
                 url: hero_b.clone(),
                 is_hero: true,
+                epoch: 0,
                 image: None,
                 accent: None,
                 palette: None,
@@ -715,6 +747,98 @@ mod tests {
             .unwrap();
         cache.drain_ready(&ctx);
         assert!(cache.failed.contains(&hero_b));
+        assert!(cache.hero.is_none());
+    }
+
+    #[test]
+    fn accents_and_palettes_lru_evict_strictly_at_160_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut cache = ArtworkCache::new(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let pal = ArtworkPalette::idle();
+        for i in 0..220usize {
+            let raw = format!("https://i1.sndcdn.com/artworks-item{i}-t200x200.jpg");
+            let compact = compact_artwork_url(Some(&raw)).unwrap();
+            cache.record_color_meta(
+                &compact,
+                Some(Color32::from_rgb((i & 0xFF) as u8, 90, 200)),
+                Some(pal),
+            );
+        }
+
+        assert_eq!(cache.accents.len(), MAX_ACCENT_CACHE);
+        assert_eq!(cache.palettes.len(), MAX_PALETTE_CACHE);
+        assert!(cache
+            .accent_for(Some("https://i1.sndcdn.com/artworks-item0-t200x200.jpg"))
+            .is_none());
+        assert!(cache
+            .accent_for(Some("https://i1.sndcdn.com/artworks-item59-t200x200.jpg"))
+            .is_none());
+        assert!(cache
+            .accent_for(Some("https://i1.sndcdn.com/artworks-item60-t200x200.jpg"))
+            .is_some());
+        assert!(cache
+            .accent_for(Some("https://i1.sndcdn.com/artworks-item219-t200x200.jpg"))
+            .is_some());
+    }
+
+    #[test]
+    fn release_gpu_textures_bumps_epoch_drains_channel_and_drops_stale_items() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let hero_url = "https://i1.sndcdn.com/artworks-tray-t500x500.jpg".to_string();
+        let big_img = ColorImage::new([500, 500], vec![Color32::from_rgb(20, 40, 80); 500 * 500]);
+        cache.hero_inflight = Some(hero_url.clone());
+        cache
+            .tx
+            .send(LoadedArtwork {
+                url: hero_url.clone(),
+                is_hero: true,
+                epoch: 0,
+                image: Some(big_img.clone()),
+                accent: Some(Color32::from_rgb(20, 40, 80)),
+                palette: Some(ArtworkPalette::idle()),
+            })
+            .unwrap();
+        assert!(!cache.rx.is_empty());
+
+        // Hiding to System Tray immediately drains queued 1 MB ColorImages & bumps epoch.
+        cache.release_gpu_textures();
+        assert_eq!(cache.epoch.load(Ordering::Acquire), 1);
+        assert!(cache.rx.is_empty());
+        assert!(cache.hero_inflight.is_none());
+        assert!(cache.inflight.is_empty());
+
+        // Even if a pre-hide message with stale epoch 0 arrived late, drain_ready ignores it.
+        cache.hero_inflight = Some(hero_url.clone());
+        cache
+            .tx
+            .send(LoadedArtwork {
+                url: hero_url,
+                is_hero: true,
+                epoch: 0,
+                image: Some(big_img),
+                accent: None,
+                palette: None,
+            })
+            .unwrap();
+        cache.drain_ready(&ctx);
         assert!(cache.hero.is_none());
     }
 }

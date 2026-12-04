@@ -99,6 +99,7 @@ pub struct DiscoverState {
 
     // [smart-radio] Behavioral TasteProfile & 1-click Smart Mix state
     pub taste_path: PathBuf,
+    pub taste_rev: u64,
     pub taste: TasteProfile,
     pub taste_summary: TasteSummary,
     pub active_listen: Option<ActiveListenSession>,
@@ -170,6 +171,7 @@ impl MotlyApp {
     pub(super) fn discover_init(&mut self) {
         self.discover.taste_path = self.cfg_path.with_file_name("taste.json");
         self.discover.taste = TasteProfile::load(&self.discover.taste_path);
+        self.discover.taste_rev = 1;
         let summary = self.discover.taste.summary(unix_now());
         self.discover.taste_summary = summary;
         publish_global_summary(summary);
@@ -187,18 +189,18 @@ impl MotlyApp {
 
     /// [smart-radio] Mirrors Smart Radio toggle, learned `TasteProfile`, and recent history into tray state.
     pub(super) fn discover_sync_headless(&self) {
-        let recent_history: Vec<Track> = self
+        let recent = self
             .library
             .history
             .entries
             .iter()
             .take(24)
-            .map(|e| e.track.clone())
-            .collect();
+            .map(|e| &e.track);
         self.headless.sync_smart_radio(
             self.config.smart_radio,
-            self.discover.taste.clone(),
-            recent_history,
+            self.discover.taste_rev,
+            &self.discover.taste,
+            recent,
         );
     }
 
@@ -208,6 +210,7 @@ impl MotlyApp {
             .discover
             .taste
             .save_atomic(&self.discover.taste_path, now);
+        self.discover.taste_rev = self.discover.taste_rev.wrapping_add(1).max(1);
         let summary = self.discover.taste.summary(now);
         self.discover.taste_summary = summary;
         publish_global_summary(summary);
@@ -300,8 +303,20 @@ impl MotlyApp {
 
         let speed = self.config.playback_speed;
         let actively_playing = snap.has_track && snap.is_playing && !self.is_buffering;
-        let cur_track = self.current_track().cloned();
+        let cur_id = self.current_track().map(|t| t.id);
 
+        if self.discover.active_listen.as_ref().map(|s| s.track.id) == cur_id {
+            if let Some(ref mut sess) = self.discover.active_listen {
+                sess.flush_elapsed(speed);
+                if actively_playing {
+                    sess.started_in_session = true;
+                    sess.playing_since = Some(Instant::now());
+                }
+            }
+            return;
+        }
+
+        let cur_track = self.current_track().cloned();
         match (self.discover.active_listen.take(), cur_track) {
             (Some(mut sess), Some(cur)) if sess.track.id == cur.id => {
                 sess.flush_elapsed(speed);
@@ -347,6 +362,7 @@ impl MotlyApp {
     /// Per-frame hook (before the main stage renders): mirrors playback for the waveform bar
     /// and lazily fetches the current track's waveform while Now Playing is visible.
     pub(super) fn discover_pre_frame(&mut self, snap: &PlaybackSnapshot) {
+        crate::audio::headless::set_headless_playing_global(snap.is_playing || self.is_buffering);
         self.discover_update_listen_tracker(snap); // [smart-radio]
         self.discover.wave_has_track = snap.has_track;
         self.discover.wave_pos_secs = snap.position_secs;
@@ -606,13 +622,22 @@ impl MotlyApp {
         }
         self.discover.smart_mix_busy = true;
 
-        let mut fallback_pool: Vec<Track> = Vec::new();
-        if let Some(cur) = self.current_track().cloned() {
-            fallback_pool.push(cur);
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut fallback_pool: Vec<Track> = Vec::with_capacity(32);
+        for t in self
+            .current_track()
+            .into_iter()
+            .chain(self.discover.stream.iter())
+            .chain(self.discover.charts.iter())
+            .chain(self.search_results.iter())
+        {
+            if seen.insert(t.id) {
+                fallback_pool.push(t.clone());
+                if fallback_pool.len() >= 48 {
+                    break;
+                }
+            }
         }
-        extend_unique(&mut fallback_pool, self.discover.stream.clone());
-        extend_unique(&mut fallback_pool, self.discover.charts.clone());
-        extend_unique(&mut fallback_pool, self.search_results.clone());
 
         let mut req = SmartRadioRequest::from_app_state(
             None,
@@ -721,6 +746,7 @@ impl MotlyApp {
                     self.discover.stream = tracks;
                     self.discover.stream_loaded_for = self.user.as_ref().map(|u| u.id);
                 }
+                self.discover.stream.shrink_to_fit();
             }
             DiscoverEvent::StreamFailed(err) => {
                 self.discover.stream_busy = false;
@@ -743,6 +769,7 @@ impl MotlyApp {
                     } else {
                         self.discover.charts = tracks;
                     }
+                    self.discover.charts.shrink_to_fit();
                     self.discover.charts_key = Some(key);
                 }
             }
@@ -751,7 +778,7 @@ impl MotlyApp {
                 let key = (kind, genre);
                 if key == (self.discover.chart_kind, self.discover.chart_genre) {
                     self.discover.charts_key = Some(key);
-                    self.discover.charts.clear();
+                    self.discover.charts = Vec::new();
                     self.discover.charts_next = None;
                     self.discover.charts_error = Some(error);
                 }
@@ -774,6 +801,7 @@ impl MotlyApp {
                     self.discover.search_playlists = playlists;
                     self.discover.search_playlists_offset = PLAYLIST_SEARCH_PAGE;
                 }
+                self.discover.search_playlists.shrink_to_fit();
             }
             DiscoverEvent::PlaylistSearchFailed(err) => {
                 self.search_busy = false;
@@ -821,8 +849,11 @@ impl MotlyApp {
             DiscoverEvent::Resolved(resolved) => {
                 self.search_busy = false;
                 // The pasted link has been consumed; clearing it avoids re-resolving it when
-                // the search mode changes.
-                self.search_query.clear();
+                // the search mode changes, and shrinks any stale search buffers.
+                self.search_query = String::new();
+                self.discover.search_playlists = Vec::new();
+                self.discover.search_playlists_has_more = false;
+                self.discover.search_playlists_offset = 0;
                 match resolved {
                     Resolved::Track(track) => {
                         let msg = playing_from_link_toast(lang, &track.title);
@@ -849,8 +880,12 @@ impl MotlyApp {
                 self.search_error = Some(msg.clone());
                 self.show_toast(ctx, ToastKind::Error, msg);
             }
-            DiscoverEvent::WaveformLoaded { track_id, bars } => {
+            DiscoverEvent::WaveformLoaded {
+                track_id,
+                mut bars,
+            } => {
                 if self.discover.wave_track_id == Some(track_id) {
+                    bars.shrink_to_fit();
                     self.discover.wave_bars = bars;
                 }
             }

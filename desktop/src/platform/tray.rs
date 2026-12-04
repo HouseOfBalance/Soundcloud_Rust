@@ -19,6 +19,66 @@ pub enum TrayAction {
     Quit,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn tooltip_track_hash(track: Option<(&str, &str)>) -> Option<u64> {
+    let (title, artist) = track?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in title.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in artist.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= (title.len() as u64).rotate_left(16) ^ (artist.len() as u64);
+    Some(h)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_win_tooltip(track: Option<(&str, &str)>) -> String {
+    match track {
+        Some((title, artist)) if !artist.is_empty() => {
+            let mut raw = String::with_capacity(14 + title.len() + artist.len());
+            raw.push_str("MotlySCL — ");
+            raw.push_str(title);
+            raw.push_str(" (");
+            raw.push_str(artist);
+            raw.push(')');
+            truncate_win_tooltip(&raw)
+        }
+        Some((title, _)) => {
+            let mut raw = String::with_capacity(11 + title.len());
+            raw.push_str("MotlySCL — ");
+            raw.push_str(title);
+            truncate_win_tooltip(&raw)
+        }
+        None => "MotlySCL".to_string(),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn truncate_win_tooltip(s: &str) -> String {
+    // Windows NOTIFYICONDATAW.szTip ceiling is 127 UTF-16 code units.
+    if s.len() <= 124 {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let u = ch.len_utf16();
+        if units + u > 124 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        units += u;
+    }
+    out
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -32,6 +92,13 @@ mod win {
 
     const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TrayStateKey {
+        track_hash: Option<u64>,
+        playing: bool,
+        lang: Language,
+    }
+
     pub struct TrayController {
         tray: TrayIcon,
         item_toggle: MenuItem,
@@ -43,6 +110,7 @@ mod win {
         hidden: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
         bg_tx: Arc<Mutex<Option<Sender<BgAction>>>>,
+        last_state_key: Mutex<Option<TrayStateKey>>,
         last_tooltip: Mutex<String>,
         last_playing: AtomicBool,
         lang: Mutex<Language>,
@@ -185,6 +253,11 @@ mod win {
                 hidden,
                 quit_flag,
                 bg_tx,
+                last_state_key: Mutex::new(Some(TrayStateKey {
+                    track_hash: None,
+                    playing: false,
+                    lang: Language::English,
+                })),
                 last_tooltip: Mutex::new("MotlySCL".to_string()),
                 last_playing: AtomicBool::new(false),
                 lang: Mutex::new(Language::English),
@@ -197,6 +270,10 @@ mod win {
 
         pub fn set_language(&self, lang: Language) {
             *self.lang.lock().unwrap_or_else(|e| e.into_inner()) = lang;
+            if let Some(ref mut key) = *self.last_state_key.lock().unwrap_or_else(|e| e.into_inner())
+            {
+                key.lang = lang;
+            }
             let s = tr(lang);
             let is_hidden = self.hidden.load(Ordering::Acquire);
             self.item_toggle
@@ -230,25 +307,39 @@ mod win {
         }
 
         pub fn update_now_playing(&self, track: Option<(&str, &str)>, playing: bool) {
-            let prev_playing = self.last_playing.swap(playing, Ordering::Relaxed);
-            if prev_playing != playing {
-                let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
+            let track_hash = tooltip_track_hash(track);
+            let lang = *self.lang.lock().unwrap_or_else(|e| e.into_inner());
+            let next_key = TrayStateKey {
+                track_hash,
+                playing,
+                lang,
+            };
+
+            let prev_key = {
+                let mut state_guard = self
+                    .last_state_key
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *state_guard == Some(next_key) {
+                    return;
+                }
+                state_guard.replace(next_key)
+            };
+
+            self.last_playing.store(playing, Ordering::Relaxed);
+            if prev_key.map(|k| (k.playing, k.lang)) != Some((playing, lang)) {
                 let s = tr(lang);
                 self.item_play
                     .set_text(if playing { s.tray_pause } else { s.tray_play });
             }
-            let next_tip = match track {
-                Some((title, artist)) if !artist.is_empty() => {
-                    let s = format!("MotlySCL — {title} ({artist})");
-                    truncate_win_tooltip(&s)
+
+            if prev_key.map(|k| k.track_hash) != Some(track_hash) {
+                let next_tip = format_win_tooltip(track);
+                let mut guard = self.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard != next_tip {
+                    *guard = next_tip.clone();
+                    let _ = self.tray.set_tooltip(Some(next_tip));
                 }
-                Some((title, _)) => truncate_win_tooltip(&format!("MotlySCL — {title}")),
-                None => "MotlySCL".to_string(),
-            };
-            let mut guard = self.last_tooltip.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard != next_tip {
-                *guard = next_tip.clone();
-                let _ = self.tray.set_tooltip(Some(next_tip));
             }
         }
     }
@@ -260,22 +351,6 @@ mod win {
             ShowWindow(hwnd as HWND, SW_RESTORE);
             SetForegroundWindow(hwnd as HWND);
         }
-    }
-
-    fn truncate_win_tooltip(s: &str) -> String {
-        // Windows NOTIFYICONDATAW.szTip ceiling is 127 UTF-16 code units.
-        let mut out = String::new();
-        let mut units = 0usize;
-        for ch in s.chars() {
-            let u = ch.len_utf16();
-            if units + u > 124 {
-                out.push('…');
-                break;
-            }
-            out.push(ch);
-            units += u;
-        }
-        out
     }
 }
 
@@ -323,3 +398,32 @@ mod stub {
 pub use stub::TrayController;
 #[cfg(target_os = "windows")]
 pub use win::TrayController;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_state_hash_distinguishes_tracks_without_allocating() {
+        assert_eq!(tooltip_track_hash(None), None);
+        let a = tooltip_track_hash(Some(("Midnight City", "M83")));
+        let b = tooltip_track_hash(Some(("Midnight City", "Other Artist")));
+        let c = tooltip_track_hash(Some(("Midnight", "CityM83")));
+        assert!(a.is_some());
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn format_win_tooltip_respects_127_utf16_unit_ceiling() {
+        assert_eq!(format_win_tooltip(None), "MotlySCL");
+        assert_eq!(
+            format_win_tooltip(Some(("Sunset", "Tycho"))),
+            "MotlySCL — Sunset (Tycho)"
+        );
+        let long_title = "🎵".repeat(90); // 180 UTF-16 code units (surrogate pairs)
+        let tip = format_win_tooltip(Some((&long_title, "Artist")));
+        assert!(tip.encode_utf16().count() <= 126);
+        assert!(tip.ends_with('…'));
+    }
+}
