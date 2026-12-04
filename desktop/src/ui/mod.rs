@@ -1698,6 +1698,7 @@ impl MotlyApp {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod opt05_tests {
     use super::*;
     use crate::config::AccentMode;
