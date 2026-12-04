@@ -212,6 +212,8 @@ pub struct OutputStage<S: Source> {
     normalize_on: bool,
     master: MasterRamp,
     master_gain: f32,
+    master_gain_step: f32,
+    master_gain_end: f32,
 }
 
 impl<S: Source> OutputStage<S> {
@@ -221,6 +223,7 @@ impl<S: Source> OutputStage<S> {
         let leveller = Leveller::new(rate, channels, params.norm_gain());
         let (ver, target, _) = params.master_snapshot();
         let normalize_on = params.normalize();
+        let init_gain = crossfade_gain(target);
         Self {
             inner,
             params,
@@ -237,18 +240,41 @@ impl<S: Source> OutputStage<S> {
                 target,
                 step: 0.0,
             },
-            master_gain: crossfade_gain(target),
+            master_gain: init_gain,
+            master_gain_step: 0.0,
+            master_gain_end: init_gain,
         }
     }
 
     fn update_block(&mut self) {
         self.normalize_on = self.params.normalize();
+        self.master_gain = self.master_gain_end;
         let (ver, target, ramp_ms) = self.params.master_snapshot();
         if ver != self.master.seen_ver {
             self.master.seen_ver = ver;
             self.master.target = target;
             let frames = (ramp_ms as f32 / 1000.0 * self.rate as f32).max(1.0);
             self.master.step = ((target - self.master.pos).abs() / frames).max(1e-7);
+        }
+        if self.master.pos != self.master.target {
+            let dist = (self.master.target - self.master.pos).abs();
+            let span_frames = (dist / self.master.step)
+                .round()
+                .clamp(1.0, BLOCK_FRAMES as f32);
+            let delta = self.master.step * span_frames;
+            if self.master.pos < self.master.target {
+                self.master.pos = (self.master.pos + delta).min(self.master.target);
+            } else {
+                self.master.pos = (self.master.pos - delta).max(self.master.target);
+            }
+            let end_gain = crossfade_gain(self.master.pos);
+            self.master_gain_end = end_gain;
+            self.master_gain_step = (end_gain - self.master_gain) / span_frames;
+            if self.master_gain_step == 0.0 {
+                self.master_gain = end_gain;
+            }
+        } else {
+            self.master_gain_step = 0.0;
         }
         self.blocks = self.blocks.wrapping_add(1);
         if self.normalize_on && self.blocks.is_multiple_of(NORM_SHARE_EVERY_BLOCKS) {
@@ -258,14 +284,13 @@ impl<S: Source> OutputStage<S> {
 
     #[inline]
     fn advance_master(&mut self) {
-        let m = &mut self.master;
-        if m.pos != m.target {
-            if m.pos < m.target {
-                m.pos = (m.pos + m.step).min(m.target);
+        if self.master_gain_step != 0.0 {
+            let next = self.master_gain + self.master_gain_step;
+            self.master_gain = if self.master_gain_step > 0.0 {
+                next.min(self.master_gain_end)
             } else {
-                m.pos = (m.pos - m.step).max(m.target);
-            }
-            self.master_gain = crossfade_gain(m.pos);
+                next.max(self.master_gain_end)
+            };
         }
     }
 }
@@ -426,5 +451,29 @@ mod tests {
         assert!(p.smart_crossfade());
         p.set_smart_crossfade(false);
         assert!(!p.smart_crossfade());
+    }
+
+    #[test]
+    fn block_interpolated_master_fade_matches_equal_power_curve() {
+        let params = Arc::new(DspParams::default());
+        let n_frames = 12_000usize; // 0.25s @ 48 kHz
+        let stage = OutputStage::new(
+            ConstSource {
+                left: n_frames * 2,
+                value: 1.0,
+            },
+            params.clone(),
+        );
+        params.fade_master(0.0, 0.25);
+        let out: Vec<f32> = stage.collect();
+        for (frame, &[l, r]) in out.as_chunks::<2>().0.iter().enumerate() {
+            let t = 1.0 - ((frame + 1) as f32 / n_frames as f32).min(1.0);
+            let exact = crossfade_gain(t);
+            assert!(
+                (l - exact).abs() < 5e-5,
+                "frame {frame}: approx {l} vs exact {exact}"
+            );
+            assert_eq!(l, r);
+        }
     }
 }

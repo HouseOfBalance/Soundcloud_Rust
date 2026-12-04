@@ -7,7 +7,7 @@
 use std::f64::consts::PI;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -164,7 +164,79 @@ fn bands_at(rate: f64) -> usize {
     BANDS.iter().filter(|f| (**f as f64) < rate * 0.45).count()
 }
 
+/// Precomputed per-band RBJ trig constants `(sin_w0, cos_w0, sinh_base)` for a fixed sample rate
+/// so real-time gain glides only evaluate `10f64.powf(db / 40.0)` and basic arithmetic.
+#[derive(Clone, Copy)]
+struct BandTrig {
+    sin_w0: f64,
+    cos_w0: f64,
+    sinh_base: f64,
+    enabled: bool,
+}
+
+impl BandTrig {
+    fn table_for_rate(rate: f64) -> [Self; 10] {
+        let active_bands = bands_at(rate);
+        let q_asinh = (2.0 * Q).recip().asinh();
+        std::array::from_fn(|i| {
+            if i >= active_bands {
+                Self {
+                    sin_w0: 0.0,
+                    cos_w0: 1.0,
+                    sinh_base: 0.0,
+                    enabled: false,
+                }
+            } else {
+                let w0 = 2.0 * PI * BANDS[i] as f64 / rate;
+                let (sin_w0, cos_w0) = w0.sin_cos();
+                let sinh_base = (q_asinh * w0 / sin_w0).sinh();
+                Self {
+                    sin_w0,
+                    cos_w0,
+                    sinh_base,
+                    enabled: true,
+                }
+            }
+        })
+    }
+
+    #[inline]
+    fn design(&self, db: f32) -> Coefs {
+        if !self.enabled || db.abs() < 0.001 {
+            return IDENTITY;
+        }
+        let a = 10f64.powf(db as f64 / 40.0);
+        let alpha = self.sin_w0 * self.sinh_base;
+        let a0 = 1.0 + alpha / a;
+        let neg2_cos = -2.0 * self.cos_w0;
+        Coefs {
+            b0: (1.0 + alpha * a) / a0,
+            b1: neg2_cos / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: neg2_cos / a0,
+            a2: (1.0 - alpha / a) / a0,
+        }
+    }
+}
+
+fn trig_48k() -> &'static [BandTrig; 10] {
+    static TABLE: OnceLock<[BandTrig; 10]> = OnceLock::new();
+    TABLE.get_or_init(|| BandTrig::table_for_rate(48_000.0))
+}
+
+fn headroom_phi_48k() -> &'static [f64; 81] {
+    static PHIS: OnceLock<[f64; 81]> = OnceLock::new();
+    PHIS.get_or_init(|| {
+        let rate: f64 = 48_000.0;
+        std::array::from_fn(|k| {
+            let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
+            phi(f, rate)
+        })
+    })
+}
+
 /// Robert Bristow-Johnson peaking EQ biquad filter.
+#[cfg(test)]
 fn design(i: usize, db: f32, rate: f64) -> Coefs {
     if i >= bands_at(rate) || db.abs() < 0.001 {
         return IDENTITY;
@@ -203,10 +275,11 @@ impl Coefs {
 pub fn response_db(gains: &Gains, f: f32) -> f32 {
     let rate = 48_000.0;
     let p = phi(f.clamp(15.0, 22_000.0) as f64, rate);
+    let trig = trig_48k();
     let mut prod = 1.0f64;
     for (i, &db) in gains.iter().enumerate() {
         if db.abs() > 0.001 {
-            prod *= design(i, db, rate).power(p);
+            prod *= trig[i].design(db).power(p);
         }
     }
     (10.0 * prod.max(1e-12).log10()) as f32
@@ -214,15 +287,32 @@ pub fn response_db(gains: &Gains, f: f32) -> f32 {
 
 /// Computes automatic pre-attenuation (dB <= 0) so boosted bands stay below 0 dBFS.
 fn headroom_db(gains: &Gains, rate: f64) -> f32 {
-    let coefs: [Coefs; 10] = std::array::from_fn(|i| design(i, gains[i], rate));
+    let local_trig;
+    let trig: &[BandTrig; 10] = if (rate - 48_000.0).abs() < 1e-6 {
+        trig_48k()
+    } else {
+        local_trig = BandTrig::table_for_rate(rate);
+        &local_trig
+    };
+    let coefs: [Coefs; 10] = std::array::from_fn(|i| trig[i].design(gains[i]));
     let mut peak = 0.0f64;
-    for k in 0..=80 {
-        let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
-        let p = phi(f, rate);
-        let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
-        let db = 10.0 * prod.max(1e-12).log10();
-        if db > peak {
-            peak = db;
+    if (rate - 48_000.0).abs() < 1e-6 {
+        for &p in headroom_phi_48k() {
+            let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
+            let db = 10.0 * prod.max(1e-12).log10();
+            if db > peak {
+                peak = db;
+            }
+        }
+    } else {
+        for k in 0..=80 {
+            let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
+            let p = phi(f, rate);
+            let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
+            let db = 10.0 * prod.max(1e-12).log10();
+            if db > peak {
+                peak = db;
+            }
         }
     }
     if peak > 0.05 {
@@ -240,6 +330,7 @@ pub struct EqParams {
     enabled: AtomicBool,
     no_clip: AtomicBool,
     gains: [AtomicU32; 10],
+    headroom_bits: AtomicU32,
     version: AtomicU32,
     dsp: Arc<DspParams>,
 }
@@ -250,6 +341,7 @@ impl Default for EqParams {
             enabled: AtomicBool::new(false),
             no_clip: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            headroom_bits: AtomicU32::new(0.0f32.to_bits()),
             version: AtomicU32::new(0),
             dsp: Arc::new(DspParams::default()),
         }
@@ -263,16 +355,18 @@ impl EqParams {
     }
 
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
+        let cleaned = clean_gains(gains);
+        let pre = if enabled && no_clip {
+            headroom_db(&cleaned, 48_000.0)
+        } else {
+            0.0
+        };
         self.enabled.store(enabled, Ordering::Relaxed);
         self.no_clip.store(no_clip, Ordering::Relaxed);
-        for (slot, &g) in self.gains.iter().zip(gains.iter()) {
-            let clean = if g.is_finite() {
-                g.clamp(-MAX_DB, MAX_DB)
-            } else {
-                0.0
-            };
-            slot.store(clean.to_bits(), Ordering::Relaxed);
+        for (slot, &g) in self.gains.iter().zip(cleaned.iter()) {
+            slot.store(g.to_bits(), Ordering::Relaxed);
         }
+        self.headroom_bits.store(pre.to_bits(), Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -285,7 +379,7 @@ impl EqParams {
             .any(|g| f32::from_bits(g.load(Ordering::Relaxed)).abs() > 0.05)
     }
 
-    fn read_snapshot(&self) -> (u32, Gains, bool) {
+    fn read_snapshot(&self) -> (u32, Gains, f32) {
         let ver = self.version.load(Ordering::Acquire);
         let on = self.enabled.load(Ordering::Relaxed);
         let no_clip = self.no_clip.load(Ordering::Relaxed);
@@ -294,13 +388,18 @@ impl EqParams {
         } else {
             [0.0; 10]
         };
-        (ver, gains, no_clip)
+        let pre = if on && no_clip {
+            f32::from_bits(self.headroom_bits.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        (ver, gains, pre)
     }
 }
 
 struct EqFilter {
     params: Arc<EqParams>,
-    rate: f64,
+    band_trig: [BandTrig; 10],
     seen_ver: u32,
     target_gains: Gains,
     cur_gains: Gains,
@@ -308,7 +407,9 @@ struct EqFilter {
     cur_pre: f32,
     pre_linear: f64,
     coefs: [Coefs; 10],
-    state: Vec<[[f64; 2]; 10]>,
+    channels: usize,
+    stereo_state: [[[f64; 2]; 10]; 2],
+    extra_state: Vec<[[f64; 2]; 10]>,
     frame: u32,
     active: bool,
 }
@@ -316,17 +417,23 @@ struct EqFilter {
 impl EqFilter {
     fn new(params: Arc<EqParams>, rate: u32, channels: u16) -> Self {
         let rate_f = rate.max(8_000) as f64;
-        let (ver, gains, no_clip) = params.read_snapshot();
-        let pre = if no_clip {
-            headroom_db(&gains, rate_f)
+        let band_trig = if (rate_f - 48_000.0).abs() < 1e-6 {
+            *trig_48k()
         } else {
-            0.0
+            BandTrig::table_for_rate(rate_f)
         };
-        let coefs = std::array::from_fn(|i| design(i, gains[i], rate_f));
+        let (ver, gains, pre) = params.read_snapshot();
+        let coefs = std::array::from_fn(|i| band_trig[i].design(gains[i]));
         let active = gains.iter().any(|g| g.abs() > 0.001) || pre.abs() > 0.001;
+        let ch = channels.max(1) as usize;
+        let extra_state = if ch > 2 {
+            vec![[[0.0; 2]; 10]; ch - 2]
+        } else {
+            Vec::new()
+        };
         Self {
             params,
-            rate: rate_f,
+            band_trig,
             seen_ver: ver,
             target_gains: gains,
             cur_gains: gains,
@@ -334,7 +441,9 @@ impl EqFilter {
             cur_pre: pre,
             pre_linear: 10f64.powf(pre as f64 / 20.0),
             coefs,
-            state: vec![[[0.0; 2]; 10]; channels.max(1) as usize],
+            channels: ch,
+            stereo_state: [[[0.0; 2]; 10]; 2],
+            extra_state,
             frame: 0,
             active,
         }
@@ -343,14 +452,10 @@ impl EqFilter {
     fn update_block(&mut self) {
         let ver = self.params.version.load(Ordering::Acquire);
         if ver != self.seen_ver {
-            let (new_ver, gains, no_clip) = self.params.read_snapshot();
+            let (new_ver, gains, pre) = self.params.read_snapshot();
             self.seen_ver = new_ver;
             self.target_gains = gains;
-            self.target_pre = if no_clip {
-                headroom_db(&gains, self.rate)
-            } else {
-                0.0
-            };
+            self.target_pre = pre;
             self.active = true;
         }
 
@@ -363,11 +468,11 @@ impl EqFilter {
             let diff = self.target_gains[i] - self.cur_gains[i];
             if diff.abs() > 0.01 {
                 self.cur_gains[i] += diff * GLIDE_ALPHA;
-                self.coefs[i] = design(i, self.cur_gains[i], self.rate);
+                self.coefs[i] = self.band_trig[i].design(self.cur_gains[i]);
                 moving = true;
             } else if self.cur_gains[i] != self.target_gains[i] {
                 self.cur_gains[i] = self.target_gains[i];
-                self.coefs[i] = design(i, self.cur_gains[i], self.rate);
+                self.coefs[i] = self.band_trig[i].design(self.cur_gains[i]);
             }
         }
 
@@ -383,7 +488,13 @@ impl EqFilter {
 
         // Flush denormals and check if flat filters have rung out so we can bypass completely.
         let mut ringing = false;
-        for d in self.state.iter_mut().flatten().flatten() {
+        let inline_ch = self.channels.min(2);
+        for d in self.stereo_state[..inline_ch]
+            .iter_mut()
+            .chain(self.extra_state.iter_mut())
+            .flatten()
+            .flatten()
+        {
             if d.abs() < 1e-20 {
                 *d = 0.0;
             }
@@ -399,14 +510,18 @@ impl EqFilter {
         {
             self.active = false;
             self.pre_linear = 1.0;
-            self.state.fill([[0.0; 2]; 10]);
+            self.reset_state();
         }
     }
 
     #[inline]
     fn process(&mut self, sample: f32, channel: usize) -> f32 {
         if !sample.is_finite() {
-            if let Some(state) = self.state.get_mut(channel) {
+            if channel < 2 {
+                if channel < self.channels {
+                    self.stereo_state[channel] = [[0.0; 2]; 10];
+                }
+            } else if let Some(state) = self.extra_state.get_mut(channel - 2) {
                 *state = [[0.0; 2]; 10];
             }
             return 0.0;
@@ -420,8 +535,16 @@ impl EqFilter {
         if !self.active {
             return sample;
         }
-        let Some(state) = self.state.get_mut(channel) else {
-            return sample;
+        let state: &mut [[f64; 2]; 10] = if channel < 2 {
+            if channel >= self.channels {
+                return sample;
+            }
+            &mut self.stereo_state[channel]
+        } else {
+            let Some(s) = self.extra_state.get_mut(channel - 2) else {
+                return sample;
+            };
+            s
         };
         let mut x = sample as f64 * self.pre_linear;
         for ((c, d), &g) in self.coefs.iter().zip(state.iter_mut()).zip(&self.cur_gains) {
@@ -442,7 +565,8 @@ impl EqFilter {
     }
 
     fn reset_state(&mut self) {
-        self.state.fill([[0.0; 2]; 10]);
+        self.stereo_state = [[[0.0; 2]; 10]; 2];
+        self.extra_state.fill([[0.0; 2]; 10]);
     }
 }
 
@@ -628,5 +752,77 @@ mod tests {
         let json = serde_json::to_string(std::slice::from_ref(&p)).unwrap();
         let back: Vec<CustomEqPreset> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, [p]);
+    }
+
+    #[test]
+    fn precomputed_eq_params_headroom_and_band_trig_match_reference() {
+        fn reference_headroom_db(gains: &Gains, rate: f64) -> f32 {
+            let coefs: [Coefs; 10] = std::array::from_fn(|i| design(i, gains[i], rate));
+            let mut peak = 0.0f64;
+            for k in 0..=80 {
+                let f = 20.0 * (rate * 0.45 / 20.0).powf(k as f64 / 80.0);
+                let p = phi(f, rate);
+                let prod: f64 = coefs.iter().map(|c| c.power(p)).product();
+                let db = 10.0 * prod.max(1e-12).log10();
+                if db > peak {
+                    peak = db;
+                }
+            }
+            if peak > 0.05 {
+                -(peak as f32 + 0.25)
+            } else {
+                0.0
+            }
+        }
+
+        let params = Arc::new(EqParams::default());
+        for (_, curve) in &PRESETS {
+            let cleaned = clean_gains(curve);
+            let expected = reference_headroom_db(&cleaned, 48_000.0);
+            params.set(true, curve, true);
+            let (_, snap_gains, snap_pre) = params.read_snapshot();
+            assert_eq!(snap_gains, cleaned);
+            assert!(
+                (snap_pre - expected).abs() < 1e-6,
+                "precomputed headroom {snap_pre} != reference {expected}"
+            );
+
+            params.set(true, curve, false);
+            let (_, _, no_clip_off_pre) = params.read_snapshot();
+            assert_eq!(no_clip_off_pre, 0.0);
+
+            params.set(false, curve, true);
+            let (_, disabled_gains, disabled_pre) = params.read_snapshot();
+            assert_eq!(disabled_gains, [0.0; 10]);
+            assert_eq!(disabled_pre, 0.0);
+        }
+
+        // Verify BandTrig::design matches full RBJ design() across sample rates and gains.
+        for rate in [16_000.0, 44_100.0, 48_000.0, 96_000.0] {
+            let table = BandTrig::table_for_rate(rate);
+            for (i, trig) in table.iter().enumerate() {
+                for db in [-12.0f32, -3.5, 0.0, 4.25, 12.0] {
+                    let fast = trig.design(db);
+                    let reference = design(i, db, rate);
+                    assert!((fast.b0 - reference.b0).abs() < 1e-12);
+                    assert!((fast.b1 - reference.b1).abs() < 1e-12);
+                    assert!((fast.b2 - reference.b2).abs() < 1e-12);
+                    assert!((fast.a1 - reference.a1).abs() < 1e-12);
+                    assert!((fast.a2 - reference.a2).abs() < 1e-12);
+                }
+            }
+        }
+
+        // Verify inline stereo state allocates zero heap Vec capacity for mono/stereo, and falls back for >2ch.
+        params.set(true, &PRESETS[1].1, true);
+        let mono_eq = EqFilter::new(params.clone(), 48_000, 1);
+        let stereo_eq = EqFilter::new(params.clone(), 48_000, 2);
+        let mut surround_eq = EqFilter::new(params, 48_000, 4);
+        assert_eq!(mono_eq.extra_state.capacity(), 0);
+        assert_eq!(stereo_eq.extra_state.capacity(), 0);
+        assert_eq!(surround_eq.extra_state.len(), 2);
+        for ch in 0..4 {
+            assert!(surround_eq.process(0.25, ch).is_finite());
+        }
     }
 }
