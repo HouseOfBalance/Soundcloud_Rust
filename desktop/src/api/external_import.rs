@@ -1898,8 +1898,7 @@ impl SoundCloudClient {
             .send()
             .await;
 
-        let mut last_err = String::new();
-        match embed_res {
+        let last_err = match embed_res {
             Ok(resp) if resp.status().is_success() => {
                 match read_response_bytes_capped(resp, MAX_SPOTIFY_EMBED_HTML_BYTES).await {
                     Ok(bytes) => {
@@ -1907,22 +1906,18 @@ impl SoundCloudClient {
                         if let Some(json_slice) = extract_spotify_next_data_json(&html) {
                             match parse_spotify_embed_json(json_slice, kind, id) {
                                 Ok(ent) => return Ok(ent),
-                                Err(e) => last_err = e,
+                                Err(e) => e,
                             }
                         } else {
-                            last_err = "Spotify embed page missing __NEXT_DATA__".to_string();
+                            "Spotify embed page missing __NEXT_DATA__".to_string()
                         }
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => e,
                 }
             }
-            Ok(resp) => {
-                last_err = format!("Spotify embed HTTP {}", resp.status());
-            }
-            Err(e) => {
-                last_err = format!("Spotify network error: {e}");
-            }
-        }
+            Ok(resp) => format!("Spotify embed HTTP {}", resp.status()),
+            Err(e) => format!("Spotify network error: {e}"),
+        };
 
         let fallback_track = if kind == SpotifyKind::Track {
             self.fetch_spotify_track_fallback(id).await.ok()
