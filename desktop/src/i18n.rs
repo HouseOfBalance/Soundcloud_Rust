@@ -1000,6 +1000,16 @@ pub struct DiscoverStrings {
     pub autoplay_card_sub: &'static str,
     pub autoplay_title: &'static str,
     pub autoplay_sub: &'static str,
+    // [smart-radio]
+    pub smart_hero_title: &'static str,
+    pub smart_hero_badge: &'static str,
+    pub start_smart_mix_btn: &'static str,
+    pub building_smart_mix_btn: &'static str,
+    pub smart_radio_title: &'static str,
+    pub smart_radio_sub: &'static str,
+    pub reset_taste_btn: &'static str,
+    pub toast_taste_reset: &'static str,
+    pub toast_smart_radio_continue: &'static str,
 }
 
 static ENGLISH_DISCOVER: DiscoverStrings = DiscoverStrings {
@@ -1030,6 +1040,16 @@ static ENGLISH_DISCOVER: DiscoverStrings = DiscoverStrings {
     autoplay_card_sub: "SoundCloud-style continuous listening.",
     autoplay_title: "Autoplay Radio",
     autoplay_sub: "When the queue ends, keep playing related tracks.",
+    // [smart-radio]
+    smart_hero_title: "Smart Radio For You",
+    smart_hero_badge: "HYBRID 80/20",
+    start_smart_mix_btn: "Start Smart Mix",
+    building_smart_mix_btn: "Building Mix...",
+    smart_radio_title: "Smart Taste Ranking (Spotify-style)",
+    smart_radio_sub: "Multi-seed fan-out, co-occurrence boost, <20s skip penalty, duration coherence, and 80/20 discovery.",
+    reset_taste_btn: "Reset Taste Profile",
+    toast_taste_reset: "Taste profile reset",
+    toast_smart_radio_continue: "Smart Radio: continuing with personalized tracks",
 };
 
 static VIETNAMESE_DISCOVER: DiscoverStrings = DiscoverStrings {
@@ -1060,6 +1080,16 @@ static VIETNAMESE_DISCOVER: DiscoverStrings = DiscoverStrings {
     autoplay_card_sub: "Nghe liên tục theo phong cách SoundCloud.",
     autoplay_title: "Tự động phát (Radio)",
     autoplay_sub: "Khi hết hàng đợi, tự động phát tiếp các bài liên quan.",
+    // [smart-radio]
+    smart_hero_title: "Đài phát Thông minh cho bạn",
+    smart_hero_badge: "PHỐI 80/20",
+    start_smart_mix_btn: "Phát Smart Mix",
+    building_smart_mix_btn: "Đang tạo Mix...",
+    smart_radio_title: "Xếp hạng Thông minh theo Gu (kiểu Spotify)",
+    smart_radio_sub: "Phối đa hạt giống, ưu tiên đồng xuất hiện, phạt lướt nhanh <20s, đồng bộ thời lượng và 80/20 khám phá.",
+    reset_taste_btn: "Đặt lại Hồ sơ Gu nhạc",
+    toast_taste_reset: "Đã đặt lại hồ sơ gu nhạc",
+    toast_smart_radio_continue: "Đài phát Thông minh: tiếp tục với các bài hợp gu",
 };
 
 pub const fn dtr(lang: Language) -> &'static DiscoverStrings {

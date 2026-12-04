@@ -77,6 +77,8 @@ pub struct SettingsAction {
     // [audio]
     pub dsp_changed: bool,
     pub set_sleep_timer: Option<Option<SleepMode>>,
+    // [smart-radio]
+    pub reset_taste_profile: bool,
 }
 
 pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> SettingsAction {
@@ -1369,6 +1371,50 @@ fn render_account_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if toggle_switch(ui, "autoplay_radio", &mut config.autoplay_radio, accent) {
                     action.config_changed = true;
+                }
+            });
+        });
+
+        // [smart-radio] Spotify-style Hybrid Taste Ranking toggle + live stats + reset
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 64.0).max(160.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                ui.label(
+                    egui::RichText::new(d.smart_radio_title)
+                        .font(semibold(13.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(d.smart_radio_sub)
+                            .font(regular(12.0))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, "smart_radio", &mut config.smart_radio, accent) {
+                    action.config_changed = true;
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        let taste_summary = crate::api::smart_radio::global_summary();
+        let taste_line =
+            crate::api::smart_radio::format_settings_taste_summary(lang, taste_summary);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(taste_line)
+                    .font(regular(12.0))
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, d.reset_taste_btn, false, accent).clicked() {
+                    action.reset_taste_profile = true;
                 }
             });
         });

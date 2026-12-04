@@ -2,23 +2,31 @@
 //! opened-playlist detail. Reuses the shared `track_row`, `playlist_card` and
 //! `render_playlist_detail` widgets so rows behave exactly like the rest of the app.
 
-use egui::{vec2, Color32, CursorIcon, ScrollArea, Sense, Ui, Vec2};
+use egui::{
+    vec2, Color32, CornerRadius, CursorIcon, Id, Margin, ScrollArea, Sense, Stroke, StrokeKind,
+    Ui, Vec2,
+};
 
 use crate::api::discover::{ChartKind, CHART_GENRES};
+use crate::api::smart_radio::format_home_hero_subtitle;
 use crate::artwork::ArtworkCache;
 use crate::i18n::{dtr, tr, Language};
 use crate::models::{SearchMode, Track};
 use crate::ui::discover::{DiscoverState, HomeSection};
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH};
 use crate::ui::main_view::MainViewAction;
-use crate::ui::theme::{bold, glass, regular, ERROR_RED, TEXT_PRIMARY};
+use crate::ui::theme::{
+    anim_bool, bold, glass, regular, semibold, with_alpha, ERROR_RED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::ui::widgets::{
-    chip_toggle, empty_state, paint_spinner, pill_button, playlist_card, render_playlist_detail,
-    track_row, virtual_rows_begin, virtual_rows_end,
+    chip_toggle, empty_state, paint_liquid_glass_card, paint_spinner, pill_button, playlist_card,
+    render_playlist_detail, track_row, virtual_rows_begin, virtual_rows_end,
 };
 
 /// Lucide `house` icon for the sidebar Home destination.
 pub const LUCIDE_HOME: &str = "M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 22V12h6v10";
+/// Lucide `radio` icon for the Home Smart Radio hero banner.
+pub const LUCIDE_RADIO: &str = "M12 10a2 2 0 1 0 0 4a2 2 0 1 0 0-4zM8.46 8.46a5 5 0 0 0 0 7.07M15.54 8.46a5 5 0 0 1 0 7.07M4.93 4.93a10 10 0 0 0 0 14.14M19.07 4.93a10 10 0 0 1 0 14.14";
 
 pub struct HomeViewProps<'a> {
     pub state: &'a mut DiscoverState,
@@ -68,6 +76,103 @@ fn centered_spinner(ui: &mut Ui, time: f64, accent: Color32) {
 fn error_label(ui: &mut Ui, err: &str) {
     ui.label(egui::RichText::new(err).font(regular(13.0)).color(ERROR_RED));
     ui.add_space(6.0);
+}
+
+/// [smart-radio] Sleek Liquid Glass "Smart Radio For You" hero card on the Home tab.
+fn render_smart_radio_hero(
+    ui: &mut Ui,
+    state: &DiscoverState,
+    accent: Color32,
+    time: f64,
+    lang: Language,
+    action: &mut MainViewAction,
+) {
+    let d = dtr(lang);
+    let subtitle = format_home_hero_subtitle(lang, state.taste_summary);
+    let busy = state.smart_mix_busy;
+
+    egui::Frame::NONE
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            let card_rect = ui.max_rect().expand2(vec2(16.0, 12.0));
+            let hovered = ui.rect_contains_pointer(card_rect);
+            let hover_t = anim_bool(ui.ctx(), Id::new("motly_smart_radio_hero"), hovered, 0.18);
+            paint_liquid_glass_card(ui.painter(), card_rect, 16, hover_t, Some(accent));
+            ui.set_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                ui.painter().rect_filled(
+                    icon_rect,
+                    CornerRadius::same(11),
+                    with_alpha(accent, 0.18 + 0.06 * hover_t),
+                );
+                ui.painter().rect_stroke(
+                    icon_rect,
+                    CornerRadius::same(11),
+                    Stroke::new(1.0_f32, with_alpha(accent, 0.36)),
+                    StrokeKind::Inside,
+                );
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_RADIO,
+                    icon_rect.center(),
+                    19.0,
+                    accent,
+                );
+
+                ui.add_space(4.0);
+                let text_max_w = (ui.available_width() - 186.0).max(150.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(text_max_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(d.smart_hero_title)
+                                .font(bold(15.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                        egui::Frame::NONE
+                            .fill(with_alpha(accent, 0.16))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(d.smart_hero_badge)
+                                        .font(semibold(10.0))
+                                        .color(accent),
+                                );
+                            });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(subtitle)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_label = if busy {
+                        d.building_smart_mix_btn
+                    } else {
+                        d.start_smart_mix_btn
+                    };
+                    if pill_button(ui, btn_label, !busy, accent).clicked() && !busy {
+                        action.discover.start_smart_mix = true;
+                    }
+                    if busy {
+                        let (sr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        paint_spinner(ui.painter(), sr.center(), 7.0, time, accent);
+                    }
+                });
+            });
+        });
 }
 
 /// Virtualized playable track list with an optional "Load More" footer.
@@ -204,7 +309,9 @@ pub fn render_home_tab(ui: &mut Ui, props: HomeViewProps<'_>, action: &mut MainV
         });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
+    render_smart_radio_hero(ui, state, accent, time, lang, action);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
         for (section, label) in [
             (HomeSection::Stream, d.home_stream_tab),

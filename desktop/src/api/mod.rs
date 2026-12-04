@@ -9,6 +9,7 @@ pub mod discover; // [discover]
 // [library] Playlist create / rename / delete / add-remove tracks / like.
 pub mod playlists_edit;
 pub mod lyrics; // [audio]
+pub mod smart_radio; // [smart-radio]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

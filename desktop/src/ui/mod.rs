@@ -368,6 +368,7 @@ impl MotlyApp {
 
         // [library] Restore session (paused at saved position), history and offline manifest.
         app.init_library();
+        app.discover_init(); // [smart-radio]
 
         if has_saved_token {
             app.trigger_verify_auth();
@@ -429,6 +430,7 @@ impl MotlyApp {
             self.is_buffering,
         );
         self.headless.set_autoplay_radio(self.config.autoplay_radio); // [discover]
+        self.discover_sync_headless(); // [smart-radio]
     }
 
     fn show_toast(&mut self, ctx: &egui::Context, kind: ToastKind, msg: impl Into<String>) {
@@ -960,6 +962,7 @@ impl MotlyApp {
         let Some(track) = self.queue.get(index).cloned() else {
             return;
         };
+        self.discover_before_play_index(index); // [smart-radio]
         self.queue_index = Some(index);
         self.is_buffering = true;
         self.current_quality = None;
@@ -1387,6 +1390,7 @@ impl MotlyApp {
                     }
                 }
                 AppEvent::AudioEnded => {
+                    self.discover_on_audio_ended(); // [smart-radio]
                     self.play_next(true);
                 }
                 AppEvent::Discover(ev) => self.discover_handle_event(ctx, ev), // [discover]
@@ -2233,6 +2237,9 @@ impl NativeApp for MotlyApp {
         if st.config_changed {
             self.save_config();
             self.sync_headless();
+        }
+        if st.reset_taste_profile {
+            self.discover_reset_taste(ctx); // [smart-radio]
         }
 
         // [library] Drain widget actions, render playlist dialogs, and persist session/history.

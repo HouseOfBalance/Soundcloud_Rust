@@ -167,6 +167,9 @@ pub struct AppConfig {
     // [smart-crossfade]
     #[serde(default = "default_true")]
     pub smart_crossfade: bool,
+    // [smart-radio] Spotify-style multi-seed taste ranking for Autoplay Radio.
+    #[serde(default = "default_true")]
+    pub smart_radio: bool,
 }
 
 impl Default for AppConfig {
@@ -200,6 +203,7 @@ impl Default for AppConfig {
             crossfade_secs: 0.0,
             eq_custom_presets: Vec::new(),
             smart_crossfade: true, // [smart-crossfade]
+            smart_radio: true, // [smart-radio]
         }
     }
 }
@@ -661,5 +665,17 @@ mod tests {
         assert!((loaded.crossfade_secs - 5.0).abs() < 1e-5);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [smart-radio]
+    #[test]
+    fn smart_radio_defaults_true_and_roundtrips() {
+        assert!(AppConfig::default().smart_radio);
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"volume":0.6,"autoplay_radio":true}"#).expect("legacy");
+        assert!(legacy.smart_radio);
+        let disabled: AppConfig =
+            serde_json::from_str(r#"{"smart_radio":false}"#).expect("disabled");
+        assert!(!disabled.smart_radio);
     }
 }
