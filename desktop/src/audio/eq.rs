@@ -625,7 +625,7 @@ mod tests {
             name: "Bassy".to_string(),
             gains: PRESETS[1].1,
         };
-        let json = serde_json::to_string(&[p.clone()]).unwrap();
+        let json = serde_json::to_string(std::slice::from_ref(&p)).unwrap();
         let back: Vec<CustomEqPreset> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, [p]);
     }

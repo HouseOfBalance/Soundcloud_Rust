@@ -20,7 +20,7 @@ use crate::audio::cache::{
     LiveDownload,
 };
 use crate::audio::decode::{
-    build_cached_source, create_player_from_reader_with_format, is_ogg_opus,
+    build_cached_source, create_player_from_reader_with_format, is_ogg_opus, BuiltPlayer,
 };
 use crate::audio::eq::{EqParams, Gains};
 use crate::audio::headless::BgAction;
@@ -696,7 +696,7 @@ impl AudioEngine {
             File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
         let mixer = lock_unpoisoned(&self.mixer).clone();
         let vol = *lock_unpoisoned(&self.volume);
-        let (player, dur, seek, fmt) = create_player_from_reader_with_format(
+        let built = create_player_from_reader_with_format(
             file,
             byte_len,
             true,
@@ -708,8 +708,8 @@ impl AudioEngine {
             self.eq_params.clone(),
             start_paused,
         )?;
-        lock_unpoisoned(&self.transition).active_format = Some(fmt);
-        Ok((player, dur, seek))
+        lock_unpoisoned(&self.transition).active_format = Some(built.format);
+        Ok((built.player, built.duration_secs, built.applied_seek_secs))
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {
@@ -1121,8 +1121,8 @@ impl AudioEngine {
                         if self.load_gen.load(Ordering::Acquire) != generation
                             || live_ref.is_aborted()
                         {
-                            if let Ok((p, _, _, _)) = built {
-                                p.stop();
+                            if let Ok(bp) = built {
+                                bp.player.stop();
                             }
                             live_ref.abort();
                             dl_task.abort();
@@ -1132,8 +1132,10 @@ impl AudioEngine {
                         }
 
                         match built {
-                            Ok((player, decoded_dur, _, fmt)) => {
-                                lock_unpoisoned(&self.transition).active_format = Some(fmt);
+                            Ok(bp) => {
+                                let player = bp.player;
+                                let decoded_dur = bp.duration_secs;
+                                lock_unpoisoned(&self.transition).active_format = Some(bp.format);
                                 let is_preview = live_ref.is_preview();
                                 if is_preview {
                                     active_quality = StreamQuality::Preview;
@@ -1936,7 +1938,7 @@ impl AudioEngine {
 
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
         let built = build_cached_source(&next.path, self.eq_params.clone());
-        let Ok((source, decoded_secs, next_fmt)) = built else {
+        let Ok(built_src) = built else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
             lock_unpoisoned(&self.transition).next = NextState::Failed {
@@ -1945,6 +1947,8 @@ impl AudioEngine {
             };
             return;
         };
+        let (source, decoded_secs, next_fmt) =
+            (built_src.source, built_src.duration_secs, built_src.format);
         if is_poisoned_preview_cache(fallback_dur, decoded_secs) {
             drop(source);
             let _ = std::fs::remove_file(&next.path);
@@ -2017,7 +2021,7 @@ impl AudioEngine {
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
         let speed = *lock_unpoisoned(&self.speed);
         let built = self.build_player_from_file_for_crossfade(&next.path, speed, 0.0);
-        let Ok((incoming, decoded_dur, fmt)) = built else {
+        let Ok(bp) = built else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
             lock_unpoisoned(&self.transition).next = NextState::Failed {
@@ -2026,6 +2030,7 @@ impl AudioEngine {
             };
             return;
         };
+        let (incoming, decoded_dur, fmt) = (bp.player, bp.duration_secs, bp.format);
         if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             incoming.stop();
             let _ = std::fs::remove_file(&next.path);
@@ -2106,7 +2111,7 @@ impl AudioEngine {
         path: &std::path::Path,
         target_speed: f32,
         initial_vol: f32,
-    ) -> Result<(Player, Option<f64>, (u16, u32)), String> {
+    ) -> Result<BuiltPlayer, String> {
         let mut file =
             File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -2118,7 +2123,7 @@ impl AudioEngine {
         let file =
             File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
         let mixer = lock_unpoisoned(&self.mixer).clone();
-        let (player, dur, _, fmt) = create_player_from_reader_with_format(
+        create_player_from_reader_with_format(
             file,
             byte_len,
             true,
@@ -2129,8 +2134,7 @@ impl AudioEngine {
             0.0,
             self.eq_params.clone(),
             false,
-        )?;
-        Ok((player, dur, fmt))
+        )
     }
 
     fn advance_on_empty(&self) -> bool {
@@ -2174,13 +2178,12 @@ impl AudioEngine {
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
         let speed = *lock_unpoisoned(&self.speed);
         let vol = *lock_unpoisoned(&self.volume);
-        let Ok((player, decoded_dur, fmt)) =
-            self.build_player_from_file_for_crossfade(&next.path, speed, vol)
-        else {
+        let Ok(bp) = self.build_player_from_file_for_crossfade(&next.path, speed, vol) else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
             return false;
         };
+        let (player, decoded_dur, fmt) = (bp.player, bp.duration_secs, bp.format);
         if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             player.stop();
             let _ = std::fs::remove_file(&next.path);

@@ -31,18 +31,28 @@ fn wrap_dsp<S: Source>(
     )
 }
 
-/// Concrete DSP-wrapped cached file source (avoids dynamic dispatch on the hot per-sample path).
+pub type AudioFormat = (u16, u32);
+type DspChain<S> = OutputStage<EqSource<TimeStretchSource<PanicSafeSource<S>>>>;
+type OpusFileChain = DspChain<OpusSource<BufReader<std::fs::File>>>;
+type StandardFileChain = DspChain<Decoder<BufReader<std::fs::File>>>;
+
+/// Concrete DSP-wrapped cached file source (heap-boxed once at track open, zero per-sample vtable).
 pub enum CachedSource {
-    Opus(
-        OutputStage<
-            EqSource<TimeStretchSource<PanicSafeSource<OpusSource<BufReader<std::fs::File>>>>>,
-        >,
-    ),
-    Standard(
-        OutputStage<
-            EqSource<TimeStretchSource<PanicSafeSource<Decoder<BufReader<std::fs::File>>>>>,
-        >,
-    ),
+    Opus(Box<OpusFileChain>),
+    Standard(Box<StandardFileChain>),
+}
+
+pub struct BuiltCachedSource {
+    pub source: CachedSource,
+    pub duration_secs: Option<f64>,
+    pub format: AudioFormat,
+}
+
+pub struct BuiltPlayer {
+    pub player: Player,
+    pub duration_secs: Option<f64>,
+    pub applied_seek_secs: f64,
+    pub format: AudioFormat,
 }
 
 impl Iterator for CachedSource {
@@ -104,11 +114,10 @@ impl Source for CachedSource {
 
 /// Builds the DSP-wrapped source for a fully cached track starting at 0.0 s, for
 /// sample-accurate gapless appends onto an already playing `Player` queue.
-/// Returns the source, its decoded duration and its `(channels, sample_rate)` format.
 pub fn build_cached_source(
     path: &std::path::Path,
     eq_params: Arc<EqParams>,
-) -> Result<(CachedSource, Option<f64>, (u16, u32)), String> {
+) -> Result<BuiltCachedSource, String> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -123,9 +132,13 @@ pub fn build_cached_source(
         let source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
             .map_err(|_| "Opus decoder init panicked".to_string())??;
         let safe = PanicSafeSource::try_new(source)?;
-        let fmt = (safe.channels().get(), safe.sample_rate().get());
-        let dur = safe.total_duration().map(|d| d.as_secs_f64());
-        Ok((CachedSource::Opus(wrap_dsp(safe, eq_params)), dur, fmt))
+        let format = (safe.channels().get(), safe.sample_rate().get());
+        let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
+        Ok(BuiltCachedSource {
+            source: CachedSource::Opus(Box::new(wrap_dsp(safe, eq_params))),
+            duration_secs,
+            format,
+        })
     } else {
         let mut builder = Decoder::builder()
             .with_data(buffered)
@@ -137,9 +150,13 @@ pub fn build_cached_source(
             .map_err(|_| "Decoder probe panicked".to_string())?
             .map_err(|e| format!("Failed to decode cached track: {e}"))?;
         let safe = PanicSafeSource::try_new(source)?;
-        let fmt = (safe.channels().get(), safe.sample_rate().get());
-        let dur = safe.total_duration().map(|d| d.as_secs_f64());
-        Ok((CachedSource::Standard(wrap_dsp(safe, eq_params)), dur, fmt))
+        let format = (safe.channels().get(), safe.sample_rate().get());
+        let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
+        Ok(BuiltCachedSource {
+            source: CachedSource::Standard(Box::new(wrap_dsp(safe, eq_params))),
+            duration_secs,
+            format,
+        })
     }
 }
 
@@ -482,7 +499,7 @@ where
         eq_params,
         start_paused,
     )
-    .map(|(player, dur, seek, _fmt)| (player, dur, seek))
+    .map(|b| (b.player, b.duration_secs, b.applied_seek_secs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,12 +514,12 @@ pub fn create_player_from_reader_with_format<R>(
     initial_seek_secs: f64,
     eq_params: Arc<EqParams>,
     start_paused: bool,
-) -> Result<(Player, Option<f64>, f64, (u16, u32)), String>
+) -> Result<BuiltPlayer, String>
 where
     R: Read + Seek + Send + Sync + 'static,
 {
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
-    let mut applied_seek = 0.0f64;
+    let mut applied_seek_secs = 0.0f64;
 
     if opus {
         let mut source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
@@ -512,12 +529,12 @@ where
                 source.try_seek(Duration::from_secs_f64(initial_seek_secs))
             }));
             if matches!(seek_res, Ok(Ok(()))) {
-                applied_seek = initial_seek_secs;
+                applied_seek_secs = initial_seek_secs;
             }
         }
         let safe = PanicSafeSource::try_new(source)?;
-        let fmt = (safe.channels().get(), safe.sample_rate().get());
-        let dur = safe.total_duration().map(|d| d.as_secs_f64());
+        let format = (safe.channels().get(), safe.sample_rate().get());
+        let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
         let player = Player::connect_new(mixer);
         player.set_volume(volume.clamp(0.0, 1.0));
         player.set_speed(eq_params.dsp().player_speed(speed));
@@ -525,7 +542,12 @@ where
             player.pause();
         }
         player.append(wrap_dsp(safe, eq_params));
-        Ok((player, dur, applied_seek, fmt))
+        Ok(BuiltPlayer {
+            player,
+            duration_secs,
+            applied_seek_secs,
+            format,
+        })
     } else {
         let enable_seek = seekable && byte_len > 0;
         let mut builder = Decoder::builder()
@@ -542,12 +564,12 @@ where
                 source.try_seek(Duration::from_secs_f64(initial_seek_secs))
             }));
             if matches!(seek_res, Ok(Ok(()))) {
-                applied_seek = initial_seek_secs;
+                applied_seek_secs = initial_seek_secs;
             }
         }
         let safe = PanicSafeSource::try_new(source)?;
-        let fmt = (safe.channels().get(), safe.sample_rate().get());
-        let dur = safe.total_duration().map(|d| d.as_secs_f64());
+        let format = (safe.channels().get(), safe.sample_rate().get());
+        let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
         let player = Player::connect_new(mixer);
         player.set_volume(volume.clamp(0.0, 1.0));
         player.set_speed(eq_params.dsp().player_speed(speed));
@@ -555,7 +577,12 @@ where
             player.pause();
         }
         player.append(wrap_dsp(safe, eq_params));
-        Ok((player, dur, applied_seek, fmt))
+        Ok(BuiltPlayer {
+            player,
+            duration_secs,
+            applied_seek_secs,
+            format,
+        })
     }
 }
 
