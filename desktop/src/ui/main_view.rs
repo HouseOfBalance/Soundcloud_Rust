@@ -10,13 +10,15 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
+use crate::audio::SleepStatus; // [audio]
 use crate::config::AppConfig;
 use crate::i18n::{tracks_count, tr, Language};
 use crate::models::{
-    LoginBrowserTab, NavTab, Playlist, ProfileTab, SearchMode, SettingsTab, StreamQuality, Track,
-    User, UserProfile,
+    LoginBrowserTab, NavTab, NowPlayingPane, Playlist, ProfileTab, SearchMode, SettingsTab,
+    StreamQuality, Track, User, UserProfile,
 };
 use crate::ui::icons::{paint_lucide, LUCIDE_REFRESH, LUCIDE_SEARCH, LUCIDE_USER, LUCIDE_X};
+use crate::ui::lyrics_view::LyricsViewState; // [audio]
 use crate::ui::now_playing::{render_now_playing, NowPlayingAction, NowPlayingProps};
 use crate::ui::profile_view::{
     render_profile_view, user_card, ProfileViewAction, ProfileViewProps,
@@ -100,6 +102,11 @@ pub struct MainViewProps<'a> {
     pub discover: &'a mut crate::ui::discover::DiscoverState,
     // [library]
     pub library: &'a mut crate::library::LibraryState,
+    // [audio]
+    pub np_pane: &'a mut NowPlayingPane,
+    pub lyrics: &'a LyricsViewState,
+    pub position_secs: f64,
+    pub sleep_status: Option<SleepStatus>,
 }
 
 #[derive(Default)]
@@ -177,6 +184,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                         frameless: props.frameless,
                         lang: props.config.language,
                         discover: &mut *props.discover, // [discover]
+                        // [audio]
+                        pane: props.np_pane,
+                        lyrics: props.lyrics,
+                        position_secs: props.position_secs,
+                        sleep_status: props.sleep_status,
                     },
                 );
                 return;
@@ -418,6 +430,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                                 crash_log_path: props.crash_log_path,
                                 accent: props.accent,
                                 time: props.time,
+                                // [audio]
+                                sleep_status: props.sleep_status,
                             },
                         );
                     }

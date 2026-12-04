@@ -298,4 +298,21 @@ pub enum AppEvent {
     Discover(crate::api::discover::DiscoverEvent),
     // [library] Playlist editing / offline download results (see `crate::library`).
     Library(crate::library::LibraryEvent),
+    // [audio]
+    LyricsLoaded {
+        track_id: u64,
+        payload: crate::api::lyrics::LyricsPayload,
+    },
+    LyricsFailed {
+        track_id: u64,
+        error: String,
+    },
+}
+
+// [audio] Right-column view switcher inside Now Playing (`Up Next | Lyrics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowPlayingPane {
+    #[default]
+    UpNext,
+    Lyrics,
 }

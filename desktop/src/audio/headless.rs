@@ -155,6 +155,24 @@ impl HeadlessController {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.autoplay_radio = on;
     }
+
+    // [audio]
+    /// Builds a lock-light callback reading the mirrored queue so `AudioEngine` can pre-buffer
+    /// and gaplessly / crossfade-advance to the next track both in foreground and System Tray.
+    pub fn next_provider(&self) -> crate::audio::gapless::NextProvider {
+        let inner = self.inner.clone();
+        Arc::new(move || {
+            let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = crate::audio::gapless::next_queue_index(g.queue.len(), g.queue_index, g.repeat)?;
+            let track = g.queue.get(idx)?;
+            Some(crate::audio::gapless::NextTrackHint {
+                track_id: track.id,
+                duration_ms: track.duration_ms,
+                prefer_hq: g.prefer_hq,
+                cache_limit_mb: g.cache_limit_mb,
+            })
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

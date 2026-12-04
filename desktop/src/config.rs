@@ -153,6 +153,17 @@ pub struct AppConfig {
     // [discover] Autoplay Radio: continue with related tracks when the queue ends.
     #[serde(default = "default_true")]
     pub autoplay_radio: bool,
+    // [audio] Pitch lock, loudness normalization, gapless/crossfade & custom EQ presets
+    #[serde(default)]
+    pub keep_pitch: bool,
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default = "default_true")]
+    pub gapless: bool,
+    #[serde(default)]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub eq_custom_presets: Vec<crate::audio::eq::CustomEqPreset>,
 }
 
 impl Default for AppConfig {
@@ -179,6 +190,12 @@ impl Default for AppConfig {
             close_to_tray: true,
             sidebar_collapsed: false,
             autoplay_radio: true, // [discover]
+            // [audio]
+            keep_pitch: false,
+            normalize_volume: false,
+            gapless: true,
+            crossfade_secs: 0.0,
+            eq_custom_presets: Vec::new(),
         }
     }
 }
@@ -360,6 +377,21 @@ impl AppConfig {
         for g in &mut cfg.eq_gains {
             *g = if g.is_finite() { g.clamp(-12.0, 12.0) } else { 0.0 };
         }
+        // [audio] sanitize DSP & custom EQ presets
+        cfg.crossfade_secs = if cfg.crossfade_secs.is_finite() {
+            cfg.crossfade_secs.clamp(0.0, crate::audio::dsp::MAX_CROSSFADE_SECS)
+        } else {
+            0.0
+        };
+        let mut clean_presets = Vec::with_capacity(
+            cfg.eq_custom_presets
+                .len()
+                .min(crate::audio::eq::MAX_CUSTOM_PRESETS),
+        );
+        for p in std::mem::take(&mut cfg.eq_custom_presets) {
+            let _ = crate::audio::eq::save_custom_preset(&mut clean_presets, &p.name, &p.gains);
+        }
+        cfg.eq_custom_presets = clean_presets;
         if needs_dpapi_migration {
             let _ = cfg.save_to(path);
         }
@@ -565,6 +597,38 @@ mod tests {
         let recovered = AppConfig::load_from(&path);
         assert_eq!(recovered.oauth_token, None);
         assert_eq!(recovered.oauth_session_id, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [audio]
+    #[test]
+    fn audio_dsp_and_custom_presets_roundtrip_and_clamp() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("motly_cfg_audio_{}_{}", std::process::id(), seq));
+        let path = dir.join("config.json");
+
+        let cfg = AppConfig {
+            keep_pitch: true,
+            normalize_volume: true,
+            gapless: false,
+            crossfade_secs: 99.0,
+            eq_custom_presets: vec![crate::audio::eq::CustomEqPreset {
+                name: "  Bass  Room ".to_string(),
+                gains: [6.0, 4.0, 2.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 40.0],
+            }],
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).expect("save_to must succeed");
+
+        let loaded = AppConfig::load_from(&path);
+        assert!(loaded.keep_pitch);
+        assert!(loaded.normalize_volume);
+        assert!(!loaded.gapless);
+        assert!((loaded.crossfade_secs - crate::audio::dsp::MAX_CROSSFADE_SECS).abs() < 1e-5);
+        assert_eq!(loaded.eq_custom_presets.len(), 1);
+        assert_eq!(loaded.eq_custom_presets[0].name, "Bass Room");
+        assert_eq!(loaded.eq_custom_presets[0].gains[9], 12.0);
 
         let _ = fs::remove_dir_all(&dir);
     }
