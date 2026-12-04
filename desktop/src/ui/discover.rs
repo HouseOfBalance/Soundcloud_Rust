@@ -16,6 +16,11 @@ use crate::api::discover::{
     parse_soundcloud_link, pick_radio_tracks, ChartKind, DiscoverEvent, Resolved,
     PLAYLIST_SEARCH_PAGE, RADIO_FETCH_LIMIT,
 };
+use crate::api::external_import::{
+    imp_tr, imported_playlist_ready_toast, importing_from_platform_toast, is_imported_playlist_id,
+    load_imported_playlists, parse_external_music_url, remove_imported_playlist,
+    save_imported_playlists_background, upsert_imported_playlist,
+};
 use crate::api::smart_radio::{
     effective_artist_key, filter_fresh_preserving_spacing, format_smart_mix_toast,
     publish_global_summary, select_radio_seeds, SmartRadioRequest, TasteProfile, TasteSummary,
@@ -55,6 +60,7 @@ pub enum HomeSection {
     #[default]
     Stream,
     Charts,
+    Imported, // [spotify-yt-import]
 }
 
 /// All UI-thread state owned by the discover feature group (one field on `MotlyApp`).
@@ -104,6 +110,14 @@ pub struct DiscoverState {
     pub taste_summary: TasteSummary,
     pub active_listen: Option<ActiveListenSession>,
     pub smart_mix_busy: bool,
+
+    // [spotify-yt-import] Saved Spotify / YouTube playlists & quick-import bar state
+    pub imported_path: PathBuf,
+    pub imported_playlists: Vec<Playlist>,
+    pub import_input: String,
+    pub import_busy: bool,
+    pub pending_clipboard_import: bool,
+    pub open_playlist_return_home: bool,
 }
 
 /// Discover-specific UI intents (common ones reuse `MainViewAction` fields).
@@ -117,6 +131,11 @@ pub struct DiscoverAction {
     pub play_playlist: Option<Playlist>,
     pub close_playlist: bool,
     pub start_smart_mix: bool, // [smart-radio]
+    // [spotify-yt-import]
+    pub submit_import_url: Option<String>,
+    pub open_home_imports: bool,
+    pub toggle_save_imported: Option<Playlist>,
+    pub notify_clipboard_invalid: bool,
 }
 
 fn set_liked(list: &mut [Track], track_id: u64, liked: bool) {
@@ -172,6 +191,9 @@ impl MotlyApp {
         self.discover.taste_path = self.cfg_path.with_file_name("taste.json");
         self.discover.taste = TasteProfile::load(&self.discover.taste_path);
         self.discover.taste_rev = 1;
+        // [spotify-yt-import]
+        self.discover.imported_path = self.cfg_path.with_file_name("imported_playlists.json");
+        self.discover.imported_playlists = load_imported_playlists(&self.discover.imported_path);
         let summary = self.discover.taste.summary(unix_now());
         self.discover.taste_summary = summary;
         publish_global_summary(summary);
@@ -412,8 +434,13 @@ impl MotlyApp {
             self.discover_load_charts(true);
         }
         if act.close_playlist {
+            let back_home = self.discover.open_playlist_return_home;
+            self.discover.open_playlist_return_home = false;
             self.discover.open_playlist = None;
             self.discover.open_playlist_busy = false;
+            if back_home {
+                self.active_tab = NavTab::Home;
+            }
         }
         if let Some(pl) = act.open_playlist {
             self.discover_open_playlist(pl);
@@ -423,6 +450,45 @@ impl MotlyApp {
         }
         if act.start_smart_mix {
             self.discover_start_smart_mix();
+        }
+        // [spotify-yt-import]
+        if act.open_home_imports {
+            self.active_tab = NavTab::Home;
+            self.profile_view_open = false;
+            self.now_playing_open = false;
+            self.discover.home_section = HomeSection::Imported;
+        }
+        if let Some(raw_url) = act.submit_import_url {
+            let trimmed = raw_url.trim().to_string();
+            if !trimmed.is_empty() && !self.discover_intercept_search(&trimmed, false) {
+                let ctx = self.egui_ctx.clone();
+                let msg = imp_tr(self.config.language).toast_clipboard_not_link;
+                self.show_toast(&ctx, ToastKind::Info, msg);
+            }
+        }
+        if let Some(pl) = act.toggle_save_imported {
+            let ctx = self.egui_ctx.clone();
+            let lang = self.config.language;
+            if self.discover.imported_playlists.iter().any(|p| p.id == pl.id) {
+                remove_imported_playlist(&mut self.discover.imported_playlists, pl.id);
+                save_imported_playlists_background(
+                    &self.discover.imported_path,
+                    &self.discover.imported_playlists,
+                );
+                self.show_toast(&ctx, ToastKind::Info, imp_tr(lang).toast_playlist_removed);
+            } else {
+                upsert_imported_playlist(&mut self.discover.imported_playlists, pl);
+                save_imported_playlists_background(
+                    &self.discover.imported_path,
+                    &self.discover.imported_playlists,
+                );
+                self.show_toast(&ctx, ToastKind::Success, imp_tr(lang).toast_playlist_saved);
+            }
+        }
+        if act.notify_clipboard_invalid {
+            let ctx = self.egui_ctx.clone();
+            let msg = imp_tr(self.config.language).toast_clipboard_not_link;
+            self.show_toast(&ctx, ToastKind::Info, msg);
         }
         if self.active_tab == NavTab::Home && !self.profile_view_open && !self.now_playing_open {
             self.discover_ensure_home_loaded();
@@ -453,6 +519,7 @@ impl MotlyApp {
                     self.discover_load_charts(false);
                 }
             }
+            HomeSection::Imported => {}
         }
     }
 
@@ -515,7 +582,9 @@ impl MotlyApp {
 
     fn discover_open_playlist(&mut self, pl: Playlist) {
         let pid = pl.id;
-        let needs_tracks = pl.tracks.is_empty() || pl.tracks.len() < pl.track_count;
+        let needs_tracks = !is_imported_playlist_id(pid)
+            && (pl.tracks.is_empty() || pl.tracks.len() < pl.track_count);
+        self.discover.open_playlist_return_home = self.active_tab == NavTab::Home;
         self.active_tab = NavTab::Search;
         self.profile_view_open = false;
         self.now_playing_open = false;
@@ -528,7 +597,7 @@ impl MotlyApp {
     }
 
     fn discover_play_playlist(&mut self, pl: Playlist) {
-        if !pl.tracks.is_empty() && pl.tracks.len() >= pl.track_count {
+        if !pl.tracks.is_empty() && (is_imported_playlist_id(pl.id) || pl.tracks.len() >= pl.track_count) {
             self.queue = pl.tracks;
             self.play_queue_at(0);
         } else {
@@ -550,27 +619,51 @@ impl MotlyApp {
         });
     }
 
-    /// Hook at the top of `trigger_search`: resolves pasted SoundCloud links instead of
-    /// running a text search. Returns `true` when the query was handled here.
+    /// Hook at the top of `trigger_search`: resolves pasted SoundCloud, Spotify, YouTube, or
+    /// YouTube Music links instead of running a text search. Returns `true` when handled here.
     pub(super) fn discover_intercept_search(&mut self, query: &str, append: bool) -> bool {
         if append {
             return false;
         }
-        let Some(link) = parse_soundcloud_link(query) else {
-            self.discover.open_playlist = None;
-            self.discover.open_playlist_busy = false;
-            return false;
-        };
-        self.search_busy = true;
-        self.search_error = None;
-        let client = self.client.clone();
-        self.discover_spawn(async move {
-            match client.resolve_link(&link).await {
-                Ok(resolved) => DiscoverEvent::Resolved(resolved),
-                Err(e) => DiscoverEvent::ResolveFailed(e),
+        if let Some(link) = parse_soundcloud_link(query) {
+            self.search_busy = true;
+            self.discover.import_busy = true;
+            self.search_error = None;
+            let client = self.client.clone();
+            self.discover_spawn(async move {
+                match client.resolve_link(&link).await {
+                    Ok(resolved) => DiscoverEvent::Resolved(resolved),
+                    Err(e) => DiscoverEvent::ResolveFailed(e),
+                }
+            });
+            return true;
+        }
+        if let Some(ext_link) = parse_external_music_url(query) {
+            if self.discover.import_busy {
+                return true;
             }
-        });
-        true
+            self.search_busy = true;
+            self.discover.import_busy = true;
+            self.search_error = None;
+            let ctx = self.egui_ctx.clone();
+            let toast_msg = importing_from_platform_toast(
+                self.config.language,
+                ext_link.platform(),
+                ext_link.is_collection(),
+            );
+            self.show_toast(&ctx, ToastKind::Info, toast_msg);
+            let client = self.client.clone();
+            self.discover_spawn(async move {
+                match client.resolve_external_music_link(&ext_link).await {
+                    Ok(resolved) => DiscoverEvent::Resolved(resolved),
+                    Err(e) => DiscoverEvent::ResolveFailed(e),
+                }
+            });
+            return true;
+        }
+        self.discover.open_playlist = None;
+        self.discover.open_playlist_busy = false;
+        false
     }
 
     /// Hook in `play_next`: when the queue ended (Repeat Off), fetch related tracks for the
@@ -680,6 +773,7 @@ impl MotlyApp {
             .discover
             .search_playlists
             .iter_mut()
+            .chain(self.discover.imported_playlists.iter_mut())
             .chain(self.discover.open_playlist.iter_mut())
         {
             set_liked(&mut pl.tracks, track_id, liked);
@@ -847,9 +941,11 @@ impl MotlyApp {
             }
             DiscoverEvent::Resolved(resolved) => {
                 self.search_busy = false;
+                self.discover.import_busy = false;
                 // The pasted link has been consumed; clearing it avoids re-resolving it when
                 // the search mode changes, and shrinks any stale search buffers.
                 self.search_query = String::new();
+                self.discover.import_input = String::new();
                 self.discover.search_playlists = Vec::new();
                 self.discover.search_playlists_has_more = false;
                 self.discover.search_playlists_offset = 0;
@@ -869,12 +965,29 @@ impl MotlyApp {
                         self.play_queue_at(idx);
                         self.show_toast(ctx, ToastKind::Success, msg);
                     }
-                    Resolved::Playlist(pl) => self.discover_open_playlist(*pl),
+                    Resolved::Playlist(pl) => {
+                        if is_imported_playlist_id(pl.id) {
+                            let msg = imported_playlist_ready_toast(lang, &pl.title, pl.tracks.len());
+                            if self.discover.imported_playlists.iter().any(|p| p.id == pl.id) {
+                                upsert_imported_playlist(
+                                    &mut self.discover.imported_playlists,
+                                    (*pl).clone(),
+                                );
+                                save_imported_playlists_background(
+                                    &self.discover.imported_path,
+                                    &self.discover.imported_playlists,
+                                );
+                            }
+                            self.show_toast(ctx, ToastKind::Success, msg);
+                        }
+                        self.discover_open_playlist(*pl);
+                    }
                     Resolved::User(user_id) => self.open_profile(user_id, false),
                 }
             }
             DiscoverEvent::ResolveFailed(err) => {
                 self.search_busy = false;
+                self.discover.import_busy = false;
                 let msg = resolve_failed_toast(lang, &err);
                 self.search_error = Some(msg.clone());
                 self.show_toast(ctx, ToastKind::Error, msg);

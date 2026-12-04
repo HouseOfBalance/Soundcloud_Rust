@@ -381,6 +381,13 @@ pub fn parse_soundcloud_link(input: &str) -> Option<ScLink> {
     }
 }
 
+/// [spotify-yt-import] True when `input` is any resolvable SoundCloud, Spotify, YouTube,
+/// or YouTube Music URL / URI.
+pub fn is_resolvable_music_url(input: &str) -> bool {
+    parse_soundcloud_link(input).is_some()
+        || crate::api::external_import::is_external_music_url(input)
+}
+
 /// Maps an api-v2 `/resolve` payload to a playable track, a playlist/album, or a user id.
 pub fn resolved_from_value(v: serde_json::Value) -> Option<Resolved> {
     let kind = v
@@ -578,6 +585,18 @@ impl SoundCloudClient {
         let api = format!("{SC_API_V2}/resolve?url={enc}");
         let value: serde_json::Value = self.api_request_json(Method::GET, &api).await?;
         resolved_from_value(value).ok_or_else(|| "Unsupported SoundCloud link".to_string())
+    }
+
+    /// [spotify-yt-import] Resolves any pasted SoundCloud, Spotify, YouTube, or YouTube Music URL.
+    #[allow(dead_code)]
+    pub async fn resolve_any_music_url(&self, input: &str) -> Result<Resolved, String> {
+        if let Some(sc_link) = parse_soundcloud_link(input) {
+            return self.resolve_link(&sc_link).await;
+        }
+        if let Some(ext_link) = crate::api::external_import::parse_external_music_url(input) {
+            return self.resolve_external_music_link(&ext_link).await;
+        }
+        Err("Unsupported music link".to_string())
     }
 
     /// Follows `on.soundcloud.com` share-link redirects (without downloading pages).
@@ -818,5 +837,19 @@ mod tests {
         assert!(genre.contains("/search/tracks?") && genre.contains("filter.genre_or_tag=hip-hop"));
         assert!(chart_url(ChartKind::Newest, 0).contains("/recent-tracks/all?"));
         assert!(chart_url(ChartKind::Newest, 3).contains("/recent-tracks/house?"));
+    }
+
+    #[test]
+    fn is_resolvable_music_url_recognizes_soundcloud_spotify_and_youtube() {
+        assert!(is_resolvable_music_url("https://soundcloud.com/artist/track"));
+        assert!(is_resolvable_music_url(
+            "https://open.spotify.com/intl-vi/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123"
+        ));
+        assert!(is_resolvable_music_url("spotify:album:4yP0hdKOZPNshxUOjY0cZj"));
+        assert!(is_resolvable_music_url(
+            "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
+        ));
+        assert!(is_resolvable_music_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(!is_resolvable_music_url("lofi chill beats"));
     }
 }
