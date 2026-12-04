@@ -51,9 +51,20 @@ pub struct LrcLibRecord {
     pub synced_lyrics: Option<String>,
 }
 
+static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
+
+/// Registers the application's shared `reqwest::Client` so LRCLib requests reuse its
+/// `rustls` root store and connection pool instead of allocating a duplicate ~3–4 MB client.
+pub fn register_shared_http_client(client: Client) {
+    let _ = SHARED_CLIENT.set(client);
+}
+
 fn lrclib_http() -> Result<&'static Client, String> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    CLIENT
+    if let Some(shared) = SHARED_CLIENT.get() {
+        return Ok(shared);
+    }
+    static FALLBACK_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    FALLBACK_CLIENT
         .get_or_init(|| {
             let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, HeaderValue::from_static(LRCLIB_USER_AGENT));
@@ -68,6 +79,13 @@ fn lrclib_http() -> Result<&'static Client, String> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+fn lrclib_get(http: &Client, url: &str) -> reqwest::RequestBuilder {
+    http.get(url)
+        .header(USER_AGENT, HeaderValue::from_static(LRCLIB_USER_AGENT))
+        .header(ACCEPT, HeaderValue::from_static("application/json"))
+        .timeout(Duration::from_secs(10))
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -472,7 +490,7 @@ pub async fn fetch_lyrics_for_track(
         if let Some(d) = full_dur_secs {
             get_url.push_str(&format!("&duration={}", d.round() as u64));
         }
-        match http.get(&get_url).send().await {
+        match lrclib_get(http, &get_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
                 if let Ok(rec) = resp.json::<LrcLibRecord>().await {
@@ -507,7 +525,7 @@ pub async fn fetch_lyrics_for_track(
                 urlencoding::encode(&cand.title),
             )
         };
-        match http.get(&search_url).send().await {
+        match lrclib_get(http, &search_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
                 if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
@@ -532,7 +550,7 @@ pub async fn fetch_lyrics_for_track(
             "{LRCLIB_BASE_URL}/api/search?q={}",
             urlencoding::encode(&broad_q),
         );
-        match http.get(&broad_url).send().await {
+        match lrclib_get(http, &broad_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
                 if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
@@ -660,5 +678,24 @@ mod tests {
         ];
         let picked = pick_best_record(recs, &q, Some(220.0)).expect("must pick a record");
         assert!(matches!(picked, LyricsPayload::Synced(_)));
+    }
+
+    #[test]
+    fn shared_http_client_preserves_lrclib_user_agent_header() {
+        let sc = crate::api::SoundCloudClient::new(None, None).expect("SoundCloudClient");
+        let http = lrclib_http().expect("shared client");
+        let req = lrclib_get(http, &format!("{LRCLIB_BASE_URL}/api/get?track_name=Test"))
+            .build()
+            .expect("build request");
+        assert_eq!(
+            req.headers().get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some(LRCLIB_USER_AGENT)
+        );
+        assert_eq!(
+            req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        // Second SoundCloudClient::new is idempotent on OnceLock.
+        register_shared_http_client(sc.http_client());
     }
 }

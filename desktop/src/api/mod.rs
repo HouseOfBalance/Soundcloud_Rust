@@ -82,6 +82,8 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
+        crate::api::lyrics::register_shared_http_client(http.clone());
+
         let mut media_headers = HeaderMap::new();
         media_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
         media_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));

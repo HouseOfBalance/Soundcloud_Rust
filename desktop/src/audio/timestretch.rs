@@ -9,12 +9,13 @@
 //! - Glitch-free mode switches: entering starts with an unwindowed first hop that continues the
 //!   passthrough signal exactly; leaving drains the buffered input from the natural continuation
 //!   point, which is sample-identical to the overlap-add result at tempo 1.0.
-//! - Complete bypass (zero extra work) at 1.0× and when "Keep pitch" is off.
-//! - Real-time safe: every buffer is allocated once in `new()` (on the decode thread).
+//! - Complete bypass (zero extra work and zero heap allocations) at 1.0× and when "Keep pitch" is off.
+//! - Lazy allocation: WSOLA buffers are allocated once only when `Mode::Active` is actually entered,
+//!   and the 2048-point Hann window is cached process-wide via `OnceLock`.
 
 use std::f32::consts::PI;
 use std::num::NonZero;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -22,10 +23,30 @@ use rodio::Source;
 
 use crate::audio::dsp::DspParams;
 
+/// Standard WSOLA Hann window length in frames (>= 32 kHz).
+const WIN_FRAMES: usize = 2048;
+/// Low-sample-rate WSOLA Hann window length in frames (< 32 kHz).
+const LOW_RATE_WIN_FRAMES: usize = 1024;
 /// Frames passed through between two tempo checks while bypassed.
 const CHECK_FRAMES: usize = 256;
 /// Tempo deviation from 1.0 below which the stretcher is bypassed.
 const UNITY_EPS: f32 = 0.005;
+
+fn hann_window(n: usize) -> &'static [f32] {
+    static WIN_2048: OnceLock<Box<[f32]>> = OnceLock::new();
+    static WIN_1024: OnceLock<Box<[f32]>> = OnceLock::new();
+    let build = |len: usize| -> Box<[f32]> {
+        (0..len)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / len as f32).cos())
+            .collect::<Vec<f32>>()
+            .into_boxed_slice()
+    };
+    if n == LOW_RATE_WIN_FRAMES {
+        WIN_1024.get_or_init(|| build(LOW_RATE_WIN_FRAMES))
+    } else {
+        WIN_2048.get_or_init(|| build(WIN_FRAMES))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -34,21 +55,19 @@ enum Mode {
     Draining,
 }
 
-pub struct TimeStretchSource<S: Source> {
-    inner: S,
-    params: Arc<DspParams>,
+struct WsolaState {
     ch: usize,
     n: usize,
     hs: usize,
     delta: usize,
-    window: Vec<f32>,
+    window: &'static [f32],
     buf: Vec<f32>,
     cap: usize,
+    compact_threshold: usize,
     buf_base: u64,
     buf_frames: usize,
     inner_done: bool,
     end_frame: u64,
-    mode: Mode,
     ana_pos: f64,
     prev_pos: u64,
     tail: Vec<f32>,
@@ -56,38 +75,29 @@ pub struct TimeStretchSource<S: Source> {
     out_len: usize,
     out_pos: usize,
     drain_pos: u64,
-    pass_samples: usize,
-    finished: bool,
     nat_mono: Vec<f32>,
     cand_mono: Vec<f32>,
 }
 
-impl<S: Source> TimeStretchSource<S> {
-    pub fn new(inner: S, params: Arc<DspParams>) -> Self {
-        let ch = inner.channels().get().max(1) as usize;
-        let rate = inner.sample_rate().get();
-        let n = if rate >= 32_000 { 2048 } else { 1024 };
+impl WsolaState {
+    fn new(ch: usize, n: usize) -> Self {
         let hs = n / 2;
         let delta = n / 4;
         let cap = 4 * n + 4 * delta;
-        let window = (0..n)
-            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos())
-            .collect();
+        let compact_threshold = 2 * n;
         Self {
-            inner,
-            params,
             ch,
             n,
             hs,
             delta,
-            window,
+            window: hann_window(n),
             buf: vec![0.0; cap * ch],
             cap,
+            compact_threshold,
             buf_base: 0,
             buf_frames: 0,
             inner_done: false,
             end_frame: 0,
-            mode: Mode::Bypass,
             ana_pos: 0.0,
             prev_pos: 0,
             tail: vec![0.0; hs * ch],
@@ -95,11 +105,18 @@ impl<S: Source> TimeStretchSource<S> {
             out_len: 0,
             out_pos: 0,
             drain_pos: 0,
-            pass_samples: 0,
-            finished: false,
             nat_mono: vec![0.0; hs],
             cand_mono: vec![0.0; 2 * delta + hs + 1],
         }
+    }
+
+    fn reset(&mut self) {
+        self.buf_base = 0;
+        self.buf_frames = 0;
+        self.out_len = 0;
+        self.out_pos = 0;
+        self.inner_done = false;
+        self.end_frame = 0;
     }
 
     #[inline]
@@ -121,20 +138,19 @@ impl<S: Source> TimeStretchSource<S> {
 
     /// Pulls input frames until absolute frame `target_end` is buffered (bounded by capacity).
     /// Past the end of the inner source, zero frames are appended.
-    fn fill_to(&mut self, target_end: u64) {
+    fn fill_to<S: Source>(&mut self, inner: &mut S, target_end: u64) {
         while self.buf_base + (self.buf_frames as u64) < target_end && self.buf_frames < self.cap {
             let off = self.buf_frames * self.ch;
             if self.inner_done {
                 self.buf[off..off + self.ch].fill(0.0);
             } else {
                 for c in 0..self.ch {
-                    match self.inner.next() {
+                    match inner.next() {
                         Some(v) => self.buf[off + c] = if v.is_finite() { v } else { 0.0 },
                         None => {
                             self.inner_done = true;
-                            self.end_frame = self.buf_base
-                                + self.buf_frames as u64
-                                + u64::from(c > 0);
+                            self.end_frame =
+                                self.buf_base + self.buf_frames as u64 + u64::from(c > 0);
                             self.buf[off + c..off + self.ch].fill(0.0);
                             break;
                         }
@@ -161,10 +177,12 @@ impl<S: Source> TimeStretchSource<S> {
 
     /// Starts stretching from the next input frame; the first hop is emitted unwindowed so it
     /// continues the passthrough signal without a dip.
-    fn enter_active(&mut self, tempo: f32) {
+    fn enter_active<S: Source>(&mut self, inner: &mut S, tempo: f32) {
         self.buf_base = 0;
         self.buf_frames = 0;
-        self.fill_to(self.n as u64);
+        self.inner_done = false;
+        self.end_frame = 0;
+        self.fill_to(inner, self.n as u64);
         let (hs, ch) = (self.hs, self.ch);
         for f in 0..hs {
             for c in 0..ch {
@@ -176,7 +194,6 @@ impl<S: Source> TimeStretchSource<S> {
         self.ana_pos = f64::from(tempo) * hs as f64;
         self.out_len = hs * ch;
         self.out_pos = 0;
-        self.mode = Mode::Active;
     }
 
     fn score(&self, off: usize, step: usize) -> f32 {
@@ -193,7 +210,7 @@ impl<S: Source> TimeStretchSource<S> {
     }
 
     /// Emits one synthesis hop. Returns `false` when this was the final (flush) block.
-    fn produce_block(&mut self, tempo: f32) -> bool {
+    fn produce_block<S: Source>(&mut self, inner: &mut S, tempo: f32) -> bool {
         let (hs, n, delta, ch) = (self.hs as u64, self.n as u64, self.delta as u64, self.ch);
         let ideal = self.ana_pos.max(0.0).round() as u64;
         let nat = self.prev_pos + hs;
@@ -205,7 +222,11 @@ impl<S: Source> TimeStretchSource<S> {
             return false;
         }
 
-        self.fill_to((ideal + delta + n).max(nat + hs));
+        let needed_end = (ideal + delta + n).max(nat + hs);
+        if needed_end.saturating_sub(self.buf_base) as usize > self.cap {
+            self.compact(ideal.saturating_sub(delta).min(nat));
+        }
+        self.fill_to(inner, needed_end);
 
         let lo = ideal.saturating_sub(delta).max(self.buf_base);
         let hi = (ideal + delta).max(lo);
@@ -265,7 +286,10 @@ impl<S: Source> TimeStretchSource<S> {
         self.out_pos = 0;
 
         let next_ideal = self.ana_pos.max(0.0).round() as u64;
-        self.compact(next_ideal.saturating_sub(delta).min(p + hs));
+        let keep_from = next_ideal.saturating_sub(delta).min(p + hs);
+        if keep_from.saturating_sub(self.buf_base) as usize >= self.compact_threshold {
+            self.compact(keep_from);
+        }
         true
     }
 
@@ -290,75 +314,140 @@ impl<S: Source> TimeStretchSource<S> {
         self.out_pos = 0;
         true
     }
+}
+
+pub struct TimeStretchSource<S: Source> {
+    inner: S,
+    params: Arc<DspParams>,
+    ch: usize,
+    n: usize,
+    hs: usize,
+    mode: Mode,
+    pass_samples: usize,
+    finished: bool,
+    wsola: Option<Box<WsolaState>>,
+}
+
+impl<S: Source> TimeStretchSource<S> {
+    pub fn new(inner: S, params: Arc<DspParams>) -> Self {
+        let ch = inner.channels().get().max(1) as usize;
+        let rate = inner.sample_rate().get();
+        let n = if rate >= 32_000 {
+            WIN_FRAMES
+        } else {
+            LOW_RATE_WIN_FRAMES
+        };
+        let hs = n / 2;
+        Self {
+            inner,
+            params,
+            ch,
+            n,
+            hs,
+            mode: Mode::Bypass,
+            pass_samples: 0,
+            finished: false,
+            wsola: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_wsola_allocated(&self) -> bool {
+        self.wsola.is_some()
+    }
+
+    /// Checks `DspParams` and lazily initializes `WsolaState` only upon transitioning into
+    /// `Mode::Active` (`keep_pitch == true` and `|speed - 1.0| > UNITY_EPS`).
+    fn update_mode(&mut self) {
+        let tempo = self.params.tempo();
+        match self.mode {
+            Mode::Bypass => {
+                if (tempo - 1.0).abs() > UNITY_EPS {
+                    let (ch, n) = (self.ch, self.n);
+                    let ws = self
+                        .wsola
+                        .get_or_insert_with(|| Box::new(WsolaState::new(ch, n)));
+                    ws.enter_active(&mut self.inner, tempo.clamp(0.5, 2.0));
+                    self.mode = Mode::Active;
+                }
+            }
+            Mode::Active => {
+                if (tempo - 1.0).abs() <= UNITY_EPS {
+                    self.mode = Mode::Draining;
+                    if let Some(ws) = self.wsola.as_deref_mut() {
+                        ws.drain_pos = ws.prev_pos + self.hs as u64;
+                    }
+                }
+            }
+            Mode::Draining => {}
+        }
+    }
 
     fn reset_state(&mut self) {
         self.mode = Mode::Bypass;
-        self.buf_base = 0;
-        self.buf_frames = 0;
-        self.out_len = 0;
-        self.out_pos = 0;
         self.pass_samples = 0;
-        self.inner_done = false;
-        self.end_frame = 0;
         self.finished = false;
+        if let Some(ws) = self.wsola.as_deref_mut() {
+            ws.reset();
+        }
     }
-}
 
-impl<S: Source> Iterator for TimeStretchSource<S> {
-    type Item = f32;
-
-    #[inline]
-    fn next(&mut self) -> Option<f32> {
+    fn next_slow(&mut self) -> Option<f32> {
         loop {
-            if self.out_pos < self.out_len {
-                let v = self.out[self.out_pos];
-                self.out_pos += 1;
-                return Some(v);
+            if let Some(ws) = self.wsola.as_deref_mut() {
+                if ws.out_pos < ws.out_len {
+                    let v = ws.out[ws.out_pos];
+                    ws.out_pos += 1;
+                    return Some(v);
+                }
             }
             if self.finished {
                 return None;
             }
             match self.mode {
                 Mode::Bypass => {
-                    if self.pass_samples == 0 {
-                        let tempo = self.params.tempo();
-                        if (tempo - 1.0).abs() > UNITY_EPS {
-                            self.enter_active(tempo.clamp(0.5, 2.0));
-                            continue;
-                        }
-                    }
-                    match self.inner.next() {
-                        Some(v) => {
-                            self.pass_samples += 1;
-                            if self.pass_samples >= CHECK_FRAMES * self.ch {
-                                self.pass_samples = 0;
+                    self.update_mode();
+                    if self.mode == Mode::Bypass {
+                        return match self.inner.next() {
+                            Some(v) => {
+                                self.pass_samples += 1;
+                                if self.pass_samples >= CHECK_FRAMES * self.ch {
+                                    self.pass_samples = 0;
+                                }
+                                Some(v)
                             }
-                            return Some(v);
-                        }
-                        None => {
-                            self.finished = true;
-                            return None;
-                        }
+                            None => {
+                                self.finished = true;
+                                None
+                            }
+                        };
                     }
                 }
                 Mode::Active => {
-                    let tempo = self.params.tempo();
-                    if (tempo - 1.0).abs() <= UNITY_EPS {
-                        self.mode = Mode::Draining;
-                        self.drain_pos = self.prev_pos + self.hs as u64;
+                    self.update_mode();
+                    if self.mode != Mode::Active {
                         continue;
                     }
-                    if !self.produce_block(tempo.clamp(0.5, 2.0)) {
+                    let tempo = self.params.tempo().clamp(0.5, 2.0);
+                    let ws = self
+                        .wsola
+                        .as_deref_mut()
+                        .expect("WsolaState initialized in Active mode");
+                    if !ws.produce_block(&mut self.inner, tempo) {
                         self.finished = true;
                     }
                 }
                 Mode::Draining => {
-                    if !self.drain_block() {
+                    let ws = self
+                        .wsola
+                        .as_deref_mut()
+                        .expect("WsolaState initialized in Draining mode");
+                    if !ws.drain_block() {
+                        let inner_done = ws.inner_done;
+                        ws.reset();
                         self.mode = Mode::Bypass;
-                        self.buf_base = 0;
-                        self.buf_frames = 0;
                         self.pass_samples = 0;
-                        if self.inner_done {
+                        if inner_done {
                             self.finished = true;
                         }
                     }
@@ -368,9 +457,47 @@ impl<S: Source> Iterator for TimeStretchSource<S> {
     }
 }
 
+impl<S: Source> Iterator for TimeStretchSource<S> {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        if self.mode == Mode::Bypass {
+            if self.finished {
+                return None;
+            }
+            if self.pass_samples == 0 {
+                self.update_mode();
+                if self.mode != Mode::Bypass {
+                    return self.next_slow();
+                }
+            }
+            match self.inner.next() {
+                Some(v) => {
+                    self.pass_samples += 1;
+                    if self.pass_samples >= CHECK_FRAMES * self.ch {
+                        self.pass_samples = 0;
+                    }
+                    Some(v)
+                }
+                None => {
+                    self.finished = true;
+                    None
+                }
+            }
+        } else {
+            self.next_slow()
+        }
+    }
+}
+
 impl<S: Source> Source for TimeStretchSource<S> {
     fn current_span_len(&self) -> Option<usize> {
-        if self.finished && self.out_pos >= self.out_len {
+        let has_pending = self
+            .wsola
+            .as_deref()
+            .is_some_and(|ws| ws.out_pos < ws.out_len);
+        if self.finished && !has_pending {
             return Some(0);
         }
         match self.mode {
@@ -534,5 +661,99 @@ mod tests {
         let total = first.len() + rest.len();
         // 8 000 output frames at 1.25x consumed ~10 000 input frames.
         assert!(total > 44_000 && total < 48_500, "unexpected total {total}");
+    }
+
+    #[test]
+    fn bypass_mode_is_zero_alloc_across_playback_and_seek() {
+        struct SeekableVecSource {
+            data: Vec<f32>,
+            pos: usize,
+            channels: u16,
+        }
+        impl Iterator for SeekableVecSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                let v = self.data.get(self.pos).copied();
+                if v.is_some() {
+                    self.pos += 1;
+                }
+                v
+            }
+        }
+        impl Source for SeekableVecSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> NonZero<u16> {
+                NonZero::new(self.channels).unwrap()
+            }
+            fn sample_rate(&self) -> NonZero<u32> {
+                NonZero::new(48_000).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+            fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
+                self.pos = 0;
+                Ok(())
+            }
+        }
+
+        let input = sine(440.0, 0.5, 2);
+        // Speed 1.5x with keep_pitch == false stays in Mode::Bypass with zero WSOLA allocations.
+        let mut src = TimeStretchSource::new(
+            SeekableVecSource {
+                data: input.clone(),
+                pos: 0,
+                channels: 2,
+            },
+            params(1.5, false),
+        );
+        assert!(!src.is_wsola_allocated());
+        let first_half: Vec<f32> = src.by_ref().take(4_096).collect();
+        assert_eq!(first_half.as_slice(), &input[..4_096]);
+        assert!(!src.is_wsola_allocated());
+
+        src.try_seek(Duration::ZERO).expect("seek must succeed");
+        assert!(!src.is_wsola_allocated());
+        let full: Vec<f32> = src.by_ref().collect();
+        assert_eq!(full, input);
+        assert!(!src.is_wsola_allocated());
+    }
+
+    #[test]
+    fn lazy_activation_when_keep_pitch_flips_true_and_deferred_compaction() {
+        let p = params(1.5, false);
+        // 3 seconds stereo (~288k samples) exercises multiple >=4096-frame compactions.
+        let input = sine(440.0, 3.0, 2);
+        let mut src = TimeStretchSource::new(
+            VecSource {
+                data: input.clone(),
+                pos: 0,
+                channels: 2,
+            },
+            p.clone(),
+        );
+        assert!(!src.is_wsola_allocated());
+
+        // Consume 4,096 stereo samples in bypass mode: bit-exact & still zero-alloc.
+        let bypassed: Vec<f32> = src.by_ref().take(4_096).collect();
+        assert_eq!(bypassed.as_slice(), &input[..4_096]);
+        assert!(!src.is_wsola_allocated());
+
+        // Flip keep_pitch on mid-stream -> lazily allocates WsolaState and stretches remaining ~2.96s at 1.5x.
+        p.set_keep_pitch(true);
+        let stretched: Vec<f32> = src.by_ref().collect();
+        assert!(src.is_wsola_allocated());
+        assert_eq!(stretched.len() % 2, 0, "must stay stereo frame-aligned");
+        assert!(stretched.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        let remaining_in_frames = (input.len() - 4_096) / 2;
+        let expected_out_frames = (remaining_in_frames as f64 / 1.5) as usize;
+        let actual_out_frames = stretched.len() / 2;
+        assert!(
+            actual_out_frames.abs_diff(expected_out_frames) <= 4_096,
+            "expected ~{expected_out_frames} stretched frames, got {actual_out_frames}"
+        );
     }
 }

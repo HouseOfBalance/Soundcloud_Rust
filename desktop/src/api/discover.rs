@@ -13,9 +13,13 @@ use std::time::Duration;
 
 use reqwest::header::LOCATION;
 use reqwest::Method;
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 
-use crate::api::catalog::{map_playlists_from_dtos, map_raw_track, RawPlaylistDto, RawTrackDto};
+use crate::api::catalog::{
+    map_playlists_from_dtos, map_raw_track, RawPlaylistDto, RawPublisherMetaDto, RawTrackDto,
+    RawUserDto,
+};
 use crate::api::{SoundCloudClient, SC_API_V2};
 use crate::models::{Playlist, Track};
 
@@ -147,10 +151,121 @@ pub enum DiscoverEvent {
     SmartMixFailed(String),
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+fn deserialize_is_track_kind<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct KindVisitor;
+    impl<'de> serde::de::Visitor<'de> for KindVisitor {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional SoundCloud resource kind string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<bool, E> {
+            Ok(true)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
+            Ok(true)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<bool, D2::Error> {
+            d.deserialize_str(self)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<bool, E> {
+            Ok(v == "track")
+        }
+    }
+    deserializer.deserialize_option(KindVisitor)
+}
+
 #[derive(Debug, Deserialize)]
-struct ValuePage {
+struct StreamItemDto {
+    track: Option<RawTrackDto>,
+    #[serde(default, rename = "playlist")]
+    _playlist: Option<IgnoredAny>,
+    #[serde(default, rename = "user")]
+    _user: Option<IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamPageDto {
     #[serde(default)]
-    collection: Vec<serde_json::Value>,
+    collection: Vec<StreamItemDto>,
+    next_href: Option<String>,
+}
+
+/// Zero-DOM single-pass item DTO supporting both direct track objects
+/// (`/tracks/{id}/related`, `/search/tracks`, `/recent-tracks`) and `{ "track": {...} }`
+/// wrappers (`/charts`), while skipping non-track objects (`playlist`, `score`, etc.) via
+/// `IgnoredAny` without allocating `serde_json::Value` trees.
+#[derive(Debug, Deserialize)]
+struct TrackOrWrappedDto {
+    track: Option<RawTrackDto>,
+    #[serde(default, rename = "playlist")]
+    _playlist: Option<IgnoredAny>,
+    #[serde(
+        default = "default_true",
+        rename = "kind",
+        deserialize_with = "deserialize_is_track_kind"
+    )]
+    is_track_kind: bool,
+    id: Option<u64>,
+    urn: Option<String>,
+    title: Option<String>,
+    duration: Option<u64>,
+    full_duration: Option<u64>,
+    artwork_url: Option<String>,
+    permalink_url: Option<String>,
+    track_authorization: Option<String>,
+    policy: Option<String>,
+    monetization_model: Option<String>,
+    access: Option<String>,
+    #[serde(default)]
+    user_favorite: bool,
+    publisher_metadata: Option<RawPublisherMetaDto>,
+    user: Option<RawUserDto>,
+}
+
+impl TrackOrWrappedDto {
+    fn into_track(self) -> Option<Track> {
+        if let Some(raw) = self.track {
+            return map_raw_track(raw, false);
+        }
+        if !self.is_track_kind {
+            return None;
+        }
+        let raw = RawTrackDto {
+            id: self.id?,
+            urn: self.urn,
+            title: self.title,
+            duration: self.duration,
+            full_duration: self.full_duration,
+            artwork_url: self.artwork_url,
+            permalink_url: self.permalink_url,
+            track_authorization: self.track_authorization,
+            policy: self.policy,
+            monetization_model: self.monetization_model,
+            access: self.access,
+            user_favorite: self.user_favorite,
+            publisher_metadata: self.publisher_metadata,
+            user: self.user,
+        };
+        map_raw_track(raw, false)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackCollectionPageDto {
+    #[serde(default)]
+    collection: Vec<TrackOrWrappedDto>,
     next_href: Option<String>,
 }
 
@@ -172,26 +287,20 @@ struct WaveformJson {
     samples: Vec<f32>,
 }
 
-/// Maps a collection entry that is either a track object or a `{ "track": {...} }` wrapper
-/// (charts, stream items). Entries without a track (e.g. playlist posts) are skipped.
-fn value_to_track(mut v: serde_json::Value, require_wrapper: bool) -> Option<Track> {
-    let wrapped = v.get("track").is_some_and(serde_json::Value::is_object);
-    let inner = if wrapped {
-        v["track"].take()
-    } else if require_wrapper {
-        return None;
-    } else {
-        v
-    };
-    let raw: RawTrackDto = serde_json::from_value(inner).ok()?;
-    map_raw_track(raw, false)
+fn stream_items_to_tracks(items: Vec<StreamItemDto>) -> Vec<Track> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items
+        .into_iter()
+        .filter_map(|item| item.track.and_then(|raw| map_raw_track(raw, false)))
+        .filter(|t| seen.insert(t.id))
+        .collect()
 }
 
-fn values_to_tracks(values: Vec<serde_json::Value>, require_wrapper: bool) -> Vec<Track> {
-    let mut seen = HashSet::new();
-    values
+fn entries_to_tracks(entries: Vec<TrackOrWrappedDto>) -> Vec<Track> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    entries
         .into_iter()
-        .filter_map(|v| value_to_track(v, require_wrapper))
+        .filter_map(TrackOrWrappedDto::into_track)
         .filter(|t| seen.insert(t.id))
         .collect()
 }
@@ -387,8 +496,8 @@ impl SoundCloudClient {
         let url = format!(
             "{SC_API_V2}/tracks/{track_id}/related?limit={limit}&access=playable&linked_partitioning=1"
         );
-        let page: ValuePage = self.api_request_json(Method::GET, &url).await?;
-        Ok(values_to_tracks(page.collection, false))
+        let page: TrackCollectionPageDto = self.api_request_json(Method::GET, &url).await?;
+        Ok(entries_to_tracks(page.collection))
     }
 
     /// New uploads & reposts from followed artists (`/stream`, direct `oauth_token` only).
@@ -406,8 +515,8 @@ impl SoundCloudClient {
                 format!("{SC_API_V2}/stream?limit={limit}&offset=0&linked_partitioning=1&promoted_playlist=false")
             }
         };
-        let page: ValuePage = self.api_request_json(Method::GET, &url).await?;
-        Ok((values_to_tracks(page.collection, true), page.next_href))
+        let page: StreamPageDto = self.api_request_json(Method::GET, &url).await?;
+        Ok((stream_items_to_tracks(page.collection), page.next_href))
     }
 
     /// Trending / Newest tracks for the Home charts (optionally by genre).
@@ -421,8 +530,8 @@ impl SoundCloudClient {
             Some(next) => next.to_string(),
             None => chart_url(kind, genre),
         };
-        let page: ValuePage = self.api_request_json(Method::GET, &url).await?;
-        Ok((values_to_tracks(page.collection, false), page.next_href))
+        let page: TrackCollectionPageDto = self.api_request_json(Method::GET, &url).await?;
+        Ok((entries_to_tracks(page.collection), page.next_href))
     }
 
     /// Playlists & Albums search, interleaving both result sets.
@@ -648,15 +757,57 @@ mod tests {
 
     #[test]
     fn chart_entries_accept_wrapped_and_direct_tracks() {
-        let values = vec![
-            serde_json::json!({"track": {"id": 1, "title": "Wrapped"}, "score": 9.0}),
-            serde_json::json!({"id": 2, "title": "Direct", "kind": "track"}),
-            serde_json::json!({"type": "playlist", "playlist": {"id": 3}}),
-            serde_json::json!({"track": {"id": 1, "title": "Dup"}}),
-        ];
-        let tracks = values_to_tracks(values.clone(), false);
+        let raw_json = r#"{
+            "collection": [
+                {
+                    "kind": "chart",
+                    "score": 9.0,
+                    "track": {
+                        "id": 1,
+                        "kind": "track",
+                        "title": "Wrapped",
+                        "duration": 210000,
+                        "media": { "transcodings": [{ "url": "https://api-v2.soundcloud.com/media/1" }] },
+                        "user": { "id": 100, "username": "Artist One" }
+                    }
+                },
+                {
+                    "id": 2,
+                    "title": "Direct",
+                    "kind": "track",
+                    "description": "Long description skipped via IgnoredAny",
+                    "visuals": { "urn": "soundcloud:visuals:2", "visuals": [] }
+                },
+                {
+                    "type": "playlist",
+                    "playlist": { "id": 3, "tracks": [{ "id": 999, "title": "Nested" }] }
+                },
+                {
+                    "kind": "playlist",
+                    "id": 4,
+                    "title": "Unwrapped Set"
+                },
+                {
+                    "track": { "id": 1, "title": "Dup" }
+                }
+            ],
+            "next_href": "https://api-v2.soundcloud.com/charts?offset=30"
+        }"#;
+
+        let chart_page: TrackCollectionPageDto =
+            serde_json::from_str(raw_json).expect("chart/related DTO page");
+        assert_eq!(
+            chart_page.next_href.as_deref(),
+            Some("https://api-v2.soundcloud.com/charts?offset=30")
+        );
+        let tracks = entries_to_tracks(chart_page.collection);
         assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2]);
-        let stream_only = values_to_tracks(values, true);
+        assert_eq!(tracks[0].artist, "Artist One");
+        assert_eq!(tracks[0].duration_ms, 210_000);
+
+        let stream_page: StreamPageDto =
+            serde_json::from_str(raw_json).expect("stream DTO page");
+        let stream_only = stream_items_to_tracks(stream_page.collection);
         assert_eq!(stream_only.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1]);
     }
 

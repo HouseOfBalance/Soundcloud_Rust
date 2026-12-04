@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use regex::Regex;
 use reqwest::{Client, Method};
 use serde::Deserialize;
@@ -139,18 +141,25 @@ fn me_dto_to_user(me: MeDto) -> User {
 
 /// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
 pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
-    static PATTERN: &str =
-        r#""hydratable"[ \t\r\n]*:[ \t\r\n]*"apiClient"[ \t\r\n]*,[ \t\r\n]*"data"[ \t\r\n]*:[ \t\r\n]*\{[ \t\r\n]*"id"[ \t\r\n]*:[ \t\r\n]*"([^"]+)""#;
-    let re = Regex::new(PATTERN).ok()?;
-    let caps = re.captures(html)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#""hydratable"[ \t\r\n]*:[ \t\r\n]*"apiClient"[ \t\r\n]*,[ \t\r\n]*"data"[ \t\r\n]*:[ \t\r\n]*\{[ \t\r\n]*"id"[ \t\r\n]*:[ \t\r\n]*"([^"]+)""#,
+        )
+        .expect("valid hydration client_id regex")
+    });
+    re.captures(html)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 /// Fallback: extracts SoundCloud asset script URLs from the homepage HTML.
 fn extract_asset_script_urls(html: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#) else {
-        return Vec::new();
-    };
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#)
+            .expect("valid asset script URL regex")
+    });
     re.captures_iter(html)
         .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
         .collect()
@@ -158,7 +167,11 @@ fn extract_asset_script_urls(html: &str) -> Vec<String> {
 
 /// Fallback: extracts `client_id:"..."` from a SoundCloud JS asset bundle.
 pub fn extract_client_id_from_js(js: &str) -> Option<String> {
-    let re = Regex::new(r#"client_id[ \t\r\n]*:[ \t\r\n]*["']([a-zA-Z0-9]{24,40})["']"#).ok()?;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"client_id[ \t\r\n]*:[ \t\r\n]*["']([a-zA-Z0-9]{24,40})["']"#)
+            .expect("valid JS client_id regex")
+    });
     re.captures(js)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -317,6 +330,14 @@ mod tests {
         assert_eq!(
             extract_client_id_from_js(js).as_deref(),
             Some("Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4")
+        );
+        let html = r#"<script src="https://a-v2.sndcdn.com/assets/0-abc123.js"></script><script src="https://a-v2.sndcdn.com/assets/49-def456.js"></script>"#;
+        assert_eq!(
+            extract_asset_script_urls(html),
+            vec![
+                "https://a-v2.sndcdn.com/assets/0-abc123.js",
+                "https://a-v2.sndcdn.com/assets/49-def456.js",
+            ]
         );
     }
 
