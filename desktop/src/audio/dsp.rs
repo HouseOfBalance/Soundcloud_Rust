@@ -466,15 +466,14 @@ mod tests {
         );
         params.fade_master(0.0, 0.25);
         let out: Vec<f32> = stage.collect();
-        for (frame, pair) in out.chunks_exact(2).enumerate() {
+        for (frame, &[l, r]) in out.as_chunks::<2>().0.iter().enumerate() {
             let t = 1.0 - ((frame + 1) as f32 / n_frames as f32).min(1.0);
             let exact = crossfade_gain(t);
-            let approx = pair[0];
             assert!(
-                (approx - exact).abs() < 5e-5,
-                "frame {frame}: approx {approx} vs exact {exact}"
+                (l - exact).abs() < 5e-5,
+                "frame {frame}: approx {l} vs exact {exact}"
             );
-            assert_eq!(pair[0], pair[1]);
+            assert_eq!(l, r);
         }
     }
 }
