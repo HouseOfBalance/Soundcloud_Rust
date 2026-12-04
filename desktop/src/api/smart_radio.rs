@@ -2927,6 +2927,7 @@ fn filter_diverse_ytm_automix(
 
 /// Parses up to `limit` diverse, non-cover Automix recommendations from YouTube Music `/youtubei/v1/next`,
 /// filtering out any song whose `canonical_song_signature` matches `excluded_sigs` (anchor/queue/history).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_ytm_automix_tracks(
     root: &serde_json::Value,
     excluded_sigs: &HashSet<String>,
