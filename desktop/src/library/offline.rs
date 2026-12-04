@@ -11,7 +11,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,10 @@ use crate::models::Track;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 const PART_SUFFIX: &str = ".pin.part";
+
+/// Lock-free fast-path flag: `true` whenever 0 tracks are pinned, queued, or actively downloading.
+static PINNED_EMPTY: AtomicBool = AtomicBool::new(true);
+static BG_IO_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinnedEntry {
@@ -152,6 +156,7 @@ struct Store {
     manifest: OfflineManifest,
     index: HashSet<u64>,
     queue: VecDeque<Track>,
+    queued_ids: HashSet<u64>,
     active: Option<Arc<PinProgress>>,
     running: bool,
     revision: u64,
@@ -160,9 +165,15 @@ struct Store {
 }
 
 impl Store {
+    fn sync_fast_flags(&self) {
+        let empty = self.index.is_empty() && self.active.is_none() && self.queued_ids.is_empty();
+        PINNED_EMPTY.store(empty, Ordering::Release);
+    }
+
     fn rebuild_index(&mut self) {
         self.index = self.manifest.entries.iter().map(|e| e.track.id).collect();
         self.revision += 1;
+        self.sync_fast_flags();
     }
 }
 
@@ -172,6 +183,49 @@ fn store() -> MutexGuard<'static, Store> {
         .get_or_init(|| Mutex::new(Store::default()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn manifest_io_lock() -> &'static Mutex<()> {
+    static IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct BgIoGuard;
+
+impl Drop for BgIoGuard {
+    fn drop(&mut self) {
+        BG_IO_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_bg_io(f: impl FnOnce() + Send + 'static) {
+    BG_IO_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+    let guard = BgIoGuard;
+    let wrapped = move || {
+        let _keep = guard;
+        f();
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(wrapped);
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("offline-io".into())
+            .spawn(wrapped);
+    }
+}
+
+fn persist_manifest_for_dir(target_dir: &Path) {
+    let _io = manifest_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let payload = {
+        let st = store();
+        (st.dir == target_dir)
+            .then(|| st.manifest.to_json().ok())
+            .flatten()
+            .map(|bytes| (st.dir.join(MANIFEST_FILE), bytes))
+    };
+    if let Some((path, bytes)) = payload {
+        let _ = write_atomic(&path, &bytes);
+    }
 }
 
 /// Loads the manifest from `dir`, drops missing files and deletes stray leftovers.
@@ -184,6 +238,7 @@ pub fn init(dir: PathBuf) {
     let mut st = store();
     st.dir = dir;
     st.manifest = manifest;
+    st.queued_ids = st.queue.iter().map(|t| t.id).collect();
     st.rebuild_index();
 }
 
@@ -192,20 +247,30 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn pin_state(track_id: u64) -> PinState {
+    if PINNED_EMPTY.load(Ordering::Acquire) {
+        return PinState::NotPinned;
+    }
     let st = store();
     if st.index.contains(&track_id) {
         return PinState::Pinned;
     }
-    if let Some(p) = st.active.as_ref().filter(|p| p.track_id == track_id) {
+    if let Some(p) = st
+        .active
+        .as_ref()
+        .filter(|p| p.track_id == track_id && !p.cancel.load(Ordering::Acquire))
+    {
         return PinState::Downloading(p.fraction());
     }
-    if st.queue.iter().any(|t| t.id == track_id) {
+    if st.queued_ids.contains(&track_id) {
         return PinState::Queued;
     }
     PinState::NotPinned
 }
 
 pub fn is_pinned(track_id: u64) -> bool {
+    if PINNED_EMPTY.load(Ordering::Acquire) {
+        return false;
+    }
     store().index.contains(&track_id)
 }
 
@@ -238,14 +303,12 @@ pub fn enqueue(tracks: Vec<Track>) -> (usize, bool) {
     let mut added = 0;
     for t in tracks {
         let busy = st.active.as_ref().is_some_and(|p| p.track_id == t.id);
-        if st.index.contains(&t.id) || busy || st.queue.iter().any(|q| q.id == t.id) {
+        if st.index.contains(&t.id) || busy || st.queued_ids.contains(&t.id) {
             continue;
         }
+        st.queued_ids.insert(t.id);
         st.queue.push_back(t);
         added += 1;
-    }
-    if added > 0 {
-        st.revision += 1;
     }
     let start = added > 0 && !st.running;
     if start {
@@ -253,13 +316,11 @@ pub fn enqueue(tracks: Vec<Track>) -> (usize, bool) {
         st.batch_ok = 0;
         st.batch_failed = 0;
     }
+    if added > 0 {
+        st.revision += 1;
+        st.sync_fast_flags();
+    }
     (added, start)
-}
-
-fn save_manifest_bytes() -> Option<(PathBuf, Vec<u8>)> {
-    let st = store();
-    let bytes = st.manifest.to_json().ok()?;
-    Some((st.dir.join(MANIFEST_FILE), bytes))
 }
 
 fn remove_files(dir: &Path, track_id: u64) {
@@ -271,7 +332,9 @@ fn remove_files(dir: &Path, track_id: u64) {
 pub fn unpin(track_id: u64) -> bool {
     let dir = {
         let mut st = store();
-        st.queue.retain(|t| t.id != track_id);
+        if st.queued_ids.remove(&track_id) {
+            st.queue.retain(|t| t.id != track_id);
+        }
         if let Some(p) = st.active.as_ref().filter(|p| p.track_id == track_id) {
             p.cancel.store(true, Ordering::Release);
         }
@@ -282,11 +345,27 @@ pub fn unpin(track_id: u64) -> bool {
         }
         st.dir.clone()
     };
-    // If the file is open for playback the delete fails; `init` sweeps it on next launch.
-    remove_files(&dir, track_id);
-    if let Some((path, bytes)) = save_manifest_bytes() {
-        let _ = write_atomic(&path, &bytes);
-    }
+    // Offload unlink + manifest write so removing offline tracks never stalls the UI thread.
+    spawn_bg_io(move || {
+        let _io = manifest_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let still_unpinned = {
+            let st = store();
+            st.dir == dir && !st.index.contains(&track_id)
+        };
+        if still_unpinned {
+            remove_files(&dir, track_id);
+        }
+        let payload = {
+            let st = store();
+            (st.dir == dir)
+                .then(|| st.manifest.to_json().ok())
+                .flatten()
+                .map(|bytes| (dir.join(MANIFEST_FILE), bytes))
+        };
+        if let Some((path, bytes)) = payload {
+            let _ = write_atomic(&path, &bytes);
+        }
+    });
     true
 }
 
@@ -295,6 +374,7 @@ pub fn unpin_all() -> usize {
     let (dir, ids) = {
         let mut st = store();
         st.queue.clear();
+        st.queued_ids.clear();
         if let Some(p) = st.active.as_ref() {
             p.cancel.store(true, Ordering::Release);
         }
@@ -303,18 +383,41 @@ pub fn unpin_all() -> usize {
         st.rebuild_index();
         (st.dir.clone(), ids)
     };
-    for id in &ids {
-        remove_files(&dir, *id);
+    let count = ids.len();
+    if count > 0 {
+        spawn_bg_io(move || {
+            let _io = manifest_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let remove_list: Vec<u64> = {
+                let st = store();
+                if st.dir == dir {
+                    ids.into_iter()
+                        .filter(|id| !st.index.contains(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for id in remove_list {
+                remove_files(&dir, id);
+            }
+            let payload = {
+                let st = store();
+                (st.dir == dir)
+                    .then(|| st.manifest.to_json().ok())
+                    .flatten()
+                    .map(|bytes| (dir.join(MANIFEST_FILE), bytes))
+            };
+            if let Some((path, bytes)) = payload {
+                let _ = write_atomic(&path, &bytes);
+            }
+        });
     }
-    if let Some((path, bytes)) = save_manifest_bytes() {
-        let _ = write_atomic(&path, &bytes);
-    }
-    ids.len()
+    count
 }
 
 /// Syncs `liked` state on a pinned offline track if present.
 pub fn apply_like(track_id: u64, liked: bool) {
-    let changed = {
+    let target_dir = {
         let mut st = store();
         let mut hit = false;
         for e in &mut st.manifest.entries {
@@ -325,13 +428,13 @@ pub fn apply_like(track_id: u64, liked: bool) {
         }
         if hit {
             st.revision += 1;
+            Some(st.dir.clone())
+        } else {
+            None
         }
-        hit
     };
-    if changed {
-        if let Some((path, bytes)) = save_manifest_bytes() {
-            let _ = write_atomic(&path, &bytes);
-        }
+    if let Some(dir) = target_dir {
+        spawn_bg_io(move || persist_manifest_for_dir(&dir));
     }
 }
 
@@ -446,7 +549,8 @@ async fn download_one(
 
     // 2. Reuse a complete, non-preview LRU cache file (already decrypted / playable).
     let cached = cache_dir.join(track_filename(id));
-    let cached_label = std::fs::read_to_string(cache_dir.join(quality_filename(id))).unwrap_or_default();
+    let cached_label =
+        std::fs::read_to_string(cache_dir.join(quality_filename(id))).unwrap_or_default();
     if cached_label.trim() != "preview" && is_valid_cached_file(&cached) {
         let copied = tokio::fs::copy(&cached, &part).await;
         if copied.is_ok() {
@@ -504,9 +608,11 @@ pub async fn run_worker(
             let popped = st.queue.pop_front();
             match popped {
                 Some(track) => {
+                    st.queued_ids.remove(&track.id);
                     let progress = Arc::new(PinProgress::new(track.id));
                     st.active = Some(progress.clone());
                     st.revision += 1;
+                    st.sync_fast_flags();
                     let dir = st.dir.clone();
                     Some((track, progress, dir))
                 }
@@ -514,6 +620,7 @@ pub async fn run_worker(
                     st.running = false;
                     st.active = None;
                     st.revision += 1;
+                    st.sync_fast_flags();
                     let (ok, failed) = (st.batch_ok, st.batch_failed);
                     drop(st);
                     notify(LibraryEvent::PinBatchDone { ok, failed });
@@ -526,7 +633,15 @@ pub async fn run_worker(
         };
 
         let cancelled = || progress.cancel.load(Ordering::Acquire);
-        let res = download_one(&client, &cache_dir, &pinned_dir, &track, prefer_hq, progress.clone()).await;
+        let res = download_one(
+            &client,
+            &cache_dir,
+            &pinned_dir,
+            &track,
+            prefer_hq,
+            progress.clone(),
+        )
+        .await;
         let res = match res {
             Ok(entry) if cancelled() => {
                 remove_files(&pinned_dir, entry.track.id);
@@ -536,7 +651,7 @@ pub async fn run_worker(
         };
 
         let mut failure = None;
-        {
+        let target_dir = {
             let mut st = store();
             st.active = None;
             match res {
@@ -552,10 +667,9 @@ pub async fn run_worker(
                 }
             }
             st.rebuild_index();
-        }
-        if let Some((path, bytes)) = save_manifest_bytes() {
-            let _ = tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await;
-        }
+            st.dir.clone()
+        };
+        let _ = tokio::task::spawn_blocking(move || persist_manifest_for_dir(&target_dir)).await;
         if let Some(error) = failure {
             notify(LibraryEvent::PinFailed {
                 title: track.title.clone(),
@@ -570,8 +684,16 @@ mod tests {
     use super::*;
     use crate::library::history::test_track;
 
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    // Serialize tests touching the process-wide `STORE` / `PINNED_EMPTY` globals.
+    static STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn temp_dir(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("motly_offline_{label}_{}", std::process::id()));
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "motly_offline_{label}_{}_{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -581,6 +703,17 @@ mod tests {
         let mut blob = vec![0u8; 16 * 1024];
         blob[..4].copy_from_slice(b"OggS");
         blob
+    }
+
+    fn wait_for_bg_io() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while BG_IO_INFLIGHT.load(Ordering::Acquire) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background offline I/O timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     #[test]
@@ -660,6 +793,7 @@ mod tests {
 
     #[test]
     fn store_init_enqueue_like_and_unpin_lifecycle() {
+        let _lock = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("store");
         let blob = audio_blob();
         std::fs::write(dir.join(track_filename(11)), &blob).unwrap();
@@ -692,6 +826,74 @@ mod tests {
         assert!(!is_pinned(11));
         assert_eq!(unpin_all(), 0);
         assert_eq!(pin_state(12), PinState::NotPinned);
+        wait_for_bg_io();
+        assert!(!dir.join(track_filename(11)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_state_zero_lock_fast_path_queued_hashset_and_async_unpin_all() {
+        let _lock = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("fast_path");
+        let _ = unpin_all();
+        wait_for_bg_io();
+        init(dir.clone());
+        assert!(PINNED_EMPTY.load(Ordering::Acquire));
+
+        // Prove `pin_state` and `is_pinned` acquire ZERO Mutex locks when `PINNED_EMPTY` is true:
+        // hold `STORE` locked on this thread while querying from another thread!
+        {
+            let _held_store = store();
+            let handle = std::thread::spawn(|| {
+                for id in 1..=256 {
+                    assert_eq!(pin_state(id), PinState::NotPinned);
+                    assert!(!is_pinned(id));
+                }
+            });
+            handle.join().unwrap();
+        }
+
+        // O(1) `queued_ids` HashSet lookup across queued batch.
+        let batch: Vec<Track> = (100..150).map(test_track).collect();
+        let (added, _) = enqueue(batch);
+        assert_eq!(added, 50);
+        assert!(!PINNED_EMPTY.load(Ordering::Acquire));
+        assert_eq!(pin_state(125), PinState::Queued);
+        assert_eq!(pin_state(999), PinState::NotPinned);
+        store().running = false;
+        assert_eq!(unpin_all(), 0);
+        assert!(PINNED_EMPTY.load(Ordering::Acquire));
+
+        // Verify `unpin` and `unpin_all` update in-memory state immediately and clean disk in bg.
+        let blob = audio_blob();
+        let mut m = OfflineManifest::default();
+        for id in [201u64, 202, 203] {
+            std::fs::write(dir.join(track_filename(id)), &blob).unwrap();
+            std::fs::write(dir.join(quality_filename(id)), "hq256").unwrap();
+            m.upsert(make_entry(&test_track(id), blob.len() as u64, "hq256"));
+        }
+        write_atomic(&dir.join(MANIFEST_FILE), &m.to_json().unwrap()).unwrap();
+        init(dir.clone());
+        assert!(!PINNED_EMPTY.load(Ordering::Acquire));
+        assert_eq!(stats().0, 3);
+
+        assert!(unpin(201));
+        assert_eq!(pin_state(201), PinState::NotPinned);
+        assert_eq!(stats().0, 2);
+
+        assert_eq!(unpin_all(), 2);
+        assert!(PINNED_EMPTY.load(Ordering::Acquire));
+        assert_eq!(stats(), (0, 0));
+        assert_eq!(pin_state(202), PinState::NotPinned);
+        assert_eq!(pin_state(203), PinState::NotPinned);
+
+        wait_for_bg_io();
+        for id in [201u64, 202, 203] {
+            assert!(!dir.join(track_filename(id)).exists());
+            assert!(!dir.join(quality_filename(id)).exists());
+        }
+        assert!(OfflineManifest::load(&dir).entries.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
