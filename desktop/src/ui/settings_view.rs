@@ -741,6 +741,19 @@ fn render_audio_tab(
     );
 }
 
+pub const CACHE_LIMIT_MIN_MB: u64 = 50;
+pub const CACHE_LIMIT_MAX_MB: u64 = 2000;
+pub const CACHE_LIMIT_PRESETS_MB: [u64; 6] = [50, 100, 250, 500, 1000, 2000];
+
+/// Responsive 10-band EQ column width (`>= 24px`) and hit-track width (`14..=26px`)
+/// so all 10 bands (`31 Hz`..`16k`) fit narrow settings cards without horizontal overflow.
+#[inline]
+pub fn eq_band_column_metrics(avail_w: f32) -> (f32, f32) {
+    let col_w = (avail_w / 10.0).max(24.0);
+    let track_w = (col_w - 10.0).clamp(14.0, 26.0);
+    (col_w, track_w)
+}
+
 fn render_equalizer_tab(
     ui: &mut Ui,
     action: &mut SettingsAction,
@@ -756,7 +769,7 @@ fn render_equalizer_tab(
         s.eq_title,
         s.eq_sub,
         |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(s.eq_enable)
                         .font(semibold(13.5))
@@ -766,7 +779,7 @@ fn render_equalizer_tab(
                     action.eq_changed = true;
                     action.config_changed = true;
                 }
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 ui.label(
                     egui::RichText::new(s.eq_anti_clip)
                         .font(regular(13.0))
@@ -961,7 +974,8 @@ fn render_equalizer_tab(
 
             ui.add_space(12.0);
             // 10 Interactive Vertical Band Sliders
-            let col_w = (ui.available_width() / 10.0).max(40.0);
+            let (col_w, track_w) = eq_band_column_metrics(ui.available_width());
+            let compact_eq = col_w < 32.0;
             let slider_h = 128.0;
             let (sliders_rect, _) = ui.allocate_exact_size(
                 vec2(ui.available_width(), slider_h + 38.0),
@@ -972,7 +986,7 @@ fn render_equalizer_tab(
                 let col_x = sliders_rect.left() + (i as f32 + 0.5) * col_w;
                 let track_rect = Rect::from_center_size(
                     pos2(col_x, sliders_rect.top() + 18.0 + slider_h * 0.5),
-                    vec2(26.0, slider_h),
+                    vec2(track_w, slider_h),
                 );
                 let resp = ui
                     .interact(track_rect, Id::new(("motly_eq_band", i)), Sense::click_and_drag())
@@ -1014,9 +1028,16 @@ fn render_equalizer_tab(
                 );
                 ui.painter()
                     .rect_filled(fill_rect, CornerRadius::same(2), active_fill);
+                let knob_r = if resp.hovered() || resp.dragged() {
+                    if compact_eq { 6.0 } else { 7.0 }
+                } else if compact_eq {
+                    4.8
+                } else {
+                    5.5
+                };
                 ui.painter().circle_filled(
                     pos2(col_x, knob_y),
-                    if resp.hovered() || resp.dragged() { 7.0 } else { 5.5 },
+                    knob_r,
                     if config.eq_enabled { Color32::WHITE } else { TEXT_SECONDARY },
                 );
 
@@ -1029,7 +1050,7 @@ fn render_equalizer_tab(
                     } else {
                         format!("{gain:.0}")
                     },
-                    regular(10.5),
+                    regular(if compact_eq { 9.5 } else { 10.5 }),
                     if gain.abs() > 0.05 && config.eq_enabled {
                         TEXT_PRIMARY
                     } else {
@@ -1040,7 +1061,7 @@ fn render_equalizer_tab(
                     pos2(col_x, sliders_rect.bottom() - 8.0),
                     Align2::CENTER_CENTER,
                     BAND_LABELS[i],
-                    semibold(11.0),
+                    semibold(if compact_eq { 9.5 } else { 11.0 }),
                     TEXT_SECONDARY,
                 );
             }
@@ -1263,19 +1284,24 @@ fn render_storage_tab(
             });
 
             ui.add_space(14.0);
+            let cur_limit_lbl = match config.audio_cache_limit_mb {
+                1000 => "1 GB".to_string(),
+                2000 => "2 GB".to_string(),
+                mb => format!("{mb} MB"),
+            };
             ui.label(
-                egui::RichText::new(s.cache_limit_title)
+                egui::RichText::new(format!("{} · {cur_limit_lbl}", s.cache_limit_title))
                     .font(semibold(13.0))
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for &limit in &[100u64, 250, 500, 1000] {
-                    let lbl = if limit >= 1000 {
-                        "1 GB".to_string()
-                    } else {
-                        format!("{limit} MB")
+                for &limit in &CACHE_LIMIT_PRESETS_MB {
+                    let lbl = match limit {
+                        1000 => "1 GB".to_string(),
+                        2000 => "2 GB".to_string(),
+                        _ => format!("{limit} MB"),
                     };
                     if chip_toggle(ui, &lbl, config.audio_cache_limit_mb == limit, accent).clicked()
                     {
@@ -1284,6 +1310,22 @@ fn render_storage_tab(
                     }
                 }
             });
+            ui.add_space(8.0);
+            let mut limit_mb = config
+                .audio_cache_limit_mb
+                .clamp(CACHE_LIMIT_MIN_MB, CACHE_LIMIT_MAX_MB);
+            ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(140.0);
+            let limit_slider = ui.add(
+                egui::Slider::new(&mut limit_mb, CACHE_LIMIT_MIN_MB..=CACHE_LIMIT_MAX_MB)
+                    .step_by(50.0)
+                    .show_value(false),
+            );
+            if limit_slider.changed() {
+                config.audio_cache_limit_mb = limit_mb;
+            }
+            if limit_slider.drag_stopped() || limit_slider.clicked() {
+                action.config_changed = true;
+            }
         },
     );
 
@@ -1671,4 +1713,33 @@ fn render_about_tab(
                 .color(TEXT_MUTED),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_band_column_metrics_fits_280px_narrow_card_without_overflow() {
+        let (col_w_280, track_w_280) = eq_band_column_metrics(280.0);
+        assert_eq!(col_w_280, 28.0);
+        assert!(10.0 * col_w_280 <= 280.0);
+        assert_eq!(track_w_280, 18.0);
+
+        let (col_w_min, track_w_min) = eq_band_column_metrics(200.0);
+        assert_eq!(col_w_min, 24.0);
+        assert_eq!(track_w_min, 14.0);
+
+        let (col_w_wide, track_w_wide) = eq_band_column_metrics(520.0);
+        assert_eq!(col_w_wide, 52.0);
+        assert_eq!(track_w_wide, 26.0);
+    }
+
+    #[test]
+    fn storage_cache_presets_include_50mb_emmc_floor_up_to_2000mb() {
+        assert_eq!(CACHE_LIMIT_MIN_MB, 50);
+        assert_eq!(CACHE_LIMIT_MAX_MB, 2000);
+        assert_eq!(CACHE_LIMIT_PRESETS_MB[0], 50);
+        assert!(CACHE_LIMIT_PRESETS_MB.contains(&2000));
+    }
 }
