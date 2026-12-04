@@ -3800,7 +3800,7 @@ mod tests {
         );
         let mut history = History::default();
         history.record(
-            mk_named_track(
+            &mk_named_track(
                 3,
                 30,
                 "Hoàng Thùy Linh",
