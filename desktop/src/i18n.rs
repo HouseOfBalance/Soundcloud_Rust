@@ -262,6 +262,37 @@ pub struct Strings {
     pub toast_link_copied: &'static str,
     pub toast_track_link_copied: &'static str,
     pub toast_syncing_library: &'static str,
+
+    // [audio] DSP, Custom EQ, Sleep Timer & Synced Lyrics
+    pub lyrics_tab: &'static str,
+    pub lyrics_loading: &'static str,
+    pub lyrics_empty_title: &'static str,
+    pub lyrics_empty_sub: &'static str,
+    pub lyrics_instrumental: &'static str,
+    pub lyrics_synced_badge: &'static str,
+    pub lyrics_plain_badge: &'static str,
+    pub lyrics_seek_tip: &'static str,
+    pub sleep_timer_title: &'static str,
+    pub sleep_timer_sub: &'static str,
+    pub sleep_end_of_track: &'static str,
+    pub sleep_cancel: &'static str,
+    pub sleep_eot_short: &'static str,
+    pub keep_pitch_title: &'static str,
+    pub keep_pitch_sub: &'static str,
+    pub speed_normal_chip: &'static str,
+    pub speed_nightcore_chip: &'static str,
+    pub speed_slowed_chip: &'static str,
+    pub dsp_transitions_title: &'static str,
+    pub dsp_transitions_sub: &'static str,
+    pub normalize_vol_title: &'static str,
+    pub normalize_vol_sub: &'static str,
+    pub gapless_title: &'static str,
+    pub gapless_sub: &'static str,
+    pub eq_custom_placeholder: &'static str,
+    pub eq_save_preset_btn: &'static str,
+    pub eq_rename_btn: &'static str,
+    pub eq_delete_btn: &'static str,
+    pub eq_save_rename_btn: &'static str,
 }
 
 static ENGLISH_STRINGS: Strings = Strings {
@@ -484,6 +515,37 @@ static ENGLISH_STRINGS: Strings = Strings {
     toast_link_copied: "Link copied to clipboard",
     toast_track_link_copied: "Track link copied",
     toast_syncing_library: "Syncing SoundCloud library...",
+
+    // [audio]
+    lyrics_tab: "Lyrics",
+    lyrics_loading: "Fetching synced lyrics from LRCLib...",
+    lyrics_empty_title: "No lyrics found",
+    lyrics_empty_sub: "LRCLib does not have synced or plain lyrics for this track yet.",
+    lyrics_instrumental: "Instrumental track",
+    lyrics_synced_badge: "SYNCED",
+    lyrics_plain_badge: "PLAIN",
+    lyrics_seek_tip: "Click to jump to this line",
+    sleep_timer_title: "Sleep Timer",
+    sleep_timer_sub: "Gently fades out playback before pausing automatically — works even when hidden to the System Tray.",
+    sleep_end_of_track: "End of track",
+    sleep_cancel: "Cancel timer",
+    sleep_eot_short: "EOT",
+    keep_pitch_title: "Lock Pitch (Time-Stretch)",
+    keep_pitch_sub: "Preserves original vocals & musical key when changing speed. Turn off for tape-style Nightcore / Slowed pitch shift.",
+    speed_normal_chip: "Normal 1.0×",
+    speed_nightcore_chip: "Nightcore 1.25×",
+    speed_slowed_chip: "Slowed 0.85×",
+    dsp_transitions_title: "Loudness & Track Transitions",
+    dsp_transitions_sub: "Real-time peak-limited loudness levelling, sample-accurate gapless playback, and smooth equal-power crossfade.",
+    normalize_vol_title: "Normalize Volume",
+    normalize_vol_sub: "Balances quiet and loud uploads automatically with an instant-attack anti-clipping limiter.",
+    gapless_title: "Gapless Playback & Pre-Buffer",
+    gapless_sub: "Pre-buffers the upcoming queue track ~15s early so transitions have zero network gap.",
+    eq_custom_placeholder: "Custom preset name...",
+    eq_save_preset_btn: "Save Preset",
+    eq_rename_btn: "Rename",
+    eq_delete_btn: "Delete",
+    eq_save_rename_btn: "Save",
 };
 
 static VIETNAMESE_STRINGS: Strings = Strings {
@@ -706,6 +768,37 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     toast_link_copied: "Đã sao chép liên kết",
     toast_track_link_copied: "Đã sao chép liên kết bài hát",
     toast_syncing_library: "Đang đồng bộ thư viện SoundCloud...",
+
+    // [audio]
+    lyrics_tab: "Lời bài hát",
+    lyrics_loading: "Đang tải lời bài hát đồng bộ từ LRCLib...",
+    lyrics_empty_title: "Chưa có lời bài hát",
+    lyrics_empty_sub: "LRCLib hiện chưa có lời đồng bộ hoặc văn bản cho bài hát này.",
+    lyrics_instrumental: "Bản nhạc không lời",
+    lyrics_synced_badge: "ĐỒNG BỘ",
+    lyrics_plain_badge: "VĂN BẢN",
+    lyrics_seek_tip: "Bấm để tua đến câu này",
+    sleep_timer_title: "Hẹn giờ tắt nhạc",
+    sleep_timer_sub: "Giảm dần âm lượng êm ái trước khi tự động tạm dừng — hoạt động cả khi ẩn xuống khay hệ thống.",
+    sleep_end_of_track: "Hết bài hiện tại",
+    sleep_cancel: "Hủy hẹn giờ",
+    sleep_eot_short: "Hết bài",
+    keep_pitch_title: "Giữ nguyên cao độ (Lock Pitch)",
+    keep_pitch_sub: "Giữ nguyên giọng hát và tông nhạc gốc khi đổi tốc độ. Tắt để đổi cao độ kiểu Nightcore / Slowed.",
+    speed_normal_chip: "Chuẩn 1.0×",
+    speed_nightcore_chip: "Nightcore 1.25×",
+    speed_slowed_chip: "Slowed 0.85×",
+    dsp_transitions_title: "Chuẩn hóa âm lượng & Chuyển bài",
+    dsp_transitions_sub: "Cân bằng âm lượng chống vỡ tiếng thời gian thực, phát nối tiếp không khoảng lặng và chuyển mượt Crossfade.",
+    normalize_vol_title: "Chuẩn hóa âm lượng",
+    normalize_vol_sub: "Tự động cân bằng bài nhỏ và bài lớn kèm bộ giới hạn chống méo tiếng tức thì.",
+    gapless_title: "Phát liền mạch (Gapless) & Đệm trước",
+    gapless_sub: "Tải đệm trước bài tiếp theo ~15 giây để chuyển bài tức thì không độ trễ mạng.",
+    eq_custom_placeholder: "Tên cấu hình EQ mới...",
+    eq_save_preset_btn: "Lưu EQ",
+    eq_rename_btn: "Đổi tên",
+    eq_delete_btn: "Xóa",
+    eq_save_rename_btn: "Lưu",
 };
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -862,6 +955,51 @@ pub fn cleared_cache_toast(lang: Language, count: usize) -> String {
     }
 }
 
+// [audio]
+pub fn crossfade_label(lang: Language, secs: f32) -> String {
+    if secs < 0.05 {
+        match lang {
+            Language::English => "Crossfade: 0.0 s (Sample-Accurate Gapless)".to_string(),
+            Language::Vietnamese => "Crossfade: 0.0 giây (Phát liền mạch Gapless)".to_string(),
+        }
+    } else {
+        match lang {
+            Language::English => format!("Crossfade: {secs:.1} s"),
+            Language::Vietnamese => format!("Crossfade: {secs:.1} giây"),
+        }
+    }
+}
+
+pub fn sleep_preset_min_label(lang: Language, mins: u32) -> String {
+    match lang {
+        Language::English => format!("{mins}m"),
+        Language::Vietnamese => format!("{mins}p"),
+    }
+}
+
+pub fn sleep_countdown_short(lang: Language, remaining_secs: Option<f64>, end_of_track: bool) -> String {
+    if let Some(rem) = remaining_secs.filter(|r| r.is_finite()) {
+        let total = rem.ceil().max(0.0) as u64;
+        let mins = total / 60;
+        let secs = total % 60;
+        format!("{mins}:{secs:02}")
+    } else if end_of_track {
+        tr(lang).sleep_eot_short.to_string()
+    } else {
+        "--:--".to_string()
+    }
+}
+
+pub fn sleep_status_banner(lang: Language, remaining_secs: Option<f64>, end_of_track: bool) -> String {
+    let cd = sleep_countdown_short(lang, remaining_secs, end_of_track);
+    match (lang, end_of_track && remaining_secs.is_none()) {
+        (Language::English, true) => "Active · Pauses at end of current track".to_string(),
+        (Language::Vietnamese, true) => "Đang bật · Tạm dừng khi hết bài hiện tại".to_string(),
+        (Language::English, false) => format!("Active · Pauses in {cd}"),
+        (Language::Vietnamese, false) => format!("Đang bật · Tạm dừng sau {cd}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +1028,10 @@ mod tests {
             "Tăng Bass"
         );
         assert!(signed_in_oauth_toast(Language::Vietnamese, "Minh", true).contains("motlysuana.org"));
+        assert!(crossfade_label(Language::English, 0.0).contains("Gapless"));
+        assert!(crossfade_label(Language::Vietnamese, 4.0).contains("4.0"));
+        assert_eq!(sleep_preset_min_label(Language::English, 15), "15m");
+        assert_eq!(sleep_preset_min_label(Language::Vietnamese, 15), "15p");
+        assert_eq!(sleep_countdown_short(Language::English, Some(90.0), false), "1:30");
     }
 }

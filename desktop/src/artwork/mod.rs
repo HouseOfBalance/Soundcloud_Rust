@@ -12,7 +12,7 @@ use crate::api::catalog::compact_artwork_url;
 
 pub const ARTWORK_LRU_CAPACITY: usize = 28;
 const THUMB_SIZE_PX: u32 = 96;
-const HERO_SIZE_PX: u32 = 320;
+pub const HERO_SIZE_PX: u32 = 500;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_FAILED_CACHE: usize = 96;
 const MAX_PALETTE_CACHE: usize = 160;
@@ -45,7 +45,7 @@ struct LoadedArtwork {
 }
 
 /// Asynchronous cover-art loader backed by a strict 28-entry LRU texture cache
-/// (`96×96` RGBA ≈ 1.03 MB total) plus at most 1 active `320×320` hero texture (≈ 0.40 MB)
+/// (`96×96` RGBA ≈ 1.03 MB total) plus at most 1 active `500×500` HD hero texture (≈ 0.95 MB)
 /// and tiny `ArtworkPalette` structs (12 bytes/track) for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, TextureHandle>,
@@ -100,18 +100,26 @@ impl ArtworkCache {
     pub fn drain_ready(&mut self, ctx: &Context) {
         while let Ok(item) = self.rx.try_recv() {
             if item.is_hero {
-                if self.hero_inflight.as_deref() == Some(item.url.as_str()) {
+                let still_wanted = self.hero_inflight.as_deref() == Some(item.url.as_str());
+                if still_wanted {
                     self.hero_inflight = None;
                 }
                 if let Some(color_img) = item.image {
-                    let handle = ctx.load_texture(
-                        format!("hero:{}", item.url),
-                        color_img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.hero = Some((item.url.clone(), handle));
+                    self.record_color_meta(&item.url, item.accent, item.palette);
+                    if still_wanted {
+                        let handle = ctx.load_texture(
+                            format!("hero:{}", item.url),
+                            color_img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.hero = Some((item.url, handle));
+                    }
+                } else {
+                    if self.failed.len() >= MAX_FAILED_CACHE {
+                        self.failed.clear();
+                    }
+                    self.failed.insert(item.url);
                 }
-                self.record_color_meta(&item.url, item.accent, item.palette);
                 continue;
             }
 
@@ -165,9 +173,35 @@ impl ArtworkCache {
         None
     }
 
-    /// Returns a crisp `320×320` texture for the active Now Playing track (replacing any previous hero).
+    /// Evicts any cached HD (`-t500x500`) hero texture that does not belong to `active_raw_url`,
+    /// guaranteeing at most 1 HD texture lives in RAM/VRAM (and 0 when idle).
+    pub fn sync_active_hero(&mut self, active_raw_url: Option<&str>) {
+        let wanted = active_raw_url
+            .map(hero_artwork_url)
+            .filter(|u| !u.is_empty());
+        if self
+            .hero
+            .as_ref()
+            .is_some_and(|(u, _)| Some(u.as_str()) != wanted.as_deref())
+        {
+            self.hero = None;
+        }
+        if wanted.is_none() {
+            self.hero_inflight = None;
+        }
+    }
+
+    /// Returns a crisp `500×500` HD texture for the active Now Playing track (evicting any
+    /// previous track's HD texture immediately), falling back to the `200px` thumbnail while
+    /// loading or on HTTP 404.
     pub fn get_or_request_hero(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
         let hero_url = hero_artwork_url(raw_url);
+        if hero_url.is_empty() {
+            return None;
+        }
+        if self.hero.as_ref().is_some_and(|(u, _)| u != &hero_url) {
+            self.hero = None;
+        }
         if self.hero.as_ref().is_some_and(|(u, _)| u == &hero_url) {
             return self.hero.as_ref().map(|(_, h)| h);
         }
@@ -295,11 +329,32 @@ impl ArtworkCache {
     }
 }
 
-fn hero_artwork_url(raw: &str) -> String {
+/// Rewrites SoundCloud thumbnail URLs (`-t200x200`, `-large`, etc.) to `-t500x500` for the
+/// single active Now Playing hero texture.
+pub fn hero_artwork_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    for pat in ["-large.", "-t200x200.", "-t300x300.", "-badge.", "-small.", "-tiny."] {
-        if trimmed.contains(pat) {
-            return trimmed.replace(pat, "-t500x500.");
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    for pat in [
+        "-t200x200.",
+        "-large.",
+        "-t300x300.",
+        "-crop.",
+        "-original.",
+        "-t120x120.",
+        "-t67x67.",
+        "-badge.",
+        "-small.",
+        "-tiny.",
+        "-t50x50.",
+    ] {
+        if let Some(pos) = trimmed.find(pat) {
+            let mut out = String::with_capacity(trimmed.len() + 8);
+            out.push_str(&trimmed[..pos]);
+            out.push_str("-t500x500.");
+            out.push_str(&trimmed[pos + pat.len()..]);
+            return out;
         }
     }
     trimmed.to_string()
@@ -307,10 +362,18 @@ fn hero_artwork_url(raw: &str) -> String {
 
 #[cfg(test)]
 pub fn decode_and_resize_rgba(bytes: &[u8]) -> Option<ColorImage> {
+    decode_and_resize_to(bytes, THUMB_SIZE_PX)
+}
+
+#[cfg(test)]
+pub fn decode_and_resize_to(bytes: &[u8], size_px: u32) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
-    let resized = img
-        .resize_to_fill(THUMB_SIZE_PX, THUMB_SIZE_PX, FilterType::Triangle)
-        .to_rgba8();
+    let resized = if img.width() == size_px && img.height() == size_px {
+        img.to_rgba8()
+    } else {
+        img.resize_to_fill(size_px, size_px, FilterType::Triangle)
+            .to_rgba8()
+    };
     let size = [resized.width() as usize, resized.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, resized.as_raw()))
 }
@@ -574,5 +637,84 @@ mod tests {
         assert_eq!(cache.len(), ARTWORK_LRU_CAPACITY);
         assert!(cache.get("url-0").is_none());
         assert!(cache.get("url-63").is_some());
+    }
+
+    #[test]
+    fn hero_artwork_url_upgrades_200px_and_soundcoud_sizes_to_500px() {
+        assert_eq!(
+            hero_artwork_url("https://i1.sndcdn.com/artworks-abc-t200x200.jpg"),
+            "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
+        );
+        assert_eq!(
+            hero_artwork_url("https://i1.sndcdn.com/artworks-abc-large.png?v=1"),
+            "https://i1.sndcdn.com/artworks-abc-t500x500.png?v=1"
+        );
+        assert_eq!(
+            hero_artwork_url("https://i1.sndcdn.com/artworks-abc-t500x500.jpg"),
+            "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
+        );
+        assert_eq!(hero_artwork_url("   "), "");
+    }
+
+    #[test]
+    fn hero_decode_preserves_500x500_hd_resolution_and_evicts_previous_hero() {
+        let src: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(500, 500, Rgba([24, 160, 240, 255]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+
+        let hd = decode_and_resize_to(encoded.get_ref(), HERO_SIZE_PX).expect("must decode 500x500");
+        assert_eq!(hd.size, [500, 500]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = ArtworkCache::new(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let url_a = "https://i1.sndcdn.com/artworks-trackA-t200x200.jpg";
+        let url_b = "https://i1.sndcdn.com/artworks-trackB-t200x200.jpg";
+        let hero_a = hero_artwork_url(url_a);
+        let hero_b = hero_artwork_url(url_b);
+
+        // Simulate hero A loaded
+        cache.hero_inflight = Some(hero_a.clone());
+        cache
+            .tx
+            .send(LoadedArtwork {
+                url: hero_a.clone(),
+                is_hero: true,
+                image: Some(hd.clone()),
+                accent: None,
+                palette: None,
+            })
+            .unwrap();
+        cache.drain_ready(&ctx);
+        assert_eq!(cache.hero.as_ref().map(|(u, _)| u.as_str()), Some(hero_a.as_str()));
+
+        // Switching active track to B immediately evicts A's HD texture (at most 1 HD texture in RAM)
+        cache.sync_active_hero(Some(url_b));
+        assert!(cache.hero.is_none());
+
+        // Simulate 404 on hero B -> recorded in `failed` so it never loops infinitely
+        cache.hero_inflight = Some(hero_b.clone());
+        cache
+            .tx
+            .send(LoadedArtwork {
+                url: hero_b.clone(),
+                is_hero: true,
+                image: None,
+                accent: None,
+                palette: None,
+            })
+            .unwrap();
+        cache.drain_ready(&ctx);
+        assert!(cache.failed.contains(&hero_b));
+        assert!(cache.hero.is_none());
     }
 }

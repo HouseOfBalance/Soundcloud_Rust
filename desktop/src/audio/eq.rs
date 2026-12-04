@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use rodio::source::SeekError;
 use rodio::Source;
+use serde::{Deserialize, Serialize};
+
+use crate::audio::dsp::DspParams;
 
 /// Octave-spaced center frequencies in Hz.
 pub const BANDS: [f32; 10] = [
@@ -48,6 +51,92 @@ pub fn preset_name(gains: &Gains) -> Option<&'static str> {
                 .all(|(a, b)| (a - b).abs() < 0.05)
         })
         .map(|(n, _)| *n)
+}
+
+/// Maximum number of user-defined EQ presets kept in `config.json`.
+pub const MAX_CUSTOM_PRESETS: usize = 24;
+/// Maximum preset name length (characters).
+pub const MAX_PRESET_NAME_CHARS: usize = 32;
+
+/// A user-saved named 10-band EQ curve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomEqPreset {
+    pub name: String,
+    pub gains: Gains,
+}
+
+fn gains_match(a: &Gains, b: &Gains) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.05)
+}
+
+fn clean_gains(gains: &Gains) -> Gains {
+    std::array::from_fn(|i| {
+        let g = gains[i];
+        if g.is_finite() {
+            g.clamp(-MAX_DB, MAX_DB)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Trims, collapses whitespace and length-limits a preset name. `None` if empty.
+pub fn sanitize_preset_name(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = collapsed.chars().take(MAX_PRESET_NAME_CHARS).collect();
+    let name = name.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn find_custom_by_name(list: &[CustomEqPreset], name: &str) -> Option<usize> {
+    list.iter().position(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+/// Saves `gains` under `name`, overwriting an existing custom preset with the same name.
+/// Returns the preset index, or `None` for an empty name / full list.
+pub fn save_custom_preset(list: &mut Vec<CustomEqPreset>, name: &str, gains: &Gains) -> Option<usize> {
+    let name = sanitize_preset_name(name)?;
+    let gains = clean_gains(gains);
+    if let Some(idx) = find_custom_by_name(list, &name) {
+        list[idx].gains = gains;
+        list[idx].name = name;
+        return Some(idx);
+    }
+    if list.len() >= MAX_CUSTOM_PRESETS {
+        return None;
+    }
+    list.push(CustomEqPreset { name, gains });
+    Some(list.len() - 1)
+}
+
+/// Renames preset `idx`; rejects empty names and names already used by another custom preset.
+pub fn rename_custom_preset(list: &mut [CustomEqPreset], idx: usize, new_name: &str) -> bool {
+    let Some(name) = sanitize_preset_name(new_name) else {
+        return false;
+    };
+    if idx >= list.len() {
+        return false;
+    }
+    if find_custom_by_name(list, &name).is_some_and(|other| other != idx) {
+        return false;
+    }
+    list[idx].name = name;
+    true
+}
+
+/// Deletes preset `idx`. Returns `false` when out of range.
+pub fn delete_custom_preset(list: &mut Vec<CustomEqPreset>, idx: usize) -> bool {
+    if idx < list.len() {
+        list.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+/// Index of the first custom preset whose curve matches `gains`.
+pub fn custom_preset_match(list: &[CustomEqPreset], gains: &Gains) -> Option<usize> {
+    list.iter().position(|p| gains_match(&p.gains, gains))
 }
 
 const Q: f64 = 1.15;
@@ -144,11 +233,15 @@ fn headroom_db(gains: &Gains, rate: f64) -> f32 {
 }
 
 /// Lock-free atomic EQ parameters shared between UI and audio decoding threads.
+///
+/// Also carries the shared [`DspParams`] (time-stretch, normalizer, transitions, sleep fade) so
+/// every existing player build path receives the full DSP chain without signature changes.
 pub struct EqParams {
     enabled: AtomicBool,
     no_clip: AtomicBool,
     gains: [AtomicU32; 10],
     version: AtomicU32,
+    dsp: Arc<DspParams>,
 }
 
 impl Default for EqParams {
@@ -158,11 +251,17 @@ impl Default for EqParams {
             no_clip: AtomicBool::new(true),
             gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
             version: AtomicU32::new(0),
+            dsp: Arc::new(DspParams::default()),
         }
     }
 }
 
 impl EqParams {
+    /// Shared DSP chain parameters (keep-pitch tempo, normalizer, transitions, master fade).
+    pub fn dsp(&self) -> &Arc<DspParams> {
+        &self.dsp
+    }
+
     pub fn set(&self, enabled: bool, gains: &Gains, no_clip: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
         self.no_clip.store(no_clip, Ordering::Relaxed);
@@ -480,5 +579,54 @@ mod tests {
         let mut bypassed = EqFilter::new(flat_params, 48_000, 2);
         assert_eq!(bypassed.process(f32::NAN, 0), 0.0);
         assert_eq!(bypassed.process(f32::INFINITY, 1), 0.0);
+    }
+
+    #[test]
+    fn custom_presets_save_overwrite_rename_delete_and_match() {
+        let mut list = Vec::new();
+        let curve = [3.0, 2.0, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 99.0];
+        assert_eq!(save_custom_preset(&mut list, "   ", &curve), None);
+        let idx = save_custom_preset(&mut list, "  My   Night  Mix ", &curve).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(list[0].name, "My Night Mix");
+        assert_eq!(list[0].gains[9], MAX_DB, "gains must be clamped");
+
+        // Same name (case-insensitive) overwrites instead of duplicating.
+        let flat = [0.0; 10];
+        assert_eq!(save_custom_preset(&mut list, "my night mix", &flat), Some(0));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].gains, flat);
+
+        assert_eq!(save_custom_preset(&mut list, "Gym", &PRESETS[1].1), Some(1));
+        assert_eq!(custom_preset_match(&list, &PRESETS[1].1), Some(1));
+        assert!(!rename_custom_preset(&mut list, 1, "MY NIGHT MIX"), "duplicate rejected");
+        assert!(!rename_custom_preset(&mut list, 1, "  "));
+        assert!(!rename_custom_preset(&mut list, 7, "Out of range"));
+        assert!(rename_custom_preset(&mut list, 1, "Workout"));
+        assert_eq!(list[1].name, "Workout");
+
+        let long = "x".repeat(80);
+        assert_eq!(sanitize_preset_name(&long).unwrap().chars().count(), MAX_PRESET_NAME_CHARS);
+
+        assert!(delete_custom_preset(&mut list, 0));
+        assert!(!delete_custom_preset(&mut list, 5));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Workout");
+
+        for i in 0..MAX_CUSTOM_PRESETS + 3 {
+            let _ = save_custom_preset(&mut list, &format!("P{i}"), &flat);
+        }
+        assert_eq!(list.len(), MAX_CUSTOM_PRESETS);
+    }
+
+    #[test]
+    fn custom_preset_serde_roundtrip() {
+        let p = CustomEqPreset {
+            name: "Bassy".to_string(),
+            gains: PRESETS[1].1,
+        };
+        let json = serde_json::to_string(&[p.clone()]).unwrap();
+        let back: Vec<CustomEqPreset> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, [p]);
     }
 }

@@ -288,4 +288,21 @@ pub enum AppEvent {
         error: String,
     },
     AudioEnded,
+    // [audio]
+    LyricsLoaded {
+        track_id: u64,
+        payload: crate::api::lyrics::LyricsPayload,
+    },
+    LyricsFailed {
+        track_id: u64,
+        error: String,
+    },
+}
+
+// [audio] Right-column view switcher inside Now Playing (`Up Next | Lyrics`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowPlayingPane {
+    #[default]
+    UpNext,
+    Lyrics,
 }

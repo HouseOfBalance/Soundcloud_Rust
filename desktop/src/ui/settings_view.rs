@@ -10,17 +10,23 @@ use egui::{
     Stroke, StrokeKind, Ui,
 };
 
-use crate::audio::eq::{preset_name, response_db, BANDS, BAND_LABELS, MAX_DB, PRESETS};
+use crate::audio::dsp::MAX_CROSSFADE_SECS;
+use crate::audio::eq::{
+    custom_preset_match, delete_custom_preset, preset_name, rename_custom_preset, response_db,
+    save_custom_preset, BANDS, BAND_LABELS, MAX_DB, MAX_PRESET_NAME_CHARS, PRESETS,
+};
+use crate::audio::{SleepMode, SleepStatus, SLEEP_PRESETS_MIN};
 use crate::config::{AccentMode, AppConfig, BackdropStyle};
 use crate::i18n::{
-    brightness_label, cache_folder_label, cache_used_label, eq_preset_label, playback_speed_label,
-    tr, Language,
+    brightness_label, cache_folder_label, cache_used_label, crossfade_label, eq_preset_label,
+    playback_speed_label, sleep_preset_min_label, sleep_status_banner, tr, Language,
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::ui::icons::{paint_brand_mark, paint_lucide, LUCIDE_REFRESH, LUCIDE_SPEAKER};
 use crate::ui::login_view::{render_account_login_card, LoginViewProps};
 use crate::ui::theme::{
-    bold, glass, regular, semibold, with_alpha, ACCENT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bold, glass, regular, semibold, with_alpha, ACCENT, GREEN_GO, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::ui::widgets::{chip_toggle, paint_liquid_glass_card, pill_button, toggle_switch};
 
@@ -44,6 +50,8 @@ pub struct SettingsViewProps<'a> {
     pub crash_log_path: &'a str,
     pub accent: Color32,
     pub time: f64,
+    // [audio]
+    pub sleep_status: Option<SleepStatus>,
 }
 
 #[derive(Default)]
@@ -66,6 +74,9 @@ pub struct SettingsAction {
     pub open_external_url: Option<String>,
     pub copy_text: Option<String>,
     pub view_my_profile: Option<u64>,
+    // [audio]
+    pub dsp_changed: bool,
+    pub set_sleep_timer: Option<Option<SleepMode>>,
 }
 
 pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> SettingsAction {
@@ -133,9 +144,14 @@ pub fn render_settings_view(ui: &mut Ui, props: SettingsViewProps<'_>) -> Settin
             ui.set_max_width(max_w);
 
             match *props.active_tab {
-                SettingsTab::Audio => {
-                    render_audio_tab(ui, &mut action, props.config, props.output_devices, props.accent)
-                }
+                SettingsTab::Audio => render_audio_tab(
+                    ui,
+                    &mut action,
+                    props.config,
+                    props.output_devices,
+                    props.sleep_status,
+                    props.accent,
+                ),
                 SettingsTab::Equalizer => {
                     render_equalizer_tab(ui, &mut action, props.config, props.accent)
                 }
@@ -212,11 +228,106 @@ fn section_card(ui: &mut Ui, title: &str, subtitle: &str, add_contents: impl FnO
     ui.add_space(14.0);
 }
 
+fn render_speed_and_pitch_controls(
+    ui: &mut Ui,
+    action: &mut SettingsAction,
+    config: &mut AppConfig,
+    id_prefix: &'static str,
+    accent: Color32,
+) {
+    let lang = config.language;
+    let s = tr(lang);
+
+    ui.label(
+        egui::RichText::new(playback_speed_label(lang, config.playback_speed))
+            .font(semibold(13.5))
+            .color(TEXT_PRIMARY),
+    );
+    ui.add_space(6.0);
+
+    // Quick style & rate chips: Slowed 0.85x (pitch down), Normal 1.0x, Nightcore 1.25x (pitch up), 1.50x, 2.00x
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let is_slowed = (config.playback_speed - 0.85).abs() < 0.01 && !config.keep_pitch;
+        if chip_toggle(ui, s.speed_slowed_chip, is_slowed, accent).clicked() {
+            config.playback_speed = 0.85;
+            config.keep_pitch = false;
+            action.speed_changed = Some(0.85);
+            action.dsp_changed = true;
+            action.config_changed = true;
+        }
+        let is_normal = (config.playback_speed - 1.0).abs() < 0.01;
+        if chip_toggle(ui, s.speed_normal_chip, is_normal, accent).clicked() {
+            config.playback_speed = 1.0;
+            action.speed_changed = Some(1.0);
+            action.config_changed = true;
+        }
+        let is_nightcore = (config.playback_speed - 1.25).abs() < 0.01 && !config.keep_pitch;
+        if chip_toggle(ui, s.speed_nightcore_chip, is_nightcore, accent).clicked() {
+            config.playback_speed = 1.25;
+            config.keep_pitch = false;
+            action.speed_changed = Some(1.25);
+            action.dsp_changed = true;
+            action.config_changed = true;
+        }
+        for &preset in &[0.75f32, 1.5, 2.0] {
+            let active = (config.playback_speed - preset).abs() < 0.01;
+            if chip_toggle(ui, &format!("{preset:.2}×"), active, accent).clicked() {
+                config.playback_speed = preset;
+                action.speed_changed = Some(preset);
+                action.config_changed = true;
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    let mut spd = config.playback_speed;
+    ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
+    let slider = ui.add(
+        egui::Slider::new(&mut spd, 0.5..=2.0)
+            .step_by(0.05)
+            .show_value(false),
+    );
+    if slider.changed() {
+        config.playback_speed = spd;
+        action.speed_changed = Some(spd);
+    }
+    if slider.drag_stopped() {
+        action.config_changed = true;
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(s.keep_pitch_title)
+                    .font(semibold(13.5))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(s.keep_pitch_sub)
+                        .font(regular(12.0))
+                        .color(TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, (id_prefix, "keep_pitch"), &mut config.keep_pitch, accent) {
+                action.dsp_changed = true;
+                action.config_changed = true;
+            }
+        });
+    });
+}
+
 fn render_audio_tab(
     ui: &mut Ui,
     action: &mut SettingsAction,
     config: &mut AppConfig,
     output_devices: &[String],
+    sleep_status: Option<SleepStatus>,
     accent: Color32,
 ) {
     let lang = config.language;
@@ -284,7 +395,7 @@ fn render_audio_tab(
         },
     );
 
-    // ── Streaming Quality & Playback Speed ───────────────────────────────────
+    // ── Streaming Quality, Playback Speed & Pitch ────────────────────────────
     section_card(
         ui,
         s.stream_quality_title,
@@ -311,38 +422,161 @@ fn render_audio_tab(
             });
 
             ui.add_space(14.0);
+            render_speed_and_pitch_controls(ui, action, config, "audio_tab", accent);
+        },
+    );
+
+    // ── Loudness Normalization, Gapless & Crossfade ──────────────────────────
+    section_card(
+        ui,
+        s.dsp_transitions_title,
+        s.dsp_transitions_sub,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.normalize_vol_title)
+                            .font(semibold(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.normalize_vol_sub)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, "norm_vol", &mut config.normalize_volume, accent) {
+                        action.dsp_changed = true;
+                        action.config_changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.gapless_title)
+                            .font(semibold(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.gapless_sub)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, "gapless_sw", &mut config.gapless, accent) {
+                        if !config.gapless {
+                            config.crossfade_secs = 0.0;
+                        }
+                        action.dsp_changed = true;
+                        action.config_changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(playback_speed_label(lang, config.playback_speed))
-                        .font(semibold(13.5))
+                    egui::RichText::new(crossfade_label(lang, config.crossfade_secs))
+                        .font(semibold(13.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for &preset in &[2.0f32, 1.5, 1.25, 1.0, 0.75] {
-                        let active = (config.playback_speed - preset).abs() < 0.01;
-                        if chip_toggle(ui, &format!("{preset:.2}×"), active, accent).clicked() {
-                            config.playback_speed = preset;
-                            action.speed_changed = Some(preset);
+                    for &preset_s in &[8.0f32, 5.0, 3.0, 0.0] {
+                        let sel = (config.crossfade_secs - preset_s).abs() < 0.1;
+                        let lbl = if preset_s == 0.0 {
+                            "0s".to_string()
+                        } else {
+                            format!("{preset_s:.0}s")
+                        };
+                        if chip_toggle(ui, &lbl, sel, accent).clicked() {
+                            config.crossfade_secs = preset_s;
+                            if preset_s > 0.0 {
+                                config.gapless = true;
+                            }
+                            action.dsp_changed = true;
                             action.config_changed = true;
                         }
                     }
                 });
             });
             ui.add_space(6.0);
-            let mut spd = config.playback_speed;
+            let mut xf = config.crossfade_secs;
             ui.style_mut().spacing.slider_width = (ui.available_width() - 8.0).max(160.0);
-            let slider = ui.add(
-                egui::Slider::new(&mut spd, 0.5..=2.0)
-                    .step_by(0.05)
+            let xf_slider = ui.add(
+                egui::Slider::new(&mut xf, 0.0..=MAX_CROSSFADE_SECS)
+                    .step_by(0.5)
                     .show_value(false),
             );
-            if slider.changed() {
-                config.playback_speed = spd;
-                action.speed_changed = Some(spd);
+            if xf_slider.changed() {
+                config.crossfade_secs = xf;
+                if xf > 0.0 {
+                    config.gapless = true;
+                }
+                action.dsp_changed = true;
             }
-            if slider.drag_stopped() {
+            if xf_slider.drag_stopped() || xf_slider.clicked() {
                 action.config_changed = true;
             }
+        },
+    );
+
+    // ── Sleep Timer ──────────────────────────────────────────────────────────
+    section_card(
+        ui,
+        s.sleep_timer_title,
+        s.sleep_timer_sub,
+        |ui| {
+            if let Some(st) = sleep_status {
+                let banner = sleep_status_banner(
+                    lang,
+                    st.remaining_secs,
+                    st.mode == SleepMode::EndOfTrack,
+                );
+                ui.label(
+                    egui::RichText::new(banner)
+                        .font(semibold(13.0))
+                        .color(GREEN_GO),
+                );
+                ui.add_space(8.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for mins in SLEEP_PRESETS_MIN {
+                    let active = sleep_status.is_some_and(|st| st.mode == SleepMode::Minutes(mins));
+                    let lbl = sleep_preset_min_label(lang, mins);
+                    if chip_toggle(ui, &lbl, active, accent).clicked() {
+                        action.set_sleep_timer = Some(if active {
+                            None
+                        } else {
+                            Some(SleepMode::Minutes(mins))
+                        });
+                    }
+                }
+                let eot_active = sleep_status.is_some_and(|st| st.mode == SleepMode::EndOfTrack);
+                if chip_toggle(ui, s.sleep_end_of_track, eot_active, accent).clicked() {
+                    action.set_sleep_timer = Some(if eot_active {
+                        None
+                    } else {
+                        Some(SleepMode::EndOfTrack)
+                    });
+                }
+                if sleep_status.is_some()
+                    && pill_button(ui, s.sleep_cancel, false, accent).clicked()
+                {
+                    action.set_sleep_timer = Some(None);
+                }
+            });
         },
     );
 }
@@ -385,22 +619,134 @@ fn render_equalizer_tab(
             });
 
             ui.add_space(12.0);
-            // Preset chips
+            // Built-in + Custom Preset chips
             let cur_preset = preset_name(&config.eq_gains);
+            let matched_custom = custom_preset_match(&config.eq_custom_presets, &config.eq_gains);
+            let new_name_id = Id::new("motly_eq_new_preset_name");
+            let rename_idx_id = Id::new("motly_eq_rename_idx");
+            let rename_buf_id = Id::new("motly_eq_rename_buf");
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for (name, preset_gains) in PRESETS {
-                    let selected = cur_preset == Some(name);
+                    let selected = cur_preset == Some(name) && matched_custom.is_none();
                     if chip_toggle(ui, eq_preset_label(lang, name), selected, accent).clicked() {
                         config.eq_gains = preset_gains;
                         if name != "Flat" {
                             config.eq_enabled = true;
                         }
+                        ui.ctx().data_mut(|d| d.remove::<usize>(rename_idx_id));
+                        action.eq_changed = true;
+                        action.config_changed = true;
+                    }
+                }
+                for i in 0..config.eq_custom_presets.len() {
+                    let selected = matched_custom == Some(i);
+                    let label = config.eq_custom_presets[i].name.clone();
+                    if chip_toggle(ui, &label, selected, accent).clicked() {
+                        let g = config.eq_custom_presets[i].gains;
+                        config.eq_gains = g;
+                        if g.iter().any(|v| v.abs() > 0.05) {
+                            config.eq_enabled = true;
+                        }
+                        ui.ctx().data_mut(|d| d.remove::<usize>(rename_idx_id));
                         action.eq_changed = true;
                         action.config_changed = true;
                     }
                 }
             });
+
+            // Save / Rename / Delete custom preset bar
+            ui.add_space(10.0);
+            let renaming_idx = ui
+                .ctx()
+                .data(|d| d.get_temp::<usize>(rename_idx_id))
+                .filter(|&idx| idx < config.eq_custom_presets.len());
+
+            if let Some(r_idx) = renaming_idx {
+                let mut rbuf = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(rename_buf_id))
+                    .unwrap_or_else(|| config.eq_custom_presets[r_idx].name.clone());
+                ui.horizontal(|ui| {
+                    let edit_w = (ui.available_width() - 180.0).clamp(140.0, 260.0);
+                    let edit = ui.add_sized(
+                        vec2(edit_w, 30.0),
+                        egui::TextEdit::singleline(&mut rbuf)
+                            .font(regular(13.0))
+                            .hint_text(s.eq_custom_placeholder),
+                    );
+                    if rbuf.chars().count() > MAX_PRESET_NAME_CHARS {
+                        rbuf = rbuf.chars().take(MAX_PRESET_NAME_CHARS).collect();
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let save_clicked = pill_button(ui, s.eq_save_rename_btn, true, accent).clicked();
+                    let cancel_clicked = pill_button(ui, s.cancel_btn, false, accent).clicked();
+
+                    if (enter || save_clicked)
+                        && rename_custom_preset(&mut config.eq_custom_presets, r_idx, &rbuf)
+                    {
+                        action.config_changed = true;
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<usize>(rename_idx_id);
+                            d.remove::<String>(rename_buf_id);
+                        });
+                    } else if cancel_clicked {
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<usize>(rename_idx_id);
+                            d.remove::<String>(rename_buf_id);
+                        });
+                    } else {
+                        ui.ctx().data_mut(|d| d.insert_temp(rename_buf_id, rbuf));
+                    }
+                });
+            } else {
+                let mut new_name = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(new_name_id))
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    let edit_w = 210.0f32.min((ui.available_width() - 130.0).max(120.0));
+                    let edit = ui.add_sized(
+                        vec2(edit_w, 30.0),
+                        egui::TextEdit::singleline(&mut new_name)
+                            .font(regular(13.0))
+                            .hint_text(s.eq_custom_placeholder),
+                    );
+                    if new_name.chars().count() > MAX_PRESET_NAME_CHARS {
+                        new_name = new_name.chars().take(MAX_PRESET_NAME_CHARS).collect();
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let save_clicked = pill_button(ui, s.eq_save_preset_btn, false, accent).clicked();
+                    if (enter || save_clicked)
+                        && save_custom_preset(
+                            &mut config.eq_custom_presets,
+                            &new_name,
+                            &config.eq_gains,
+                        )
+                        .is_some()
+                    {
+                        new_name.clear();
+                        action.config_changed = true;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(new_name_id, new_name));
+
+                    if let Some(c_idx) = matched_custom {
+                        if pill_button(ui, s.eq_rename_btn, false, accent).clicked() {
+                            let cur = config.eq_custom_presets[c_idx].name.clone();
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(rename_idx_id, c_idx);
+                                d.insert_temp(rename_buf_id, cur);
+                            });
+                        }
+                        if pill_button(ui, s.eq_delete_btn, false, accent).clicked()
+                            && delete_custom_preset(&mut config.eq_custom_presets, c_idx)
+                        {
+                            action.config_changed = true;
+                        }
+                    }
+                });
+            }
 
             ui.add_space(14.0);
             // Live Frequency Response Curve Canvas
@@ -540,6 +886,11 @@ fn render_equalizer_tab(
             }
         },
     );
+
+    // Quick Playback Speed & Pitch Lock card right below EQ (accessible from player-bar EQ/Speed button)
+    section_card(ui, s.stream_quality_title, "", |ui| {
+        render_speed_and_pitch_controls(ui, action, config, "eq_tab", accent);
+    });
 }
 
 fn render_appearance_tab(

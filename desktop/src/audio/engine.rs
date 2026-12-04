@@ -19,10 +19,21 @@ use crate::audio::cache::{
     get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
     LiveDownload,
 };
-use crate::audio::decode::{create_player_from_reader, is_ogg_opus};
+use crate::audio::decode::{
+    build_cached_source, create_player_from_reader_with_format, is_ogg_opus,
+};
 use crate::audio::eq::{EqParams, Gains};
 use crate::audio::headless::BgAction;
 use crate::models::{AppEvent, StreamQuality};
+// [audio] gapless / crossfade / sleep timer / DSP settings
+use crate::audio::dsp::crossfade_gain;
+use crate::audio::gapless::{
+    near_transition, plan_transition, NextProvider, NextState, NextTrackHint, PreparedNext,
+    TransitionStep, AUTO_ADVANCE_TTL_SECS, CROSSFADE_TICK_MS, FORMAT_SWITCH_FADE_SECS,
+    NEAR_END_TICK_MS,
+};
+use crate::audio::sleep_timer::{SleepAction, SleepMode, SleepStatus, SleepTimer, SLEEP_FADE_SECS};
+use crate::config::AppConfig;
 
 const STREAM_START_BYTES: u64 = 128 * 1024;
 const STREAM_SEEK_START_BYTES: u64 = 72 * 1024;
@@ -68,6 +79,28 @@ struct ActiveSource {
     cache_limit_mb: u64,
     client: Option<SoundCloudClient>,
     live: Option<Arc<LiveDownload>>,
+}
+
+// [audio]
+struct CrossfadeRamp {
+    outgoing: Player,
+    started_at: Instant,
+    duration_secs: f64,
+}
+
+struct AutoAdvanced {
+    track_id: u64,
+    generation: u64,
+    quality: StreamQuality,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct TransitionState {
+    next: NextState,
+    active_format: Option<(u16, u32)>,
+    crossfade: Option<CrossfadeRamp>,
+    auto_advanced: Option<AutoAdvanced>,
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -146,6 +179,11 @@ pub struct AudioEngine {
     event_tx: CbSender<AppEvent>,
     repaint_notify: Arc<dyn Fn() + Send + Sync>,
     pub cache: AudioCache,
+    // [audio] gapless / crossfade transitions & sleep timer
+    transition: Arc<Mutex<TransitionState>>,
+    next_provider: Arc<Mutex<Option<NextProvider>>>,
+    sleep: Arc<Mutex<SleepTimer>>,
+    prefetch_seq: Arc<AtomicU64>,
 }
 
 fn now_ms() -> u64 {
@@ -332,6 +370,7 @@ impl AudioEngine {
                 }
             });
 
+        eq_params.dsp().set_speed(initial_speed); // [audio]
         let engine = Self {
             rt,
             player: Arc::new(Mutex::new(None)),
@@ -358,6 +397,11 @@ impl AudioEngine {
             event_tx,
             repaint_notify,
             cache: AudioCache::new(cache_dir),
+            // [audio]
+            transition: Arc::new(Mutex::new(TransitionState::default())),
+            next_provider: Arc::new(Mutex::new(None)),
+            sleep: Arc::new(Mutex::new(SleepTimer::default())),
+            prefetch_seq: Arc::new(AtomicU64::new(0)),
         };
 
         engine.spawn_watcher();
@@ -392,11 +436,13 @@ impl AudioEngine {
                     } else {
                         WATCHER_IDLE_INTERVAL_MS
                     };
+                    let idle_ms = engine.transition_tick_interval(idle_ms); // [audio]
                     std::thread::sleep(Duration::from_millis(idle_ms));
 
                     if engine.device_reconnected.swap(false, Ordering::Acquire) {
                         engine.reload_on_current_device();
                     }
+                    engine.sleep_timer_tick(); // [audio]
 
                     if !engine.has_track.load(Ordering::Relaxed) {
                         last_pos_ms = 0;
@@ -431,6 +477,9 @@ impl AudioEngine {
                     };
 
                     if is_empty {
+                        if engine.advance_on_empty() {
+                            continue; // [audio] pre-buffered next track swapped in
+                        }
                         let suppressed =
                             now_ms() < engine.suppress_ended_until_ms.load(Ordering::Relaxed);
                         if !engine.device_error.load(Ordering::Acquire)
@@ -471,6 +520,7 @@ impl AudioEngine {
                         *lock_unpoisoned(&engine.position_secs) = clamped;
                         clamped
                     };
+                    engine.transition_tick(updated_song_secs, playing); // [audio]
 
                     let pos_ms = (updated_song_secs * 1000.0) as u64;
                     let now = Instant::now();
@@ -532,6 +582,28 @@ impl AudioEngine {
         self.suppress_ended();
         self.abort_active_live();
         self.clear_loading_if(generation);
+        // [audio] clean up any active crossfade and stale/appended next-track state
+        let (stale_next, prev_xf) = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.auto_advanced = None;
+            let stale = match std::mem::take(&mut tr.next) {
+                NextState::Idle => NextState::Idle,
+                NextState::Appended { for_track, next, .. } if for_track == meta.track_id => {
+                    tr.next = NextState::Ready { for_track, next };
+                    NextState::Idle
+                }
+                other if other.for_track() == Some(meta.track_id) => {
+                    tr.next = other;
+                    NextState::Idle
+                }
+                other => other,
+            };
+            (stale, tr.crossfade.take())
+        };
+        Self::abort_next_state(stale_next);
+        if let Some(xf) = prev_xf {
+            xf.outgoing.stop();
+        }
         {
             let mut guard = lock_unpoisoned(&self.player);
             if let Some(old) = guard.take() {
@@ -624,7 +696,7 @@ impl AudioEngine {
             File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
         let mixer = lock_unpoisoned(&self.mixer).clone();
         let vol = *lock_unpoisoned(&self.volume);
-        create_player_from_reader(
+        let (player, dur, seek, fmt) = create_player_from_reader_with_format(
             file,
             byte_len,
             true,
@@ -635,18 +707,50 @@ impl AudioEngine {
             initial_seek_secs,
             self.eq_params.clone(),
             start_paused,
-        )
+        )?;
+        lock_unpoisoned(&self.transition).active_format = Some(fmt);
+        Ok((player, dur, seek))
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {
+        self.stop_crossfade_and_restore_vol();
         let _ = self.audio_tx.send(AudioThreadCmd::SwitchDevice(device_name));
     }
 
     pub fn set_speed(&self, speed: f32) {
         let clamped = speed.clamp(0.5, 2.0);
         *lock_unpoisoned(&self.speed) = clamped;
+        self.eq_params.dsp().set_speed(clamped);
+        let player_spd = self.eq_params.dsp().player_speed(clamped);
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
-            p.set_speed(clamped);
+            p.set_speed(player_spd);
+        }
+        if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
+            xf.outgoing.set_speed(player_spd);
+        }
+    }
+
+    // [audio]
+    pub fn apply_dsp_config(&self, cfg: &AppConfig) {
+        self.eq_params.dsp().apply_config(cfg);
+        let spd = *lock_unpoisoned(&self.speed);
+        let player_spd = self.eq_params.dsp().player_speed(spd);
+        if let Some(ref p) = *lock_unpoisoned(&self.player) {
+            p.set_speed(player_spd);
+        }
+        if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
+            xf.outgoing.set_speed(player_spd);
+        }
+        if !cfg.gapless && cfg.crossfade_secs < 0.05 {
+            let stale = {
+                let mut tr = lock_unpoisoned(&self.transition);
+                if matches!(tr.next, NextState::Appended { .. }) {
+                    NextState::Idle
+                } else {
+                    std::mem::take(&mut tr.next)
+                }
+            };
+            Self::abort_next_state(stale);
         }
     }
 
@@ -677,6 +781,10 @@ impl AudioEngine {
 
     /// Plays a track by ID cleanly from `0.0s` (cached file first, else streaming `.part`).
     pub fn play_track(&self, client: SoundCloudClient, req: PlayTrackRequest) -> u64 {
+        if let Some(claimed_gen) = self.try_claim_auto_advance(&client, &req) {
+            return claimed_gen; // [audio] seamless gapless / crossfade transition already active
+        }
+        self.cancel_all_transitions();
         let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.loading_gen.store(generation, Ordering::Release);
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
@@ -993,7 +1101,7 @@ impl AudioEngine {
                             let mixer = lock_unpoisoned(&engine_for_decode.mixer).clone();
                             let vol = *lock_unpoisoned(&engine_for_decode.volume);
                             let speed = *lock_unpoisoned(&engine_for_decode.speed);
-                            create_player_from_reader(
+                            create_player_from_reader_with_format(
                                 reader,
                                 total,
                                 false,
@@ -1013,7 +1121,7 @@ impl AudioEngine {
                         if self.load_gen.load(Ordering::Acquire) != generation
                             || live_ref.is_aborted()
                         {
-                            if let Ok((p, _, _)) = built {
+                            if let Ok((p, _, _, _)) = built {
                                 p.stop();
                             }
                             live_ref.abort();
@@ -1024,7 +1132,8 @@ impl AudioEngine {
                         }
 
                         match built {
-                            Ok((player, decoded_dur, _)) => {
+                            Ok((player, decoded_dur, _, fmt)) => {
+                                lock_unpoisoned(&self.transition).active_format = Some(fmt);
                                 let is_preview = live_ref.is_preview();
                                 if is_preview {
                                     active_quality = StreamQuality::Preview;
@@ -1248,24 +1357,34 @@ impl AudioEngine {
     }
 
     pub fn pause(&self) {
+        self.stop_crossfade_and_restore_vol();
         if let Some(ref p) = *lock_unpoisoned(&self.player) {
             p.pause();
         }
     }
 
     pub fn toggle_pause(&self) -> bool {
-        if let Some(ref p) = *lock_unpoisoned(&self.player) {
-            if p.is_paused() {
-                if self.device_error.load(Ordering::Acquire) {
-                    let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
-                }
-                p.play();
-                return true;
-            }
-            p.pause();
+        let was_paused = lock_unpoisoned(&self.player)
+            .as_ref()
+            .map(|p| p.is_paused());
+        let Some(paused) = was_paused else {
             return false;
+        };
+        if paused {
+            if self.device_error.load(Ordering::Acquire) {
+                let _ = self.audio_tx.send(AudioThreadCmd::Reconnect);
+            }
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.play();
+            }
+            true
+        } else {
+            self.stop_crossfade_and_restore_vol();
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.pause();
+            }
+            false
         }
-        false
     }
 
     pub fn stop(&self) {
@@ -1274,6 +1393,7 @@ impl AudioEngine {
         self.loading_gen.store(0, Ordering::Release);
         self.seek_gen.fetch_add(1, Ordering::AcqRel);
         *lock_unpoisoned(&self.pending_seek) = None;
+        self.cancel_all_transitions();
         self.abort_active_live();
         if let Some(old) = lock_unpoisoned(&self.player).take() {
             old.stop();
@@ -1285,9 +1405,826 @@ impl AudioEngine {
     pub fn set_volume(&self, vol: f32) {
         let clamped = vol.clamp(0.0, 1.0);
         *lock_unpoisoned(&self.volume) = clamped;
-        if let Some(ref p) = *lock_unpoisoned(&self.player) {
+        let xf_t = lock_unpoisoned(&self.transition)
+            .crossfade
+            .as_ref()
+            .map(|xf| {
+                let dur = xf.duration_secs.max(0.05);
+                (xf.started_at.elapsed().as_secs_f64() / dur).clamp(0.0, 1.0) as f32
+            });
+        if let Some(t) = xf_t {
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.set_volume((clamped * crossfade_gain(t)).clamp(0.0, 1.0));
+            }
+            if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
+                xf.outgoing
+                    .set_volume((clamped * crossfade_gain(1.0 - t)).clamp(0.0, 1.0));
+            }
+        } else if let Some(ref p) = *lock_unpoisoned(&self.player) {
             p.set_volume(clamped);
         }
+    }
+
+    // ── [audio] Gapless / Crossfade & Sleep Timer ────────────────────────────
+
+    pub fn set_next_provider(&self, provider: NextProvider) {
+        *lock_unpoisoned(&self.next_provider) = Some(provider);
+    }
+
+    pub fn set_sleep_timer(&self, mode: Option<SleepMode>) {
+        match mode {
+            Some(m) => {
+                let mut st = lock_unpoisoned(&self.sleep);
+                let _ = st.cancel();
+                st.arm(m, Instant::now());
+            }
+            None => {
+                let _ = lock_unpoisoned(&self.sleep).cancel();
+            }
+        }
+        self.eq_params.dsp().fade_master(1.0, 0.15);
+    }
+
+    pub fn sleep_status(&self) -> Option<SleepStatus> {
+        let rem = self.track_remaining_wall_secs();
+        lock_unpoisoned(&self.sleep).status(Instant::now(), rem)
+    }
+
+    fn track_remaining_wall_secs(&self) -> Option<f64> {
+        if !self.has_track.load(Ordering::Relaxed) {
+            return None;
+        }
+        let dur = lock_unpoisoned(&self.active)
+            .as_ref()
+            .map(|a| a.duration_secs)
+            .unwrap_or(0.0);
+        if dur <= 0.0 {
+            return None;
+        }
+        let pos = *lock_unpoisoned(&self.position_secs);
+        let spd = *lock_unpoisoned(&self.speed);
+        Some(((dur - pos).max(0.0)) / f64::from(spd.max(0.1)))
+    }
+
+    fn sleep_end_of_track_armed(&self) -> bool {
+        lock_unpoisoned(&self.sleep).end_of_track_armed()
+    }
+
+    fn consume_sleep_end_of_track(&self) -> bool {
+        let armed = {
+            let mut st = lock_unpoisoned(&self.sleep);
+            if st.end_of_track_armed() {
+                let _ = st.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        if armed {
+            self.pause();
+            self.eq_params.dsp().fade_master(1.0, 0.15);
+            if self.window_hidden.load(Ordering::Acquire) {
+                if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
+                    let _ = tx.send(BgAction::Pause);
+                }
+            } else {
+                (self.repaint_notify)();
+            }
+        }
+        armed
+    }
+
+    fn sleep_timer_tick(&self) {
+        let rem = self.track_remaining_wall_secs();
+        let act = lock_unpoisoned(&self.sleep).tick(Instant::now(), rem);
+        match act {
+            SleepAction::None => {}
+            SleepAction::StartFade(secs) => {
+                self.eq_params.dsp().fade_master(0.0, secs);
+            }
+            SleepAction::Pause => {
+                self.pause();
+                self.eq_params.dsp().fade_master(1.0, 0.15);
+                if self.window_hidden.load(Ordering::Acquire) {
+                    if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
+                        let _ = tx.send(BgAction::Pause);
+                    }
+                } else {
+                    (self.repaint_notify)();
+                }
+            }
+        }
+    }
+
+    fn abort_next_state(state: NextState) {
+        if let NextState::Fetching { abort, .. } = state {
+            abort.abort();
+        }
+    }
+
+    fn stop_crossfade_and_restore_vol(&self) {
+        let old_xf = lock_unpoisoned(&self.transition).crossfade.take();
+        if let Some(xf) = old_xf {
+            xf.outgoing.stop();
+            let vol = *lock_unpoisoned(&self.volume);
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.set_volume(vol);
+            }
+        }
+    }
+
+    fn cancel_all_transitions(&self) {
+        let (prev_next, prev_xf) = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.auto_advanced = None;
+            (std::mem::take(&mut tr.next), tr.crossfade.take())
+        };
+        Self::abort_next_state(prev_next);
+        if let Some(xf) = prev_xf {
+            xf.outgoing.stop();
+        }
+    }
+
+    fn try_claim_auto_advance(
+        &self,
+        client: &SoundCloudClient,
+        req: &PlayTrackRequest,
+    ) -> Option<u64> {
+        let claimed = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            match tr.auto_advanced.as_ref() {
+                Some(adv)
+                    if adv.track_id == req.track_id
+                        && adv.at.elapsed() < Duration::from_secs(AUTO_ADVANCE_TTL_SECS) =>
+                {
+                    tr.auto_advanced.take()
+                }
+                _ => None,
+            }
+        }?;
+        if self.active_track_id() != Some(req.track_id) {
+            return None;
+        }
+        let fallback_dur = (req.duration_hint_ms as f64) / 1000.0;
+        {
+            let mut act_guard = lock_unpoisoned(&self.active);
+            if let Some(ref mut act) = *act_guard {
+                if act.track_id == req.track_id {
+                    if fallback_dur > act.duration_secs && !claimed.quality.is_preview() {
+                        act.duration_secs = fallback_dur;
+                    }
+                    act.prefer_hq = req.prefer_hq;
+                    act.cache_limit_mb = req.cache_limit_mb;
+                    act.client = Some(client.clone());
+                }
+            }
+        }
+        self.clear_loading_if(claimed.generation);
+        let _ = self.event_tx.send(AppEvent::TrackLoadReady {
+            generation: claimed.generation,
+            quality: claimed.quality,
+        });
+        (self.repaint_notify)();
+        Some(claimed.generation)
+    }
+
+    fn emit_auto_advance_event(&self) {
+        if self.window_hidden.load(Ordering::Acquire) {
+            if let Some(ref tx) = *lock_unpoisoned(&self.bg_tx) {
+                let _ = tx.send(BgAction::AudioEnded);
+            }
+        } else {
+            let _ = self.event_tx.send(AppEvent::AudioEnded);
+            (self.repaint_notify)();
+        }
+    }
+
+    fn transition_tick_interval(&self, base_ms: u64) -> u64 {
+        let xf_running = lock_unpoisoned(&self.transition).crossfade.is_some();
+        if xf_running {
+            return CROSSFADE_TICK_MS;
+        }
+        if let Some(rem) = self.track_remaining_wall_secs() {
+            let xf_secs = self.eq_params.dsp().crossfade_secs();
+            if near_transition(rem, xf_secs) {
+                return NEAR_END_TICK_MS;
+            }
+        }
+        let sleep_soon = if lock_unpoisoned(&self.sleep).is_armed() {
+            let rem = self.track_remaining_wall_secs();
+            lock_unpoisoned(&self.sleep)
+                .status(Instant::now(), rem)
+                .and_then(|s| s.remaining_secs)
+                .is_some_and(|r| r <= SLEEP_FADE_SECS + 2.0)
+        } else {
+            false
+        };
+        if sleep_soon {
+            return NEAR_END_TICK_MS;
+        }
+        base_ms
+    }
+
+    fn step_crossfade(&self) {
+        let progress = {
+            let tr = lock_unpoisoned(&self.transition);
+            tr.crossfade.as_ref().map(|xf| {
+                let dur = xf.duration_secs.max(0.05);
+                let t = (xf.started_at.elapsed().as_secs_f64() / dur).clamp(0.0, 1.0) as f32;
+                let out_empty = xf.outgoing.empty();
+                (t, out_empty)
+            })
+        };
+        let Some((t, out_empty)) = progress else {
+            return;
+        };
+        let base_vol = *lock_unpoisoned(&self.volume);
+        if t >= 1.0 || out_empty {
+            let finished = lock_unpoisoned(&self.transition).crossfade.take();
+            if let Some(xf) = finished {
+                xf.outgoing.stop();
+            }
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.set_volume(base_vol);
+            }
+        } else {
+            let in_vol = (base_vol * crossfade_gain(t)).clamp(0.0, 1.0);
+            let out_vol = (base_vol * crossfade_gain(1.0 - t)).clamp(0.0, 1.0);
+            if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                p.set_volume(in_vol);
+            }
+            if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
+                xf.outgoing.set_volume(out_vol);
+            }
+        }
+    }
+
+    fn commit_appended_metadata(
+        &self,
+        next: PreparedNext,
+        decoded_secs: Option<f64>,
+        wall_secs: f64,
+    ) {
+        let client = lock_unpoisoned(&self.active)
+            .as_ref()
+            .and_then(|a| a.client.clone());
+        let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
+        let dur = if next.quality.is_preview() {
+            decoded_secs.unwrap_or(30.0)
+        } else {
+            decoded_secs.unwrap_or(fallback_dur).max(fallback_dur)
+        };
+        let spd = *lock_unpoisoned(&self.speed);
+        let song_pos = (wall_secs * f64::from(spd.max(0.01))).clamp(0.0, dur.max(0.0));
+        let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.suppress_ended();
+        self.abort_active_live();
+        *lock_unpoisoned(&self.active) = Some(ActiveSource {
+            track_id: next.hint.track_id,
+            cached_path: Some(next.path),
+            duration_secs: dur,
+            base_offset_secs: 0.0,
+            last_wall_pos_secs: wall_secs,
+            prefer_hq: next.hint.prefer_hq,
+            cache_limit_mb: next.hint.cache_limit_mb,
+            client,
+            live: None,
+        });
+        *lock_unpoisoned(&self.position_secs) = song_pos;
+        self.has_track.store(true, Ordering::Relaxed);
+        self.ended_notified.store(false, Ordering::Relaxed);
+        lock_unpoisoned(&self.transition).auto_advanced = Some(AutoAdvanced {
+            track_id: next.hint.track_id,
+            generation,
+            quality: next.quality,
+            at: Instant::now(),
+        });
+        self.emit_auto_advance_event();
+    }
+
+    fn transition_tick(&self, song_pos_secs: f64, playing: bool) {
+        self.step_crossfade();
+
+        // Check if a gapless-appended source just became the active track on `self.player`.
+        let player_queue_info = {
+            let g = lock_unpoisoned(&self.player);
+            g.as_ref().map(|p| (p.len(), p.get_pos().as_secs_f64()))
+        };
+        if let Some((plen, wall_secs)) = player_queue_info {
+            if plen <= 1 {
+                let appended = {
+                    let mut tr = lock_unpoisoned(&self.transition);
+                    if matches!(tr.next, NextState::Appended { .. }) {
+                        match std::mem::take(&mut tr.next) {
+                            NextState::Appended {
+                                next, decoded_secs, ..
+                            } => Some((next, decoded_secs)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((next, decoded_secs)) = appended {
+                    self.commit_appended_metadata(next, decoded_secs, wall_secs);
+                    return;
+                }
+            }
+        }
+
+        if !playing || self.sleep_end_of_track_armed() {
+            return;
+        }
+
+        let (for_track, dur) = {
+            let act = lock_unpoisoned(&self.active);
+            let Some(ref a) = *act else {
+                return;
+            };
+            (a.track_id, a.duration_secs)
+        };
+        if dur <= 0.0 {
+            return;
+        }
+        let spd = *lock_unpoisoned(&self.speed);
+        let remaining = ((dur - song_pos_secs).max(0.0)) / f64::from(spd.max(0.1));
+
+        let dsp = self.eq_params.dsp();
+        let xf_secs = dsp.crossfade_secs();
+        let enabled = dsp.gapless() || xf_secs >= 0.05;
+        if !enabled {
+            return;
+        }
+
+        let provider = lock_unpoisoned(&self.next_provider).clone();
+        let hint = provider.and_then(|f| f());
+        let Some(hint) = hint else {
+            let stale = {
+                let mut tr = lock_unpoisoned(&self.transition);
+                if matches!(tr.next, NextState::Appended { .. }) {
+                    NextState::Idle
+                } else {
+                    std::mem::take(&mut tr.next)
+                }
+            };
+            Self::abort_next_state(stale);
+            return;
+        };
+
+        let (is_idle, is_ready) = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            let mismatch = tr.next.for_track().is_some_and(|ft| ft != for_track)
+                || (!matches!(tr.next, NextState::Appended { .. })
+                    && tr.next.next_id().is_some_and(|nid| nid != hint.track_id));
+            let stale = if mismatch {
+                std::mem::take(&mut tr.next)
+            } else {
+                NextState::Idle
+            };
+            let idle = matches!(tr.next, NextState::Idle);
+            let ready = matches!(tr.next, NextState::Ready { .. });
+            drop(tr);
+            Self::abort_next_state(stale);
+            (idle, ready)
+        };
+
+        match plan_transition(enabled, is_idle, is_ready, remaining, xf_secs) {
+            TransitionStep::Wait => {}
+            TransitionStep::Prefetch => {
+                self.spawn_prefetch(for_track, hint);
+            }
+            TransitionStep::AppendGapless => {
+                self.try_append_gapless_or_fade(for_track, remaining);
+            }
+            TransitionStep::Crossfade(fade_secs) => {
+                self.start_crossfade(for_track, fade_secs);
+            }
+        }
+    }
+
+    fn spawn_prefetch(&self, for_track: u64, hint: NextTrackHint) {
+        let fallback_dur = (hint.duration_ms as f64) / 1000.0;
+        if let Some(cached) = self.cache.resolve_valid_cached(hint.track_id) {
+            let quality = self.cache.read_quality(hint.track_id);
+            lock_unpoisoned(&self.transition).next = NextState::Ready {
+                for_track,
+                next: PreparedNext {
+                    hint,
+                    path: cached,
+                    quality,
+                },
+            };
+            return;
+        }
+        // If `hint.track_id` is currently streaming to disk (e.g. Repeat-One), wait for it to finish.
+        if get_live(hint.track_id).is_some() {
+            return;
+        }
+        let Some(client) = lock_unpoisoned(&self.active)
+            .as_ref()
+            .and_then(|a| a.client.clone())
+        else {
+            return;
+        };
+
+        let seq = self.prefetch_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let part_path = self
+            .cache
+            .part_path(hint.track_id, 1_000_000_000u64.saturating_add(seq));
+        let final_path = self.cache.track_path(hint.track_id);
+        let live_guard = register_live(hint.track_id, part_path.clone());
+        let live_ref = live_guard.live.clone();
+        let Ok(sink) = DiskStreamSink::create(part_path.clone(), live_ref.clone()) else {
+            let _ = std::fs::remove_file(&part_path);
+            lock_unpoisoned(&self.transition).next = NextState::Failed {
+                for_track,
+                next_id: hint.track_id,
+            };
+            return;
+        };
+        let sink = Arc::new(sink);
+
+        lock_unpoisoned(&self.transition).next = NextState::Fetching {
+            for_track,
+            next_id: hint.track_id,
+            abort: live_ref.clone(),
+        };
+
+        let engine = self.clone();
+        self.rt.spawn(async move {
+            let res = client
+                .stream_track_from_offset(
+                    hint.track_id,
+                    hint.prefer_hq,
+                    0.0,
+                    fallback_dur,
+                    sink.as_ref(),
+                )
+                .await;
+            match res {
+                Ok(outcome) if outcome.is_complete_from_zero && !live_ref.is_aborted() => {
+                    live_guard.complete();
+                    if sink.finalize_to(&final_path).is_ok() {
+                        engine.cache.write_quality(hint.track_id, outcome.quality);
+                        let cache = engine.cache.clone();
+                        let limit_mb = hint.cache_limit_mb;
+                        tokio::task::spawn_blocking(move || {
+                            cache.enforce_limit(limit_mb, Some(for_track));
+                        });
+                        let mut tr = lock_unpoisoned(&engine.transition);
+                        if matches!(
+                            tr.next,
+                            NextState::Fetching {
+                                for_track: ft,
+                                next_id: nid,
+                                ..
+                            } if ft == for_track && nid == hint.track_id
+                        ) {
+                            tr.next = NextState::Ready {
+                                for_track,
+                                next: PreparedNext {
+                                    hint,
+                                    path: final_path,
+                                    quality: outcome.quality,
+                                },
+                            };
+                        }
+                        return;
+                    }
+                    let _ = std::fs::remove_file(&part_path);
+                }
+                _ => {
+                    drop(live_guard);
+                    let _ = std::fs::remove_file(&part_path);
+                }
+            }
+            let mut tr = lock_unpoisoned(&engine.transition);
+            if matches!(
+                tr.next,
+                NextState::Fetching {
+                    for_track: ft,
+                    next_id: nid,
+                    ..
+                } if ft == for_track && nid == hint.track_id
+            ) {
+                tr.next = NextState::Failed {
+                    for_track,
+                    next_id: hint.track_id,
+                };
+            }
+        });
+    }
+
+    fn try_append_gapless_or_fade(&self, for_track: u64, remaining: f64) {
+        let (prepared, active_fmt) = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            let next = match std::mem::take(&mut tr.next) {
+                NextState::Ready {
+                    for_track: ft,
+                    next,
+                } if ft == for_track => Some(next),
+                other => {
+                    tr.next = other;
+                    None
+                }
+            };
+            (next, tr.active_format)
+        };
+        let Some(next) = prepared else {
+            return;
+        };
+
+        let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
+        let built = build_cached_source(&next.path, self.eq_params.clone());
+        let Ok((source, decoded_secs, next_fmt)) = built else {
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            lock_unpoisoned(&self.transition).next = NextState::Failed {
+                for_track,
+                next_id: next.hint.track_id,
+            };
+            return;
+        };
+        if is_poisoned_preview_cache(fallback_dur, decoded_secs) {
+            drop(source);
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            lock_unpoisoned(&self.transition).next = NextState::Failed {
+                for_track,
+                next_id: next.hint.track_id,
+            };
+            return;
+        }
+
+        // Format mismatch (e.g. 44.1 kHz MP3 -> 48 kHz Opus): use a short mixer crossfade instead
+        // of appending onto the same Player queue.
+        if active_fmt.is_some_and(|af| af != next_fmt) {
+            drop(source);
+            lock_unpoisoned(&self.transition).next = NextState::Ready { for_track, next };
+            if remaining <= FORMAT_SWITCH_FADE_SECS {
+                self.start_crossfade(for_track, remaining.clamp(0.05, FORMAT_SWITCH_FADE_SECS));
+            }
+            return;
+        }
+
+        if self.active_track_id() != Some(for_track) {
+            return;
+        }
+
+        let immediate = {
+            let guard = lock_unpoisoned(&self.player);
+            if let Some(ref p) = *guard {
+                let was_empty = p.empty();
+                p.append(source);
+                Some(was_empty || p.len() <= 1)
+            } else {
+                None
+            }
+        };
+        let Some(already_switched) = immediate else {
+            return;
+        };
+        lock_unpoisoned(&self.transition).active_format = Some(next_fmt);
+        if already_switched {
+            self.commit_appended_metadata(next, decoded_secs, 0.0);
+        } else {
+            lock_unpoisoned(&self.transition).next = NextState::Appended {
+                for_track,
+                next,
+                decoded_secs,
+            };
+        }
+    }
+
+    fn start_crossfade(&self, for_track: u64, fade_secs: f64) {
+        let prepared = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            match std::mem::take(&mut tr.next) {
+                NextState::Ready {
+                    for_track: ft,
+                    next,
+                } if ft == for_track => Some(next),
+                other => {
+                    tr.next = other;
+                    None
+                }
+            }
+        };
+        let Some(next) = prepared else {
+            return;
+        };
+
+        let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
+        let speed = *lock_unpoisoned(&self.speed);
+        let built = self.build_player_from_file_for_crossfade(&next.path, speed, 0.0);
+        let Ok((incoming, decoded_dur, fmt)) = built else {
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            lock_unpoisoned(&self.transition).next = NextState::Failed {
+                for_track,
+                next_id: next.hint.track_id,
+            };
+            return;
+        };
+        if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
+            incoming.stop();
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            lock_unpoisoned(&self.transition).next = NextState::Failed {
+                for_track,
+                next_id: next.hint.track_id,
+            };
+            return;
+        }
+
+        if self.active_track_id() != Some(for_track) {
+            incoming.stop();
+            return;
+        }
+
+        let client = lock_unpoisoned(&self.active)
+            .as_ref()
+            .and_then(|a| a.client.clone());
+        let dur = if next.quality.is_preview() {
+            decoded_dur.unwrap_or(30.0)
+        } else {
+            decoded_dur.unwrap_or(fallback_dur).max(fallback_dur)
+        };
+        let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.suppress_ended();
+        self.abort_active_live();
+
+        let old_player = {
+            let mut g = lock_unpoisoned(&self.player);
+            let old = g.take();
+            *g = Some(incoming);
+            old
+        };
+        let prev_xf = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.active_format = Some(fmt);
+            tr.auto_advanced = Some(AutoAdvanced {
+                track_id: next.hint.track_id,
+                generation,
+                quality: next.quality,
+                at: Instant::now(),
+            });
+            let prev = tr.crossfade.take();
+            if let Some(outgoing) = old_player {
+                tr.crossfade = Some(CrossfadeRamp {
+                    outgoing,
+                    started_at: Instant::now(),
+                    duration_secs: fade_secs.max(0.05),
+                });
+            }
+            prev
+        };
+        if let Some(xf) = prev_xf {
+            xf.outgoing.stop();
+        }
+
+        *lock_unpoisoned(&self.active) = Some(ActiveSource {
+            track_id: next.hint.track_id,
+            cached_path: Some(next.path),
+            duration_secs: dur,
+            base_offset_secs: 0.0,
+            last_wall_pos_secs: 0.0,
+            prefer_hq: next.hint.prefer_hq,
+            cache_limit_mb: next.hint.cache_limit_mb,
+            client,
+            live: None,
+        });
+        *lock_unpoisoned(&self.position_secs) = 0.0;
+        self.has_track.store(true, Ordering::Relaxed);
+        self.ended_notified.store(false, Ordering::Relaxed);
+        self.step_crossfade();
+        self.emit_auto_advance_event();
+    }
+
+    fn build_player_from_file_for_crossfade(
+        &self,
+        path: &std::path::Path,
+        target_speed: f32,
+        initial_vol: f32,
+    ) -> Result<(Player, Option<f64>, (u16, u32)), String> {
+        let mut file =
+            File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut head = [0u8; 64];
+        let n = file.read(&mut head).unwrap_or(0);
+        drop(file);
+
+        let opus = is_ogg_opus(&head[..n]);
+        let file =
+            File::open(path).map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
+        let mixer = lock_unpoisoned(&self.mixer).clone();
+        let (player, dur, _, fmt) = create_player_from_reader_with_format(
+            file,
+            byte_len,
+            true,
+            opus,
+            &mixer,
+            initial_vol,
+            target_speed,
+            0.0,
+            self.eq_params.clone(),
+            false,
+        )?;
+        Ok((player, dur, fmt))
+    }
+
+    fn advance_on_empty(&self) -> bool {
+        if self.consume_sleep_end_of_track() {
+            return true;
+        }
+        let Some(for_track) = self.active_track_id() else {
+            return false;
+        };
+        let ready = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            match std::mem::take(&mut tr.next) {
+                NextState::Ready {
+                    for_track: ft,
+                    next,
+                } if ft == for_track => Some((next, None)),
+                NextState::Appended {
+                    for_track: ft,
+                    next,
+                    decoded_secs,
+                } if ft == for_track => Some((next, Some(decoded_secs))),
+                other => {
+                    tr.next = other;
+                    None
+                }
+            }
+        };
+        let Some((next, maybe_appended_dur)) = ready else {
+            return false;
+        };
+        if let Some(decoded_secs) = maybe_appended_dur {
+            let not_empty = lock_unpoisoned(&self.player)
+                .as_ref()
+                .is_some_and(|p| !p.empty());
+            if not_empty {
+                self.commit_appended_metadata(next, decoded_secs, 0.0);
+                return true;
+            }
+        }
+
+        let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
+        let speed = *lock_unpoisoned(&self.speed);
+        let vol = *lock_unpoisoned(&self.volume);
+        let Ok((player, decoded_dur, fmt)) =
+            self.build_player_from_file_for_crossfade(&next.path, speed, vol)
+        else {
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            return false;
+        };
+        if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
+            player.stop();
+            let _ = std::fs::remove_file(&next.path);
+            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            return false;
+        }
+
+        let client = lock_unpoisoned(&self.active)
+            .as_ref()
+            .and_then(|a| a.client.clone());
+        let dur = if next.quality.is_preview() {
+            decoded_dur.unwrap_or(30.0)
+        } else {
+            decoded_dur.unwrap_or(fallback_dur).max(fallback_dur)
+        };
+        let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.commit_player(
+            generation,
+            player,
+            ActiveSource {
+                track_id: next.hint.track_id,
+                cached_path: Some(next.path),
+                duration_secs: dur,
+                base_offset_secs: 0.0,
+                last_wall_pos_secs: 0.0,
+                prefer_hq: next.hint.prefer_hq,
+                cache_limit_mb: next.hint.cache_limit_mb,
+                client,
+                live: None,
+            },
+            0.0,
+        );
+        {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.active_format = Some(fmt);
+            tr.auto_advanced = Some(AutoAdvanced {
+                track_id: next.hint.track_id,
+                generation,
+                quality: next.quality,
+                at: Instant::now(),
+            });
+        }
+        self.emit_auto_advance_event();
+        true
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {

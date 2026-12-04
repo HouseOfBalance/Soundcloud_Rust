@@ -6,18 +6,24 @@
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Ui, Vec2};
 
 use crate::artwork::ArtworkCache;
-use crate::i18n::{tr, view_artist_profile_tip, Language};
-use crate::models::{StreamQuality, Track};
-use crate::ui::icons::{
-    paint_heart, paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_COPY, LUCIDE_SHUFFLE, LUCIDE_TRASH,
+use crate::audio::{SleepMode, SleepStatus, SLEEP_PRESETS_MIN};
+use crate::i18n::{
+    sleep_countdown_short, sleep_preset_min_label, sleep_status_banner, tr,
+    view_artist_profile_tip, Language,
 };
+use crate::models::{NowPlayingPane, StreamQuality, Track};
+use crate::ui::icons::{
+    paint_heart, paint_lucide, LUCIDE_CHEVRON_DOWN, LUCIDE_COPY, LUCIDE_SHUFFLE, LUCIDE_TIMER,
+    LUCIDE_TRASH,
+};
+use crate::ui::lyrics_view::{render_lyrics_pane, LyricsViewState};
 use crate::ui::theme::{
     anim_bool, bold, ease_out_cubic, glass, lerp_color, regular, semibold, with_alpha,
     AMBER_PREVIEW, GREEN_GO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    paint_artwork_hero, paint_liquid_glass_card, quality_pill, soft_shadow, track_row,
+    chip_toggle, paint_artwork_hero, paint_liquid_glass_card, quality_pill, soft_shadow, track_row,
 };
 
 pub struct NowPlayingProps<'a> {
@@ -33,6 +39,11 @@ pub struct NowPlayingProps<'a> {
     pub slide_t: f32,
     pub frameless: bool,
     pub lang: Language,
+    // [audio]
+    pub pane: &'a mut NowPlayingPane,
+    pub lyrics: &'a LyricsViewState,
+    pub position_secs: f64,
+    pub sleep_status: Option<SleepStatus>,
 }
 
 #[derive(Default)]
@@ -45,6 +56,64 @@ pub struct NowPlayingAction {
     pub shuffle_queue: bool,
     pub clear_queue: bool,
     pub open_artist: Option<u64>,
+    // [audio]
+    pub seek_secs: Option<f64>,
+    pub retry_lyrics: bool,
+    pub set_sleep_timer: Option<Option<SleepMode>>,
+}
+
+/// Shared Sleep Timer popover menu (`15m`, `30m`, `45m`, `60m`, `End of track`, `Cancel`).
+pub fn render_sleep_popup(
+    toggle_resp: &egui::Response,
+    sleep_status: Option<SleepStatus>,
+    lang: Language,
+) -> Option<Option<SleepMode>> {
+    let mut chosen = None;
+    let s = tr(lang);
+    egui::Popup::from_toggle_button_response(toggle_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(|ui| {
+            ui.set_min_width(172.0);
+            ui.label(
+                egui::RichText::new(s.sleep_timer_title)
+                    .font(semibold(12.5))
+                    .color(TEXT_PRIMARY),
+            );
+            if let Some(st) = sleep_status {
+                let banner = sleep_status_banner(
+                    lang,
+                    st.remaining_secs,
+                    st.mode == SleepMode::EndOfTrack,
+                );
+                ui.label(
+                    egui::RichText::new(banner)
+                        .font(regular(11.0))
+                        .color(GREEN_GO),
+                );
+            }
+            ui.add_space(4.0);
+            for mins in SLEEP_PRESETS_MIN {
+                let active = sleep_status.is_some_and(|st| st.mode == SleepMode::Minutes(mins));
+                let lbl = sleep_preset_min_label(lang, mins);
+                if ui.selectable_label(active, lbl).clicked() {
+                    chosen = Some(Some(SleepMode::Minutes(mins)));
+                }
+            }
+            let eot_active = sleep_status.is_some_and(|st| st.mode == SleepMode::EndOfTrack);
+            if ui
+                .selectable_label(eot_active, s.sleep_end_of_track)
+                .clicked()
+            {
+                chosen = Some(Some(SleepMode::EndOfTrack));
+            }
+            if sleep_status.is_some() {
+                ui.separator();
+                if ui.selectable_label(false, s.sleep_cancel).clicked() {
+                    chosen = Some(None);
+                }
+            }
+        });
+    chosen
 }
 
 pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlayingAction {
@@ -258,6 +327,68 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                     action.copy_link = Some(url.clone());
                 }
             }
+
+            // [audio] Sleep Timer button / live countdown pill
+            let sleep_w = if props.sleep_status.is_some() {
+                72.0
+            } else {
+                34.0
+            };
+            let (slr, slresp) = ui.allocate_exact_size(vec2(sleep_w, 34.0), Sense::click());
+            let sl_tip = if let Some(st) = props.sleep_status {
+                sleep_status_banner(
+                    props.lang,
+                    st.remaining_secs,
+                    st.mode == SleepMode::EndOfTrack,
+                )
+            } else {
+                s.sleep_timer_title.to_string()
+            };
+            let slresp = slresp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(sl_tip);
+            let slh = anim_bool(ui.ctx(), slresp.id.with("h"), slresp.hovered(), 0.14);
+            if let Some(st) = props.sleep_status {
+                ui.painter().rect_filled(
+                    slr,
+                    CornerRadius::same(17),
+                    with_alpha(props.accent, 0.22 + 0.08 * slh),
+                );
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_TIMER,
+                    pos2(slr.left() + 14.0, slr.center().y),
+                    13.5,
+                    props.accent,
+                );
+                let cd = sleep_countdown_short(
+                    props.lang,
+                    st.remaining_secs,
+                    st.mode == SleepMode::EndOfTrack,
+                );
+                ui.painter().text(
+                    pos2(slr.left() + 26.0, slr.center().y),
+                    Align2::LEFT_CENTER,
+                    cd,
+                    semibold(11.5),
+                    TEXT_PRIMARY,
+                );
+            } else {
+                ui.painter()
+                    .circle_filled(slr.center(), 17.0, glass(0.08 + 0.08 * slh));
+                paint_lucide(
+                    ui.ctx(),
+                    ui.painter(),
+                    LUCIDE_TIMER,
+                    slr.center(),
+                    15.5,
+                    lerp_color(TEXT_SECONDARY, Color32::WHITE, slh),
+                );
+            }
+            if let Some(choice) = render_sleep_popup(&slresp, props.sleep_status, props.lang) {
+                action.set_sleep_timer = Some(choice);
+            }
         });
 
         if props.current_quality.is_some_and(StreamQuality::is_preview) {
@@ -284,12 +415,40 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
         let inner = right_rect.shrink2(vec2(16.0, 14.0));
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         rui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{}  ·  {}", s.up_next, props.queue.len()))
-                    .font(semibold(14.5))
-                    .color(TEXT_PRIMARY),
-            );
+            // [audio] `Up Next | Lyrics` right-column switcher
+            let up_next_lbl = format!("{}  ·  {}", s.up_next, props.queue.len());
+            if chip_toggle(
+                ui,
+                &up_next_lbl,
+                *props.pane == NowPlayingPane::UpNext,
+                props.accent,
+            )
+            .clicked()
+            {
+                *props.pane = NowPlayingPane::UpNext;
+            }
+            if chip_toggle(
+                ui,
+                s.lyrics_tab,
+                *props.pane == NowPlayingPane::Lyrics,
+                props.accent,
+            )
+            .clicked()
+            {
+                *props.pane = NowPlayingPane::Lyrics;
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if *props.pane == NowPlayingPane::Lyrics {
+                    if let Some(badge) = props.lyrics.badge_kind(props.lang) {
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .font(bold(10.0))
+                                .color(props.accent),
+                        );
+                    }
+                    return;
+                }
                 let (tr_r, tresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                 let tresp = tresp
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -334,6 +493,23 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
         });
 
         rui.add_space(8.0);
+        if *props.pane == NowPlayingPane::Lyrics {
+            let l_act = render_lyrics_pane(
+                &mut rui,
+                track.id,
+                props.lyrics,
+                props.position_secs,
+                props.accent,
+                props.time,
+                props.lang,
+            );
+            if let Some(secs) = l_act.seek_secs {
+                action.seek_secs = Some(secs);
+            }
+            if l_act.retry {
+                action.retry_lyrics = true;
+            }
+        } else {
         ScrollArea::vertical()
             .id_salt("motly_np_queue")
             .auto_shrink([false, false])
@@ -368,6 +544,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                     }
                 }
             });
+        }
     }
 
     action

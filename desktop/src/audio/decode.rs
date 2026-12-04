@@ -10,11 +10,138 @@ use rodio::mixer::Mixer;
 use rodio::source::SeekError;
 use rodio::{Decoder, Player, Source};
 
+use crate::audio::dsp::OutputStage;
 use crate::audio::eq::{EqParams, EqSource};
+use crate::audio::timestretch::TimeStretchSource;
 
 const READ_BUF_CAPACITY: usize = 64 * 1024;
 const OPUS_SAMPLE_RATE: u32 = 48_000;
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
+
+/// Full per-track DSP chain: `source → TimeStretch (keep-pitch tempo) → 10-band EQ →
+/// OutputStage (loudness leveller + limiter + sleep-timer master fade)`.
+fn wrap_dsp<S: Source>(
+    source: S,
+    eq_params: Arc<EqParams>,
+) -> OutputStage<EqSource<TimeStretchSource<S>>> {
+    let dsp = eq_params.dsp().clone();
+    OutputStage::new(
+        EqSource::new(TimeStretchSource::new(source, dsp.clone()), eq_params),
+        dsp,
+    )
+}
+
+/// Concrete DSP-wrapped cached file source (avoids dynamic dispatch on the hot per-sample path).
+pub enum CachedSource {
+    Opus(
+        OutputStage<
+            EqSource<TimeStretchSource<PanicSafeSource<OpusSource<BufReader<std::fs::File>>>>>,
+        >,
+    ),
+    Standard(
+        OutputStage<
+            EqSource<TimeStretchSource<PanicSafeSource<Decoder<BufReader<std::fs::File>>>>>,
+        >,
+    ),
+}
+
+impl Iterator for CachedSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            Self::Opus(s) => s.next(),
+            Self::Standard(s) => s.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Opus(s) => s.size_hint(),
+            Self::Standard(s) => s.size_hint(),
+        }
+    }
+}
+
+impl Source for CachedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            Self::Opus(s) => s.current_span_len(),
+            Self::Standard(s) => s.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        match self {
+            Self::Opus(s) => s.channels(),
+            Self::Standard(s) => s.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        match self {
+            Self::Opus(s) => s.sample_rate(),
+            Self::Standard(s) => s.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Opus(s) => s.total_duration(),
+            Self::Standard(s) => s.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Opus(s) => s.try_seek(pos),
+            Self::Standard(s) => s.try_seek(pos),
+        }
+    }
+}
+
+/// Builds the DSP-wrapped source for a fully cached track starting at 0.0 s, for
+/// sample-accurate gapless appends onto an already playing `Player` queue.
+/// Returns the source, its decoded duration and its `(channels, sample_rate)` format.
+pub fn build_cached_source(
+    path: &std::path::Path,
+    eq_params: Arc<EqParams>,
+) -> Result<(CachedSource, Option<f64>, (u16, u32)), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head).unwrap_or(0);
+    drop(file);
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
+    let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
+
+    if is_ogg_opus(&head[..n]) {
+        let source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
+            .map_err(|_| "Opus decoder init panicked".to_string())??;
+        let safe = PanicSafeSource::try_new(source)?;
+        let fmt = (safe.channels().get(), safe.sample_rate().get());
+        let dur = safe.total_duration().map(|d| d.as_secs_f64());
+        Ok((CachedSource::Opus(wrap_dsp(safe, eq_params)), dur, fmt))
+    } else {
+        let mut builder = Decoder::builder()
+            .with_data(buffered)
+            .with_seekable(byte_len > 0);
+        if byte_len > 0 {
+            builder = builder.with_byte_len(byte_len);
+        }
+        let source = catch_unwind(AssertUnwindSafe(|| builder.build()))
+            .map_err(|_| "Decoder probe panicked".to_string())?
+            .map_err(|e| format!("Failed to decode cached track: {e}"))?;
+        let safe = PanicSafeSource::try_new(source)?;
+        let fmt = (safe.channels().get(), safe.sample_rate().get());
+        let dur = safe.total_duration().map(|d| d.as_secs_f64());
+        Ok((CachedSource::Standard(wrap_dsp(safe, eq_params)), dur, fmt))
+    }
+}
 
 pub fn is_ogg_opus(bytes: &[u8]) -> bool {
     bytes.len() >= 36
@@ -326,6 +453,7 @@ impl<R: Read + Seek> Source for OpusSource<R> {
 /// `seekable` MUST be `false` for in-progress live streams (`GrowingReader`, especially HLS fMP4
 /// where `byte_len == 0`): Symphonia's `IsoMp4Reader` errors with `SeekError(Unseekable)` when
 /// `is_seekable == true` without a known `byte_len`, which makes rodio hit `unreachable!()`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn create_player_from_reader<R>(
     reader: R,
@@ -339,6 +467,37 @@ pub fn create_player_from_reader<R>(
     eq_params: Arc<EqParams>,
     start_paused: bool,
 ) -> Result<(Player, Option<f64>, f64), String>
+where
+    R: Read + Seek + Send + Sync + 'static,
+{
+    create_player_from_reader_with_format(
+        reader,
+        byte_len,
+        seekable,
+        opus,
+        mixer,
+        volume,
+        speed,
+        initial_seek_secs,
+        eq_params,
+        start_paused,
+    )
+    .map(|(player, dur, seek, _fmt)| (player, dur, seek))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_player_from_reader_with_format<R>(
+    reader: R,
+    byte_len: u64,
+    seekable: bool,
+    opus: bool,
+    mixer: &Mixer,
+    volume: f32,
+    speed: f32,
+    initial_seek_secs: f64,
+    eq_params: Arc<EqParams>,
+    start_paused: bool,
+) -> Result<(Player, Option<f64>, f64, (u16, u32)), String>
 where
     R: Read + Seek + Send + Sync + 'static,
 {
@@ -357,15 +516,16 @@ where
             }
         }
         let safe = PanicSafeSource::try_new(source)?;
+        let fmt = (safe.channels().get(), safe.sample_rate().get());
         let dur = safe.total_duration().map(|d| d.as_secs_f64());
         let player = Player::connect_new(mixer);
         player.set_volume(volume.clamp(0.0, 1.0));
-        player.set_speed(speed.clamp(0.5, 2.0));
+        player.set_speed(eq_params.dsp().player_speed(speed));
         if start_paused {
             player.pause();
         }
-        player.append(EqSource::new(safe, eq_params));
-        Ok((player, dur, applied_seek))
+        player.append(wrap_dsp(safe, eq_params));
+        Ok((player, dur, applied_seek, fmt))
     } else {
         let enable_seek = seekable && byte_len > 0;
         let mut builder = Decoder::builder()
@@ -386,15 +546,16 @@ where
             }
         }
         let safe = PanicSafeSource::try_new(source)?;
+        let fmt = (safe.channels().get(), safe.sample_rate().get());
         let dur = safe.total_duration().map(|d| d.as_secs_f64());
         let player = Player::connect_new(mixer);
         player.set_volume(volume.clamp(0.0, 1.0));
-        player.set_speed(speed.clamp(0.5, 2.0));
+        player.set_speed(eq_params.dsp().player_speed(speed));
         if start_paused {
             player.pause();
         }
-        player.append(EqSource::new(safe, eq_params));
-        Ok((player, dur, applied_seek))
+        player.append(wrap_dsp(safe, eq_params));
+        Ok((player, dur, applied_seek, fmt))
     }
 }
 

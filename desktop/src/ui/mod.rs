@@ -12,6 +12,7 @@ pub mod sidebar;
 pub mod theme;
 pub mod titlebar;
 pub mod widgets;
+pub mod lyrics_view; // [audio]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,7 @@ use crossbeam_channel::{Receiver, Sender};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use crate::api::lyrics::fetch_lyrics_for_track; // [audio]
 use crate::api::oauth_login::{
     import_firefox_oauth_token, run_browser_oauth_flow, OAuthLoginMode,
 };
@@ -37,11 +39,12 @@ use crate::i18n::{
     signed_in_oauth_toast, signed_in_toast, tr,
 };
 use crate::models::{
-    AppEvent, LoginBrowserTab, NavTab, Playlist, ProfileTab, RepeatMode, SearchMode, SettingsTab,
-    StreamQuality, Toast, ToastKind, Track, User, UserProfile,
+    AppEvent, LoginBrowserTab, NavTab, NowPlayingPane, Playlist, ProfileTab, RepeatMode,
+    SearchMode, SettingsTab, StreamQuality, Toast, ToastKind, Track, User, UserProfile,
 };
 use crate::platform::{NativeApp, TrayAction, TrayController};
 use crate::ui::backdrop::DynamicBackdrop;
+use crate::ui::lyrics_view::LyricsViewState; // [audio]
 use crate::ui::main_view::{render_main_view, MainViewProps};
 use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
@@ -153,6 +156,10 @@ pub struct MotlyApp {
 
     toast: Option<Toast>,
     explicit_quit: bool,
+
+    // [audio]
+    np_pane: NowPlayingPane,
+    lyrics_state: LyricsViewState,
 }
 
 impl MotlyApp {
@@ -193,6 +200,7 @@ impl MotlyApp {
 
         let eq_params = Arc::new(EqParams::default());
         eq_params.set(config.eq_enabled, &config.eq_gains, config.eq_no_clip);
+        eq_params.dsp().apply_config(&config); // [audio]
 
         let client = SoundCloudClient::new(config.oauth_token.clone(), config.client_id.clone())
             .expect("HTTP client creation");
@@ -233,6 +241,7 @@ impl MotlyApp {
             wake_ui,
         );
         audio.attach_headless_tx(headless.tx.clone());
+        audio.set_next_provider(headless.next_provider()); // [audio]
         media.attach_headless_tx(headless.tx.clone());
         if let Some(ref t) = tray {
             t.attach_headless_tx(headless.tx.clone());
@@ -339,6 +348,9 @@ impl MotlyApp {
             last_frame_time: 0.0,
             toast: None,
             explicit_quit: false,
+            // [audio]
+            np_pane: NowPlayingPane::default(),
+            lyrics_state: LyricsViewState::default(),
         };
 
         if has_saved_token {
@@ -1329,6 +1341,17 @@ impl MotlyApp {
                 AppEvent::AudioEnded => {
                     self.play_next(true);
                 }
+                // [audio]
+                AppEvent::LyricsLoaded { track_id, payload } => {
+                    if self.current_track().map(|t| t.id) == Some(track_id) {
+                        self.lyrics_state = LyricsViewState::Loaded { track_id, payload };
+                    }
+                }
+                AppEvent::LyricsFailed { track_id, error } => {
+                    if self.current_track().map(|t| t.id) == Some(track_id) {
+                        self.lyrics_state = LyricsViewState::Failed { track_id, error };
+                    }
+                }
             }
         }
 
@@ -1490,6 +1513,35 @@ impl MotlyApp {
 
         true
     }
+
+    // [audio] Fetches synced/plain LRCLib lyrics strictly for the currently playing track.
+    fn sync_lyrics_for_active_track(&mut self, force: bool) {
+        let Some(track) = self.current_track() else {
+            self.lyrics_state = LyricsViewState::Idle;
+            return;
+        };
+        if !force && self.lyrics_state.track_id() == Some(track.id) {
+            return;
+        }
+        let track_id = track.id;
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let duration_ms = track.duration_ms;
+        self.lyrics_state = LyricsViewState::Loading { track_id };
+        let tx = self.event_tx.clone();
+        let wake = self.wake_ui_closure();
+        self.rt.spawn(async move {
+            match fetch_lyrics_for_track(&title, &artist, duration_ms).await {
+                Ok(payload) => {
+                    let _ = tx.send(AppEvent::LyricsLoaded { track_id, payload });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppEvent::LyricsFailed { track_id, error });
+                }
+            }
+            wake();
+        });
+    }
 }
 
 impl NativeApp for MotlyApp {
@@ -1563,6 +1615,9 @@ impl NativeApp for MotlyApp {
         let art_url = current_track_cloned
             .as_ref()
             .and_then(|t| t.artwork_url.as_deref());
+        self.artwork.sync_active_hero(art_url); // [audio]
+        self.sync_lyrics_for_active_track(false); // [audio]
+        let sleep_status = self.audio.sleep_status(); // [audio]
         let extracted = self.artwork.accent_for(art_url);
         let target_accent = resolve_accent(self.config.accent_mode, extracted);
         let accent_shifting = self.accent_color != target_accent;
@@ -1607,8 +1662,10 @@ impl NativeApp for MotlyApp {
         let crossfading = self.paint_backdrop(ctx, now, snap.is_playing, art_url, now_playing_t);
 
         // ── 2. Floating Pill Liquid Glass Player Dock (Bottom) ───────────────
-        let eq_or_speed =
-            self.audio.eq_active() || (self.config.playback_speed - 1.0).abs() > 0.01;
+        let eq_or_speed = self.audio.eq_active()
+            || (self.config.playback_speed - 1.0).abs() > 0.01
+            || self.config.normalize_volume
+            || self.config.crossfade_secs >= 0.05;
         let bar_action = render_player_bar(
             ctx,
             PlayerBarProps {
@@ -1629,6 +1686,8 @@ impl NativeApp for MotlyApp {
                 dominant_tint: self.dominant_tint,
                 time: now,
                 lang: self.config.language,
+                // [audio]
+                sleep_status,
             },
         );
 
@@ -1683,6 +1742,9 @@ impl NativeApp for MotlyApp {
         }
         if let Some(aid) = bar_action.open_artist {
             self.open_profile(aid, false);
+        }
+        if let Some(mode) = bar_action.set_sleep_timer {
+            self.audio.set_sleep_timer(mode); // [audio]
         }
 
         // ── 3. Floating Rounded Liquid Glass Sidebar ─────────────────────────
@@ -1802,6 +1864,11 @@ impl NativeApp for MotlyApp {
                 sidebar_hidden,
                 time: now,
                 frameless: self.frameless,
+                // [audio]
+                np_pane: &mut self.np_pane,
+                lyrics: &self.lyrics_state,
+                position_secs: self.drag_seek_secs.unwrap_or(snap.position_secs),
+                sleep_status,
             },
         );
 
@@ -1995,6 +2062,16 @@ impl NativeApp for MotlyApp {
             let msg = tr(self.config.language).toast_track_link_copied;
             self.show_toast(ctx, ToastKind::Success, msg);
         }
+        // [audio]
+        if let Some(secs) = main_action.now_playing.seek_secs {
+            self.seek_to(secs, snap.is_playing);
+        }
+        if main_action.now_playing.retry_lyrics {
+            self.sync_lyrics_for_active_track(true);
+        }
+        if let Some(mode) = main_action.now_playing.set_sleep_timer {
+            self.audio.set_sleep_timer(mode);
+        }
 
         // Handle Settings actions
         let st = main_action.settings;
@@ -2004,6 +2081,12 @@ impl NativeApp for MotlyApp {
                 &self.config.eq_gains,
                 self.config.eq_no_clip,
             );
+        }
+        if st.dsp_changed {
+            self.audio.apply_dsp_config(&self.config); // [audio]
+        }
+        if let Some(mode) = st.set_sleep_timer {
+            self.audio.set_sleep_timer(mode); // [audio]
         }
         if let Some(spd) = st.speed_changed {
             self.audio.set_speed(spd);
@@ -2105,6 +2188,8 @@ impl NativeApp for MotlyApp {
             }
         } else if toast_active {
             ctx.request_repaint_after(Duration::from_millis(66));
+        } else if sleep_status.is_some() && focused {
+            ctx.request_repaint_after(Duration::from_millis(1000)); // [audio]
         }
     }
 }

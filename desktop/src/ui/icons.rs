@@ -32,6 +32,7 @@ pub const LUCIDE_SPEAKER: &str = "M4 4h16v16H4zM12 6h.01M12 10a4 4 0 1 0 0 8a4 4
 pub const LUCIDE_MUSIC: &str = "M9 18V5l12-2v13M6 21a3 3 0 1 0 0-6a3 3 0 1 0 0 6zM18 19a3 3 0 1 0 0-6a3 3 0 1 0 0 6z";
 pub const LUCIDE_CHECK: &str = "M20 6L9 17l-5-5";
 pub const LUCIDE_EXTERNAL_LINK: &str = "M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6";
+pub const LUCIDE_TIMER: &str = "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20zM12 6v6l4 2"; // [audio]
 
 // ── SVG Path Flattening + 4× Supersampled Coverage Rasterizer ─────────────────
 

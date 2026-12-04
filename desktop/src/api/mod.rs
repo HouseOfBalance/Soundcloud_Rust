@@ -5,6 +5,7 @@ pub mod oauth_login;
 pub mod oauth_stream;
 pub mod stream;
 pub mod users;
+pub mod lyrics; // [audio]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

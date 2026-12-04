@@ -11,14 +11,16 @@ use egui::{
 };
 
 use crate::artwork::ArtworkCache;
-use crate::audio::PlaybackSnapshot;
-use crate::i18n::{tr, view_artist_profile_tip, Language};
+use crate::audio::{PlaybackSnapshot, SleepMode, SleepStatus}; // [audio]
+use crate::i18n::{sleep_countdown_short, sleep_status_banner, tr, view_artist_profile_tip, Language}; // [audio]
 use crate::models::{RepeatMode, StreamQuality, Track};
 use crate::ui::icons::{
     paint_heart, paint_lucide, paint_pause, paint_play, paint_repeat_one, LUCIDE_CHEVRON_DOWN,
     LUCIDE_CHEVRON_UP, LUCIDE_QUEUE, LUCIDE_REPEAT, LUCIDE_SHUFFLE, LUCIDE_SKIP_BACK,
-    LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW, LUCIDE_VOLUME_MUTE,
+    LUCIDE_SKIP_FORWARD, LUCIDE_SLIDERS, LUCIDE_TIMER, LUCIDE_VOLUME_HIGH, LUCIDE_VOLUME_LOW,
+    LUCIDE_VOLUME_MUTE,
 };
+use crate::ui::now_playing::render_sleep_popup; // [audio]
 use crate::ui::theme::{
     anim_bool, ease_out_cubic, format_duration_secs, glass, lerp_color, regular, semibold, shade,
     spring_scale, with_alpha, GLASS_MODAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -47,6 +49,8 @@ pub struct PlayerBarProps<'a> {
     pub dominant_tint: Color32,
     pub time: f64,
     pub lang: Language,
+    // [audio]
+    pub sleep_status: Option<SleepStatus>,
 }
 
 #[derive(Default)]
@@ -64,6 +68,8 @@ pub struct PlayerBarAction {
     pub open_queue: bool,
     pub open_audio_settings: bool,
     pub open_artist: Option<u64>,
+    // [audio]
+    pub set_sleep_timer: Option<Option<SleepMode>>,
 }
 
 pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> PlayerBarAction {
@@ -612,8 +618,86 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 action.open_audio_settings = true;
             }
 
-            let time_right = eq_x - 24.0;
+            // [audio] Sleep Timer button + live countdown pill in dock
             let right_min = cx + transport_half + 14.0;
+            let mut time_right = eq_x - 24.0;
+            let sleep_pill_w = if props.sleep_status.is_some() {
+                64.0
+            } else {
+                30.0
+            };
+            let sleep_right = eq_x - 20.0;
+            let sleep_left = sleep_right - sleep_pill_w;
+            if sleep_left > right_min + 6.0 {
+                let sl_rect = Rect::from_min_size(
+                    pos2(sleep_left, cy - 14.0),
+                    vec2(sleep_pill_w, 28.0),
+                );
+                let sl_tip = if let Some(st) = props.sleep_status {
+                    sleep_status_banner(
+                        props.lang,
+                        st.remaining_secs,
+                        st.mode == SleepMode::EndOfTrack,
+                    )
+                } else {
+                    s.sleep_timer_title.to_string()
+                };
+                let sl_resp = ui
+                    .interact(sl_rect, Id::new("motly_bar_sleep"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(sl_tip);
+                let sl_h = ease_out_cubic(anim_bool(
+                    ctx,
+                    sl_resp.id.with("h"),
+                    sl_resp.hovered(),
+                    0.12,
+                ));
+                if let Some(st) = props.sleep_status {
+                    ui.painter().rect_filled(
+                        sl_rect,
+                        CornerRadius::same(14),
+                        with_alpha(props.accent, 0.20 + 0.08 * sl_h),
+                    );
+                    paint_lucide(
+                        ctx,
+                        ui.painter(),
+                        LUCIDE_TIMER,
+                        pos2(sl_rect.left() + 12.0, cy),
+                        13.0,
+                        props.accent,
+                    );
+                    let cd = sleep_countdown_short(
+                        props.lang,
+                        st.remaining_secs,
+                        st.mode == SleepMode::EndOfTrack,
+                    );
+                    ui.painter().text(
+                        pos2(sl_rect.left() + 22.0, cy),
+                        Align2::LEFT_CENTER,
+                        cd,
+                        semibold(11.0),
+                        TEXT_PRIMARY,
+                    );
+                } else {
+                    if sl_h > 0.01 {
+                        ui.painter()
+                            .circle_filled(sl_rect.center(), 14.0, glass(0.11 * sl_h));
+                    }
+                    paint_lucide(
+                        ctx,
+                        ui.painter(),
+                        LUCIDE_TIMER,
+                        sl_rect.center(),
+                        15.5,
+                        lerp_color(TEXT_SECONDARY, Color32::WHITE, sl_h),
+                    );
+                }
+                if let Some(choice) = render_sleep_popup(&sl_resp, props.sleep_status, props.lang) {
+                    action.set_sleep_timer = Some(choice);
+                }
+                time_right = sleep_left - 12.0;
+            }
+
             if duration > 0.0 && time_right - right_min > 86.0 {
                 let time_str = format!(
                     "{} / {}",
