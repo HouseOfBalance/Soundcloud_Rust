@@ -246,14 +246,19 @@ impl MotlyRunner {
         st.gl_state.window.set_visible(false);
         event_loop.set_control_flow(ControlFlow::Wait);
 
-        // Trim UI working set ONCE after the window is hidden and ControlFlow::Wait is active.
-        // Because the UI thread never wakes while hidden, idle pages stay evicted at 0.0% CPU.
+        // Trim UI working set ONCE after the window is hidden and ControlFlow::Wait is active,
+        // ONLY when audio is paused/idle so active rodio/symphonia decoders never page-fault on HDDs.
+        let idle_for_trim = !crate::audio::headless::is_headless_playing_global();
         #[cfg(target_os = "windows")]
-        unsafe {
-            use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        if idle_for_trim {
+            unsafe {
+                use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+                use windows_sys::Win32::System::Threading::GetCurrentProcess;
+                let _ = K32EmptyWorkingSet(GetCurrentProcess());
+            }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = idle_for_trim;
     }
 
     fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
