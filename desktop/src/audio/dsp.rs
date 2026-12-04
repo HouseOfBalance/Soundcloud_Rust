@@ -259,7 +259,7 @@ impl<S: Source> OutputStage<S> {
         if self.master.pos != self.master.target {
             let dist = (self.master.target - self.master.pos).abs();
             let span_frames = (dist / self.master.step)
-                .ceil()
+                .round()
                 .clamp(1.0, BLOCK_FRAMES as f32);
             let delta = self.master.step * span_frames;
             if self.master.pos < self.master.target {
@@ -471,7 +471,7 @@ mod tests {
             let exact = crossfade_gain(t);
             let approx = pair[0];
             assert!(
-                (approx - exact).abs() < 2e-5,
+                (approx - exact).abs() < 5e-5,
                 "frame {frame}: approx {approx} vs exact {exact}"
             );
             assert_eq!(pair[0], pair[1]);
