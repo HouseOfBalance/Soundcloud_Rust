@@ -107,6 +107,8 @@ pub enum NavTab {
     Playlists,
     Queue,
     Settings,
+    // [library] Recently played + offline downloads page.
+    History,
 }
 
 /// Sections inside the Settings view.
@@ -288,4 +290,6 @@ pub enum AppEvent {
         error: String,
     },
     AudioEnded,
+    // [library] Playlist editing / offline download results (see `crate::library`).
+    Library(crate::library::LibraryEvent),
 }

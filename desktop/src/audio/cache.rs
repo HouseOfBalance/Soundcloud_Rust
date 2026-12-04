@@ -56,6 +56,42 @@ pub fn track_filename(track_id: u64) -> String {
     format!("track_{track_id}.audio")
 }
 
+/// Directory holding user-pinned offline tracks. It is a sibling of the LRU audio cache
+/// (`.../cache/offline` next to `.../cache/audio`) so `enforce_limit` / `clear` never touch it.
+pub fn pinned_dir_for(cache_dir: &Path) -> PathBuf {
+    match cache_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("offline"),
+        _ => cache_dir.join("offline"),
+    }
+}
+
+/// Sidecar file name storing the stream quality label of a cached / pinned track.
+pub fn quality_filename(track_id: u64) -> String {
+    format!("track_{track_id}.q")
+}
+
+pub fn quality_label(quality: StreamQuality) -> &'static str {
+    match quality {
+        StreamQuality::Hq256 => "hq256",
+        StreamQuality::Hq160 => "hq160",
+        StreamQuality::SqMp3 => "mp3",
+        StreamQuality::SqOpus => "opus",
+        StreamQuality::Standard => "sq",
+        StreamQuality::Preview => "preview",
+    }
+}
+
+/// Parses a quality sidecar label (unknown labels map to `Standard`, like the cache always did).
+pub fn parse_quality_label(label: &str) -> StreamQuality {
+    match label.trim() {
+        "hq256" => StreamQuality::Hq256,
+        "hq160" => StreamQuality::Hq160,
+        "mp3" => StreamQuality::SqMp3,
+        "opus" => StreamQuality::SqOpus,
+        _ => StreamQuality::Standard,
+    }
+}
+
 fn is_audio_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("audio")
 }
@@ -504,14 +540,22 @@ impl StreamSink for DiskStreamSink {
 #[derive(Clone)]
 pub struct AudioCache {
     pub dir: PathBuf,
+    /// Pinned offline tracks (never LRU-evicted); checked before the LRU cache on playback.
+    pub pinned_dir: PathBuf,
 }
 
 impl AudioCache {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        let cache = Self { dir };
+        let pinned_dir = pinned_dir_for(&dir);
+        let cache = Self { dir, pinned_dir };
         cache.sweep_temp_files();
         cache
+    }
+
+    /// Path of a pinned offline copy of `track_id` (may not exist).
+    pub fn pinned_track_path(&self, track_id: u64) -> PathBuf {
+        self.pinned_dir.join(track_filename(track_id))
     }
 
     pub fn track_path(&self, track_id: u64) -> PathBuf {
@@ -528,36 +572,34 @@ impl AudioCache {
     }
 
     pub fn quality_path(&self, track_id: u64) -> PathBuf {
-        self.dir.join(format!("track_{track_id}.q"))
+        self.dir.join(quality_filename(track_id))
     }
 
     pub fn write_quality(&self, track_id: u64, quality: StreamQuality) {
-        let label = match quality {
-            StreamQuality::Hq256 => "hq256",
-            StreamQuality::Hq160 => "hq160",
-            StreamQuality::SqMp3 => "mp3",
-            StreamQuality::SqOpus => "opus",
-            StreamQuality::Standard => "sq",
-            StreamQuality::Preview => "preview",
-        };
-        let _ = fs::write(self.quality_path(track_id), label);
+        let _ = fs::write(self.quality_path(track_id), quality_label(quality));
     }
 
     pub fn read_quality(&self, track_id: u64) -> StreamQuality {
-        match fs::read_to_string(self.quality_path(track_id))
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("hq256") => StreamQuality::Hq256,
-            Some("hq160") => StreamQuality::Hq160,
-            Some("mp3") => StreamQuality::SqMp3,
-            Some("opus") => StreamQuality::SqOpus,
-            _ => StreamQuality::Standard,
-        }
+        // A pinned offline copy wins over the LRU cache, so report its quality first.
+        let pinned_q = self.pinned_dir.join(quality_filename(track_id));
+        let raw = if self.pinned_track_path(track_id).exists() {
+            fs::read_to_string(&pinned_q)
+                .or_else(|_| fs::read_to_string(self.quality_path(track_id)))
+                .ok()
+        } else {
+            fs::read_to_string(self.quality_path(track_id)).ok()
+        };
+        raw.as_deref()
+            .map(parse_quality_label)
+            .unwrap_or(StreamQuality::Standard)
     }
 
     pub fn resolve_valid_cached(&self, track_id: u64) -> Option<PathBuf> {
+        // Pinned offline downloads play straight from disk without any network access.
+        let pinned = self.pinned_track_path(track_id);
+        if is_valid_cached_file(&pinned) {
+            return Some(pinned);
+        }
         let path = self.track_path(track_id);
         if path.exists() {
             if is_valid_cached_file(&path) {
@@ -823,5 +865,54 @@ mod tests {
         drop(guard);
         assert!(!is_stream_waiting(), "RAII waiting guard must clear on exit");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_tracks_win_playback_and_survive_lru_and_clear() {
+        let root = temp_dir("pinned");
+        let cache = AudioCache::new(root.join("audio"));
+        assert_eq!(cache.pinned_dir, root.join("offline"));
+        fs::create_dir_all(&cache.pinned_dir).unwrap();
+
+        let mut blob = vec![0u8; 700 * 1024];
+        blob[..4].copy_from_slice(b"ID3\x04");
+        let pinned = cache.pinned_track_path(7);
+        fs::write(&pinned, &blob).unwrap();
+        fs::write(
+            cache.pinned_dir.join(quality_filename(7)),
+            quality_label(StreamQuality::Hq160),
+        )
+        .unwrap();
+        fs::write(cache.track_path(7), &blob).unwrap();
+        cache.write_quality(7, StreamQuality::SqMp3);
+        fs::write(cache.track_path(8), &blob).unwrap();
+
+        assert_eq!(cache.resolve_valid_cached(7), Some(pinned.clone()));
+        assert_eq!(cache.read_quality(7), StreamQuality::Hq160);
+
+        cache.enforce_limit(1, None);
+        let _ = cache.clear(None);
+        assert!(pinned.exists(), "pinned file must survive LRU eviction and clear");
+        assert_eq!(cache.stats(), (0, 0));
+        assert_eq!(cache.resolve_valid_cached(7), Some(pinned));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quality_labels_roundtrip_and_pinned_dir_is_cache_sibling() {
+        for q in [
+            StreamQuality::Hq256,
+            StreamQuality::Hq160,
+            StreamQuality::SqMp3,
+            StreamQuality::SqOpus,
+            StreamQuality::Standard,
+        ] {
+            assert_eq!(parse_quality_label(quality_label(q)), q);
+        }
+        assert_eq!(parse_quality_label("preview"), StreamQuality::Standard);
+        assert_eq!(
+            pinned_dir_for(Path::new("/x/cache/audio")),
+            PathBuf::from("/x/cache/offline")
+        );
     }
 }

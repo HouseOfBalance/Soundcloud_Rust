@@ -153,6 +153,9 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             body.add_space(14.0);
 
             // ── Animated Sliding Active Indicator & Primary Navigation ───────
+            let ls = crate::library::strings::lib_tr(props.lang);
+            let (signed_in, history_count) =
+                crate::library::with_ui_ctx(|c| (c.user_id.is_some(), c.history_count));
             let nav_items = [
                 (NavTab::Search, s.nav_search, None),
                 (
@@ -170,6 +173,12 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                     s.nav_queue,
                     (props.queue_count > 0).then_some(props.queue_count),
                 ),
+                // [library]
+                (
+                    NavTab::History,
+                    ls.nav_history,
+                    (history_count > 0).then_some(history_count),
+                ),
             ];
 
             // Pre-paint the sliding active glass pill before text so text stays crisp on top.
@@ -181,6 +190,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                 NavTab::Likes => Some(1),
                 NavTab::Playlists if props.selected_playlist_id.is_none() => Some(2),
                 NavTab::Queue => Some(3),
+                // [library]
+                NavTab::History => Some(4),
                 _ => None,
             };
             if !props.now_playing_open {
@@ -249,7 +260,7 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
             let list_h = (body.available_height() - bottom_reserve).max(0.0);
 
             body.allocate_ui(vec2(body.available_width(), list_h), |ui| {
-                if label_alpha > 0.02 && !props.playlists.is_empty() {
+                if label_alpha > 0.02 && (!props.playlists.is_empty() || signed_in) {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         ui.label(
@@ -257,6 +268,46 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                 .font(semibold(10.5))
                                 .color(with_alpha(TEXT_MUTED, label_alpha)),
                         );
+                        // [library] Quick "+" create playlist button in sidebar header.
+                        if signed_in {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (pr, presp) =
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                    let presp = presp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(ls.new_playlist);
+                                    if presp.hovered() {
+                                        ui.painter().circle_filled(
+                                            pr.center(),
+                                            10.5,
+                                            glass(0.11 * panel_alpha),
+                                        );
+                                    }
+                                    paint_lucide(
+                                        ctx,
+                                        ui.painter(),
+                                        crate::ui::icons::LUCIDE_PLUS,
+                                        pr.center(),
+                                        12.5,
+                                        with_alpha(
+                                            if presp.hovered() {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                            label_alpha,
+                                        ),
+                                    );
+                                    if presp.clicked() {
+                                        crate::library::push_ui_action(
+                                            crate::library::LibraryUiAction::NewPlaylist,
+                                        );
+                                    }
+                                },
+                            );
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -342,6 +393,12 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                 );
                             }
 
+                            // [library]
+                            resp.context_menu(|ui| {
+                                crate::ui::playlist_picker::playlist_context_menu(
+                                    ui, pl, props.lang,
+                                );
+                            });
                             if resp.clicked() {
                                 action.open_playlist = Some(pl.id);
                             }
@@ -453,6 +510,15 @@ fn render_nav_row(
             ui.ctx(),
             ui.painter(),
             LUCIDE_SETTINGS,
+            icon_center,
+            18.0,
+            icon_col,
+        ),
+        // [library]
+        NavTab::History => paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            crate::ui::playlist_picker::LUCIDE_HISTORY,
             icon_center,
             18.0,
             icon_col,

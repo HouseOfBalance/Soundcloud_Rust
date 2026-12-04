@@ -5,6 +5,8 @@ pub mod oauth_login;
 pub mod oauth_stream;
 pub mod stream;
 pub mod users;
+// [library] Playlist create / rename / delete / add-remove tracks / like.
+pub mod playlists_edit;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

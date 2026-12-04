@@ -96,6 +96,8 @@ pub struct MainViewProps<'a> {
     pub sidebar_hidden: bool,
     pub time: f64,
     pub frameless: bool,
+    // [library]
+    pub library: &'a mut crate::library::LibraryState,
 }
 
 #[derive(Default)]
@@ -219,6 +221,8 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                 },
                 if props.profile_view_open {
                     *props.profile_tab as u8
+                } else if props.active_tab == NavTab::History {
+                    u8::from(props.library.history_offline_tab)
                 } else {
                     *props.settings_tab as u8
                 },
@@ -372,6 +376,18 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
                             },
                         );
                     }
+                    // [library]
+                    NavTab::History => crate::ui::history_view::render_history_tab(
+                        &mut body,
+                        props.library,
+                        current_id,
+                        props.is_playing,
+                        compact,
+                        props.artwork,
+                        props.accent,
+                        props.time,
+                        lang,
+                    ),
                 }
             }
         });
@@ -806,6 +822,16 @@ fn render_likes_tab(
             }
 
             if !tracks.is_empty() {
+                // [library] Pin / download all liked tracks for offline playback.
+                let ls = crate::library::strings::lib_tr(lang);
+                if pill_button(ui, ls.download_btn, false, accent)
+                    .on_hover_text(ls.download_offline)
+                    .clicked()
+                {
+                    crate::library::push_ui_action(crate::library::LibraryUiAction::Pin(
+                        tracks.to_vec(),
+                    ));
+                }
                 if pill_button(ui, s.shuffle_btn, false, accent).clicked() {
                     action.play_shuffled_list = Some(tracks.to_vec());
                 }
@@ -1051,6 +1077,17 @@ fn render_playlists_tab(
             if rresp.clicked() && !busy {
                 action.refresh_playlists = true;
             }
+            // [library] Create new playlist dialog button.
+            if pill_button(
+                ui,
+                crate::library::strings::lib_tr(lang).new_playlist,
+                true,
+                accent,
+            )
+            .clicked()
+            {
+                crate::library::push_ui_action(crate::library::LibraryUiAction::NewPlaylist);
+            }
         });
     });
 
@@ -1153,38 +1190,31 @@ fn render_queue_tab(
         return;
     }
 
-    ScrollArea::vertical()
-        .id_salt("motly_queue_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, t) in queue.iter().enumerate() {
-                let r = track_row(
-                    ui,
-                    ("q_row", i, t.id),
-                    i,
-                    t,
-                    queue_index == Some(i),
-                    is_playing,
-                    true,
-                    compact,
-                    artwork,
-                    accent,
-                    time,
-                    lang,
-                );
-                if r.play {
-                    action.play_queue_index = Some(i);
-                }
-                if r.toggle_like {
-                    action.toggle_like = Some((t.id, !t.liked));
-                }
-                if r.remove {
-                    action.remove_queue_index = Some(i);
-                }
-                if let Some(aid) = r.open_artist {
-                    action.open_artist = Some(aid);
-                }
-            }
-            ui.add_space(20.0);
-        });
+    // [library] Drag-and-drop reorderable Queue list.
+    if queue.len() > 1 {
+        ui.label(
+            egui::RichText::new(crate::library::strings::lib_tr(lang).queue_drag_hint)
+                .font(regular(12.0))
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+    }
+    let q_act = crate::ui::playlist_picker::render_reorderable_queue_list(
+        ui,
+        "motly_queue_scroll",
+        queue,
+        queue_index,
+        is_playing,
+        compact,
+        artwork,
+        accent,
+        time,
+        lang,
+    );
+    action.play_queue_index = q_act.play_index;
+    action.toggle_like = q_act.toggle_like;
+    action.remove_queue_index = q_act.remove_index;
+    if let Some(aid) = q_act.open_artist {
+        action.open_artist = Some(aid);
+    }
 }

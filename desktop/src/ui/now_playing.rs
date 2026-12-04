@@ -3,7 +3,7 @@
 //! backdrop with large shadowed album art + metadata on the left and a sleek
 //! scrollable Up Next queue panel on the right.
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, ScrollArea, Sense, Ui, Vec2};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Rect, Sense, Ui, Vec2};
 
 use crate::artwork::ArtworkCache;
 use crate::i18n::{tr, view_artist_profile_tip, Language};
@@ -17,7 +17,7 @@ use crate::ui::theme::{
 };
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
-    paint_artwork_hero, paint_liquid_glass_card, quality_pill, soft_shadow, track_row,
+    paint_artwork_hero, paint_liquid_glass_card, quality_pill, soft_shadow,
 };
 
 pub struct NowPlayingProps<'a> {
@@ -330,44 +330,44 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                 if sresp.clicked() {
                     action.shuffle_queue = true;
                 }
+                // [library] Add current track to playlist / download for offline.
+                crate::ui::playlist_picker::now_playing_header_buttons(
+                    ui,
+                    Some(track),
+                    props.accent,
+                    props.lang,
+                );
             });
         });
 
-        rui.add_space(8.0);
-        ScrollArea::vertical()
-            .id_salt("motly_np_queue")
-            .auto_shrink([false, false])
-            .show(&mut rui, |ui| {
-                for (i, item) in props.queue.iter().enumerate() {
-                    let is_cur = props.queue_index == Some(i);
-                    let r = track_row(
-                        ui,
-                        ("np_q", i, item.id),
-                        i,
-                        item,
-                        is_cur,
-                        props.is_playing,
-                        true,
-                        props.compact_rows,
-                        props.artwork,
-                        props.accent,
-                        props.time,
-                        props.lang,
-                    );
-                    if r.play {
-                        action.play_queue_index = Some(i);
-                    }
-                    if r.toggle_like {
-                        action.toggle_like = Some((item.id, !item.liked));
-                    }
-                    if r.remove {
-                        action.remove_queue_index = Some(i);
-                    }
-                    if let Some(aid) = r.open_artist {
-                        action.open_artist = Some(aid);
-                    }
-                }
-            });
+        // [library] Drag-and-drop reorderable Up Next list.
+        if props.queue.len() > 1 {
+            rui.add_space(2.0);
+            rui.label(
+                egui::RichText::new(crate::library::strings::lib_tr(props.lang).queue_drag_hint)
+                    .font(regular(11.0))
+                    .color(TEXT_MUTED),
+            );
+        }
+        rui.add_space(6.0);
+        let q_act = crate::ui::playlist_picker::render_reorderable_queue_list(
+            &mut rui,
+            "motly_np_queue",
+            props.queue,
+            props.queue_index,
+            props.is_playing,
+            props.compact_rows,
+            props.artwork,
+            props.accent,
+            props.time,
+            props.lang,
+        );
+        action.play_queue_index = q_act.play_index;
+        action.toggle_like = q_act.toggle_like;
+        action.remove_queue_index = q_act.remove_index;
+        if let Some(aid) = q_act.open_artist {
+            action.open_artist = Some(aid);
+        }
     }
 
     action
