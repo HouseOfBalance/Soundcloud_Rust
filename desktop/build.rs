@@ -58,14 +58,32 @@ fn main() {
         "windres"
     };
 
+    // Use `.current_dir(&assets_dir)` (UTF-16 `CreateProcessW` on Windows) with relative
+    // `"app.rc"` and `"--use-temp-file"` so checkouts under non-ASCII paths (e.g.
+    // `C:\Users\TRẦN VĂN HƯNG\...`) never fail MinGW `windres` ANSI `_popen` preprocessing.
+    let windres_out = if obj_path.as_os_str().is_ascii() {
+        obj_path.clone()
+    } else if let Ok(rel) = obj_path.strip_prefix(&manifest_dir) {
+        PathBuf::from("..").join(rel)
+    } else if let Some(rel) = manifest_dir
+        .parent()
+        .and_then(|parent| obj_path.strip_prefix(parent).ok())
+    {
+        PathBuf::from("..").join("..").join(rel)
+    } else {
+        obj_path.clone()
+    };
+
     let status = Command::new(windres)
+        .current_dir(&assets_dir)
+        .arg("--use-temp-file")
         .arg("-I")
-        .arg(&assets_dir)
-        .arg(&rc_path)
+        .arg(".")
+        .arg("app.rc")
         .arg("-O")
         .arg("coff")
         .arg("-o")
-        .arg(&obj_path)
+        .arg(&windres_out)
         .status();
 
     match status {
