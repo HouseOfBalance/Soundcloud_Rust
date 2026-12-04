@@ -751,6 +751,134 @@ fn render_storage_tab(
             });
         },
     );
+
+    // [library] Pinned offline downloads management card (exempt from LRU cache limit).
+    let ls = crate::library::strings::lib_tr(lang);
+    let (off_count, off_bytes) = crate::library::offline::stats();
+    let (entries, _) = crate::library::offline::snapshot();
+    let (dl_running, dl_waiting) = crate::library::offline::activity();
+    let off_dir = crate::library::offline::dir().display().to_string();
+    if dl_running {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    section_card(ui, ls.offline_storage_title, ls.offline_storage_sub, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::library::strings::offline_stats_label(
+                        lang, off_count, off_bytes,
+                    ))
+                    .font(semibold(15.0))
+                    .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(cache_folder_label(lang, &off_dir))
+                        .font(regular(12.0))
+                        .color(TEXT_MUTED),
+                );
+                if dl_running {
+                    ui.label(
+                        egui::RichText::new(crate::library::strings::downloading_status(
+                            lang, dl_waiting,
+                        ))
+                        .font(regular(12.0))
+                        .color(accent),
+                    );
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if (!entries.is_empty() || dl_running)
+                    && pill_button(ui, ls.remove_all_downloads, false, accent).clicked()
+                {
+                    crate::library::push_ui_action(crate::library::LibraryUiAction::UnpinAll);
+                }
+                if pill_button(ui, ls.manage_offline, true, accent).clicked() {
+                    crate::library::push_ui_action(crate::library::LibraryUiAction::OpenOffline);
+                }
+            });
+        });
+
+        if !entries.is_empty() {
+            ui.add_space(12.0);
+            ScrollArea::vertical()
+                .id_salt("motly_storage_offline_list")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for e in &entries {
+                        if !crate::library::offline::is_pinned(e.track.id) {
+                            continue;
+                        }
+                        let (row_r, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(row_r, CornerRadius::same(9), glass(0.05));
+                        let xr = Rect::from_center_size(
+                            pos2(row_r.right() - 20.0, row_r.center().y),
+                            vec2(26.0, 26.0),
+                        );
+                        let xresp = ui
+                            .interact(
+                                xr,
+                                Id::new(("motly_off_rm", e.track.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(ls.remove_download);
+                        if xresp.hovered() {
+                            ui.painter().circle_filled(xr.center(), 12.0, glass(0.12));
+                        }
+                        paint_lucide(
+                            ui.ctx(),
+                            ui.painter(),
+                            crate::ui::icons::LUCIDE_X,
+                            xr.center(),
+                            13.5,
+                            if xresp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        );
+                        if xresp.clicked() {
+                            crate::library::push_ui_action(
+                                crate::library::LibraryUiAction::Unpin(e.track.id),
+                            );
+                        }
+
+                        let q_badge =
+                            crate::audio::cache::parse_quality_label(&e.quality).badge();
+                        let meta = format!(
+                            "{q_badge} · {:.1} MB",
+                            e.bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        let meta_g = ui.painter().layout_no_wrap(
+                            meta,
+                            regular(11.0),
+                            TEXT_MUTED,
+                        );
+                        let meta_x = xr.left() - 8.0 - meta_g.size().x;
+                        ui.painter().galley(
+                            pos2(meta_x, row_r.center().y - meta_g.size().y * 0.5),
+                            meta_g,
+                            TEXT_MUTED,
+                        );
+
+                        let title_w = (meta_x - (row_r.left() + 12.0) - 10.0).max(60.0);
+                        let line = format!("{} — {}", e.track.title, e.track.artist);
+                        crate::ui::widgets::text_elided(
+                            ui,
+                            pos2(row_r.left() + 12.0, row_r.center().y - 8.0),
+                            &line,
+                            regular(12.5),
+                            TEXT_PRIMARY,
+                            title_w,
+                        );
+                    }
+                });
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

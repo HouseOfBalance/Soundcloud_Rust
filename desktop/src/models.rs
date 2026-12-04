@@ -111,6 +111,8 @@ pub enum NavTab {
     Settings,
     /// [discover] Home: Stream feed + Charts.
     Home,
+    // [library] Recently played + offline downloads page.
+    History,
 }
 
 /// Sections inside the Settings view.
@@ -294,4 +296,6 @@ pub enum AppEvent {
     AudioEnded,
     /// [discover] Radio / Home / Playlist search / Resolve / Waveform results.
     Discover(crate::api::discover::DiscoverEvent),
+    // [library] Playlist editing / offline download results (see `crate::library`).
+    Library(crate::library::LibraryEvent),
 }

@@ -1312,6 +1312,102 @@ impl AudioEngine {
             duration_secs,
         }
     }
+
+    // [library] Starts playback at a restored session offset (from disk if cached/pinned, else stream).
+    pub fn play_track_from_offset(
+        &self,
+        client: SoundCloudClient,
+        req: PlayTrackRequest,
+        offset_secs: f64,
+    ) -> u64 {
+        if !offset_secs.is_finite() || offset_secs <= 0.5 {
+            return self.play_track(client, req);
+        }
+        let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.loading_gen.store(generation, Ordering::Release);
+        self.seek_gen.fetch_add(1, Ordering::AcqRel);
+        *lock_unpoisoned(&self.pending_seek) = None;
+        self.abort_active_live();
+
+        let engine = self.clone();
+        let fallback_duration = (req.duration_hint_ms as f64) / 1000.0;
+        let clamped_offset = if fallback_duration > 0.0 {
+            offset_secs.clamp(0.0, fallback_duration)
+        } else {
+            offset_secs.max(0.0)
+        };
+
+        self.rt.spawn(async move {
+            engine.ensure_output_ready().await;
+
+            if let Some(cached) = engine.cache.resolve_valid_cached(req.track_id) {
+                let engine_clone = engine.clone();
+                let path_clone = cached.clone();
+                let speed = *lock_unpoisoned(&engine.speed);
+                let res = tokio::task::spawn_blocking(move || {
+                    engine_clone.build_player_from_file_at_offset(
+                        &path_clone,
+                        false,
+                        speed,
+                        clamped_offset,
+                    )
+                })
+                .await
+                .map_err(|e| format!("Audio decode join failed: {e}"))
+                .and_then(|r| r);
+
+                if engine.load_gen.load(Ordering::Acquire) != generation {
+                    if let Ok((p, _, _)) = res {
+                        p.stop();
+                    }
+                    return;
+                }
+                if let Ok((player, decoded_dur, applied_seek)) = res {
+                    if !is_poisoned_preview_cache(fallback_duration, decoded_dur) {
+                        let dur = decoded_dur.unwrap_or(fallback_duration).max(fallback_duration);
+                        let quality = engine.cache.read_quality(req.track_id);
+                        engine.commit_player(
+                            generation,
+                            player,
+                            ActiveSource {
+                                track_id: req.track_id,
+                                cached_path: Some(cached),
+                                duration_secs: dur,
+                                base_offset_secs: applied_seek,
+                                last_wall_pos_secs: 0.0,
+                                prefer_hq: req.prefer_hq,
+                                cache_limit_mb: req.cache_limit_mb,
+                                client: Some(client),
+                                live: None,
+                            },
+                            applied_seek,
+                        );
+                        let _ = engine
+                            .event_tx
+                            .send(AppEvent::TrackLoadReady { generation, quality });
+                        (engine.repaint_notify)();
+                        return;
+                    }
+                    player.stop();
+                }
+            }
+
+            engine
+                .stream_from_offset_pipeline(
+                    client,
+                    req.track_id,
+                    clamped_offset,
+                    fallback_duration,
+                    req.prefer_hq,
+                    req.cache_limit_mb,
+                    false,
+                    generation,
+                )
+                .await;
+        });
+
+        generation
+    }
 }
 
 #[cfg(test)]

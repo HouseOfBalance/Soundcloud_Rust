@@ -16,6 +16,9 @@ pub mod widgets;
 pub mod discover;
 pub mod home_view;
 pub mod waveform;
+// [library]
+pub mod history_view;
+pub mod playlist_picker;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,9 +160,10 @@ pub struct MotlyApp {
 
     toast: Option<Toast>,
     explicit_quit: bool,
-
     // [discover] Home / Radio / Playlist search / Resolve / Waveform state
     discover: discover::DiscoverState,
+    // [library]
+    library: crate::library::LibraryState,
 }
 
 impl MotlyApp {
@@ -347,7 +351,12 @@ impl MotlyApp {
             toast: None,
             explicit_quit: false,
             discover: discover::DiscoverState::default(), // [discover]
+            // [library]
+            library: crate::library::LibraryState::default(),
         };
+
+        // [library] Restore session (paused at saved position), history and offline manifest.
+        app.init_library();
 
         if has_saved_token {
             app.trigger_verify_auth();
@@ -428,8 +437,13 @@ impl MotlyApp {
     }
 
     fn seek_to(&mut self, secs: f64, is_playing: bool) {
-        self.audio.seek_async(self.client.clone(), secs);
+        let has_track = self.audio.snapshot().has_track;
+        if has_track {
+            self.audio.seek_async(self.client.clone(), secs);
+        }
         self.media.set_playback(is_playing, secs.max(0.0));
+        // [library]
+        self.on_library_seek(secs, has_track);
     }
 
     fn trigger_verify_auth(&mut self) {
@@ -955,6 +969,8 @@ impl MotlyApp {
             },
         );
         self.sync_headless();
+        // [library]
+        self.on_library_play_started(&track);
     }
 
     fn play_next(&mut self, from_ended: bool) {
@@ -1004,8 +1020,8 @@ impl MotlyApp {
             self.media.set_playback(now_playing, snap.position_secs);
             self.last_media_playing = Some(now_playing);
         } else if !self.queue.is_empty() {
-            let idx = self.queue_index.unwrap_or(0);
-            self.play_queue_at(idx);
+            // [library] Resume at saved session offset on first play, else start at 0.0s.
+            self.start_or_resume_queue();
         }
     }
 
@@ -1063,6 +1079,8 @@ impl MotlyApp {
             }
         }
         self.discover_apply_like_state(track_id, liked); // [discover]
+        // [library]
+        self.on_library_like_changed(track_id, liked);
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -1361,6 +1379,10 @@ impl MotlyApp {
                     self.play_next(true);
                 }
                 AppEvent::Discover(ev) => self.discover_handle_event(ctx, ev), // [discover]
+                // [library]
+                AppEvent::Library(lib_ev) => {
+                    self.handle_library_event(ctx, lib_ev);
+                }
             }
         }
 
@@ -1398,6 +1420,8 @@ impl MotlyApp {
                 TrayAction::Next => self.play_next(false),
                 TrayAction::Previous => self.play_prev(),
                 TrayAction::Quit => {
+                    // [library]
+                    self.save_library_session_on_exit();
                     self.explicit_quit = true;
                     self.audio.stop();
                 }
@@ -1538,6 +1562,8 @@ impl NativeApp for MotlyApp {
     }
 
     fn on_hide_to_tray(&mut self, ctx: &egui::Context, _window: &Window) {
+        // [library]
+        self.on_library_hide();
         self.sync_headless();
         self.artwork.release_gpu_textures();
         self.backdrop.release_texture();
@@ -1551,9 +1577,13 @@ impl NativeApp for MotlyApp {
         if let Some(ref tray) = self.tray {
             tray.mark_shown();
         }
+        // [library]
+        self.on_library_restore();
     }
 
     fn on_exit(&mut self) {
+        // [library]
+        self.save_library_session_on_exit();
         self.audio.stop();
     }
 
@@ -1578,6 +1608,8 @@ impl NativeApp for MotlyApp {
             snap.position_secs = 108.0;
             snap.duration_secs = 222.0;
         }
+        // [library]
+        self.prepare_library_frame(&mut snap);
         let current_track_cloned = self.current_track().cloned();
 
         if snap.has_track && self.last_media_playing != Some(snap.is_playing) {
@@ -1836,6 +1868,8 @@ impl NativeApp for MotlyApp {
                 time: now,
                 frameless: self.frameless,
                 discover: &mut self.discover, // [discover]
+                // [library]
+                library: &mut self.library,
             },
         );
 
@@ -2119,6 +2153,9 @@ impl NativeApp for MotlyApp {
             self.sync_headless();
         }
 
+        // [library] Drain widget actions, render playlist dialogs, and persist session/history.
+        let lib_downloading = self.finish_library_frame(ctx, now, &snap);
+
         // ── 5. Frameless Window Controls + Toast Overlay ─────────────────────
         render_window_controls(ctx, self.frameless, self.config.language);
         let toast_active = self.render_toast(ctx, now);
@@ -2140,7 +2177,7 @@ impl NativeApp for MotlyApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
-        } else if toast_active {
+        } else if toast_active || lib_downloading {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
     }

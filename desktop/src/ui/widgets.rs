@@ -451,6 +451,9 @@ pub struct TrackRowAction {
     pub enqueue: bool,
     pub remove: bool,
     pub open_artist: Option<u64>,
+    // [library]
+    pub row_rect: Option<Rect>,
+    pub dragging: bool,
 }
 
 /// Row height used by `track_row` (keep in sync).
@@ -508,7 +511,16 @@ pub fn track_row(
     let row_h = if compact { 48.0 } else { 58.0 };
     let art_side = if compact { 36.0 } else { 44.0 };
     let row_w = ui.available_width().max(260.0);
-    let (rect, row_resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+    // [library] Queue rows use click_and_drag for drag-and-drop reordering.
+    let offline_rows = crate::library::with_ui_ctx(|c| c.offline_rows);
+    let in_queue = show_remove && !offline_rows;
+    let sense = if in_queue {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, row_resp) = ui.allocate_exact_size(vec2(row_w, row_h), sense);
+    act.row_rect = Some(rect);
     if !ui.is_rect_visible(rect) {
         return act;
     }
@@ -611,8 +623,11 @@ pub fn track_row(
     let extra_center = pos2(like_center.x - 32.0, rect.center().y);
     let extra_rect = Rect::from_center_size(extra_center, vec2(28.0, 28.0));
     let mut consumed_click = like_resp.clicked();
+    let ls = crate::library::strings::lib_tr(lang);
     if pointer_in_row || ui.rect_contains_pointer(extra_rect) {
-        let tip = if show_remove {
+        let tip = if show_remove && offline_rows {
+            ls.remove_download
+        } else if show_remove {
             s.remove_from_queue_tip
         } else {
             s.add_to_queue_tip
@@ -645,9 +660,95 @@ pub fn track_row(
         }
     }
 
+    // [library] Hover "Play next" button (non-queue rows) & Move Up/Down buttons (queue rows).
+    let mut leftmost_btn_x = extra_rect.left();
+    if !show_remove && pointer_in_row && rect.width() >= 420.0 {
+        let pn_center = pos2(extra_center.x - 30.0, rect.center().y);
+        let pn_rect = Rect::from_center_size(pn_center, vec2(28.0, 28.0));
+        leftmost_btn_x = pn_rect.left();
+        let pn_resp = ui
+            .interact(pn_rect, id.with("play_next"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(ls.play_next);
+        let pnh = ease_out_cubic(anim_bool(ui.ctx(), id.with("pnh"), pn_resp.hovered(), 0.12));
+        if pnh > 0.01 {
+            ui.painter()
+                .circle_filled(pn_center, 13.0, glass(0.12 * pnh));
+        }
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            crate::ui::playlist_picker::LUCIDE_PLAY_NEXT,
+            pn_center,
+            14.5,
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, pnh),
+        );
+        if pn_resp.clicked() {
+            consumed_click = true;
+            crate::library::push_ui_action(crate::library::LibraryUiAction::PlayNext(vec![
+                track.clone(),
+            ]));
+        }
+    } else if in_queue && pointer_in_row && rect.width() >= 400.0 {
+        use crate::ui::icons::{LUCIDE_CHEVRON_DOWN, LUCIDE_CHEVRON_UP};
+        let dn_center = pos2(extra_center.x - 26.0, rect.center().y);
+        let dn_rect = Rect::from_center_size(dn_center, vec2(24.0, 24.0));
+        let up_center = pos2(dn_center.x - 24.0, rect.center().y);
+        let up_rect = Rect::from_center_size(up_center, vec2(24.0, 24.0));
+        leftmost_btn_x = up_rect.left();
+
+        let dn_resp = ui
+            .interact(dn_rect, id.with("q_dn"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(ls.move_down);
+        if dn_resp.hovered() {
+            ui.painter().circle_filled(dn_center, 11.5, glass(0.12));
+        }
+        paint_lucide(
+            ui.ctx(),
+            ui.painter(),
+            LUCIDE_CHEVRON_DOWN,
+            dn_center,
+            14.0,
+            if dn_resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+        if dn_resp.clicked() {
+            consumed_click = true;
+            crate::library::push_ui_action(crate::library::LibraryUiAction::QueueMove {
+                from: index,
+                to: index.saturating_add(1),
+            });
+        }
+
+        if index > 0 {
+            let up_resp = ui
+                .interact(up_rect, id.with("q_up"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(ls.move_up);
+            if up_resp.hovered() {
+                ui.painter().circle_filled(up_center, 11.5, glass(0.12));
+            }
+            paint_lucide(
+                ui.ctx(),
+                ui.painter(),
+                LUCIDE_CHEVRON_UP,
+                up_center,
+                14.0,
+                if up_resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            );
+            if up_resp.clicked() {
+                consumed_click = true;
+                crate::library::push_ui_action(crate::library::LibraryUiAction::QueueMove {
+                    from: index,
+                    to: index - 1,
+                });
+            }
+        }
+    }
+
     // Track title & artist
     let text_x = art_rect.right() + 14.0;
-    let text_max_w = (extra_rect.left() - text_x - 10.0).max(60.0);
+    let text_max_w = (leftmost_btn_x - text_x - 10.0).max(60.0);
     let title_col = if is_current { accent } else { TEXT_PRIMARY };
     let title_y = if compact {
         rect.center().y - 16.5
@@ -670,7 +771,7 @@ pub fn track_row(
 
     if track.is_go_plus {
         let badge_pos = pos2(title_rect.right() + 8.0, title_rect.center().y);
-        if badge_pos.x + 34.0 < extra_rect.left() {
+        if badge_pos.x + 34.0 < leftmost_btn_x {
             let b_rect = Rect::from_center_size(badge_pos + vec2(15.0, 0.0), vec2(32.0, 16.0));
             ui.painter()
                 .rect_filled(b_rect, CornerRadius::same(5), with_alpha(GREEN_GO, 0.16));
@@ -684,13 +785,24 @@ pub fn track_row(
         }
     }
 
+    // [library] Offline pin / download indicator before artist subtitle.
+    let pin_shown =
+        crate::library::offline::pin_state(track.id) != crate::library::offline::PinState::NotPinned;
+    let (artist_x, artist_max_w) = if pin_shown {
+        let badge_c = pos2(text_x + 6.5, artist_y + if compact { 7.5 } else { 8.0 });
+        crate::ui::playlist_picker::paint_pin_badge(ui, badge_c, track.id, accent, time, lang);
+        (text_x + 18.0, (text_max_w - 18.0).max(40.0))
+    } else {
+        (text_x, text_max_w)
+    };
+
     let artist_rect = text_elided(
         ui,
-        pos2(text_x, artist_y),
+        pos2(artist_x, artist_y),
         &track.artist,
         regular(if compact { 12.0 } else { 12.5 }),
         TEXT_SECONDARY,
-        text_max_w,
+        artist_max_w,
     );
     if let Some(aid) = track.artist_id.filter(|&id| id > 0) {
         let art_click_r = artist_rect.expand2(vec2(2.0, 2.0));
@@ -698,6 +810,9 @@ pub fn track_row(
             .interact(art_click_r, id.with("artist_link"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(view_artist_profile_tip(lang, &track.artist));
+        art_link.context_menu(|ui| {
+            crate::ui::playlist_picker::track_context_menu(ui, track, index, in_queue, lang);
+        });
         if art_link.hovered() {
             ui.painter().line_segment(
                 [
@@ -713,6 +828,12 @@ pub fn track_row(
         }
     }
 
+    row_resp.context_menu(|ui| {
+        crate::ui::playlist_picker::track_context_menu(ui, track, index, in_queue, lang);
+    });
+    if in_queue && row_resp.dragged() && !consumed_click {
+        act.dragging = true;
+    }
     if row_resp.clicked() && !consumed_click {
         act.play = true;
     }
@@ -805,6 +926,10 @@ pub fn playlist_card(
         art_side - 4.0,
     );
 
+    // [library] Right-click playlist card menu (download, rename, delete, like).
+    resp.context_menu(|ui| {
+        crate::ui::playlist_picker::playlist_context_menu(ui, playlist, lang);
+    });
     if resp.clicked() && !play_clicked {
         act.open = true;
     }
@@ -946,6 +1071,8 @@ pub fn render_playlist_detail(
                         act.play_shuffled = Some(pl.tracks.clone());
                     }
                 }
+                // [library] Download, rename/delete own playlist, or like/unlike others'.
+                crate::ui::playlist_picker::playlist_toolbar(ui, pl, accent, lang);
             });
         });
     });
@@ -959,6 +1086,8 @@ pub fn render_playlist_detail(
         return act;
     }
 
+    // [library] Enable "Remove from this playlist" in track row menus for owned playlists.
+    crate::library::set_row_playlist(Some((pl.id, crate::library::playlist_is_owned(pl))));
     egui::ScrollArea::vertical()
         .id_salt(("motly_pl_tracks", pl.id))
         .auto_shrink([false, false])
@@ -995,6 +1124,7 @@ pub fn render_playlist_detail(
             virtual_rows_end(ui, pl.tracks.len(), &rows, compact);
             ui.add_space(20.0);
         });
+    crate::library::set_row_playlist(None);
 
     act
 }

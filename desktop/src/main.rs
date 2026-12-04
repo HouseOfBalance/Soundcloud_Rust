@@ -8,6 +8,8 @@ mod i18n;
 mod models;
 mod platform;
 mod ui;
+// [library] Session restore, history, playlist editing glue, offline pinning.
+mod library;
 
 use std::io::Write;
 use std::path::PathBuf;
