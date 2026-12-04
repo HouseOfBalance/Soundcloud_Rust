@@ -2592,7 +2592,7 @@ mod tests {
                 "artists": [{"name": "The Weeknd"}],
                 "duration": 200040,
                 "coverArt": { "sources": [{"url": "https://i.scdn.co/image/cover1"}] }
-            }}}}}"#;
+            }}}}}}"#;
         match parse_spotify_embed_json(track_json, SpotifyKind::Track, "0VjIjW4GlUZAMYd2vXMi3b")
             .expect("single track")
         {
