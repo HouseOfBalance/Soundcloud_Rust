@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+/desktop/target/
+
+# Runtime config & cache
+config.json
+cache/
+
+# Environment & logs
+.env
+.env.*
+*.log
+
+# OS, editor & local debug screenshots
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.serena/
+Screenshot*.png

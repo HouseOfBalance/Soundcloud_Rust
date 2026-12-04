@@ -1,0 +1,64 @@
+name: Release Windows Binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.7.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Native MSVC Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Setup MSVC toolchain & Windows SDK (rc.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust stable with Windows MSVC target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+
+      - name: Build Windows MSVC release binary
+        working-directory: desktop
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Prepare release artifacts
+        shell: bash
+        run: |
+          mkdir -p release-dist
+          cp desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe release-dist/motly-scl.exe
+          cp THIRD_PARTY_NOTICES.md release-dist/THIRD_PARTY_NOTICES.md
+          cp LICENSE release-dist/LICENSE
+          (cd release-dist && sha256sum motly-scl.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ inputs.tag }}" \
+            release-dist/motly-scl.exe \
+            release-dist/SHA256SUMS.txt \
+            release-dist/THIRD_PARTY_NOTICES.md \
+            release-dist/LICENSE \
+            --title "MotlySCL ${{ inputs.tag }}" \
+            --generate-notes

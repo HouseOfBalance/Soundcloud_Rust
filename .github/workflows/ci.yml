@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    name: Rust Test, Clippy & Windows Target Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 & ALSA headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mingw-w64 pkg-config libasound2-dev
+
+      - name: Install Rust stable with Windows GNU target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run Clippy for Windows target
+        run: cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+
+      - name: Check Windows target compilation
+        run: cargo check --locked --target x86_64-pc-windows-gnu
