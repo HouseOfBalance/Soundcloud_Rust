@@ -78,6 +78,7 @@ impl SleepTimer {
         was_fading
     }
 
+    #[allow(dead_code)]
     pub fn is_armed(&self) -> bool {
         self.armed_flag.load(Ordering::Acquire)
     }
