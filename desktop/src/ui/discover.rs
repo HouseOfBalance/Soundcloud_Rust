@@ -206,10 +206,9 @@ impl MotlyApp {
 
     fn discover_save_taste(&mut self) {
         let now = unix_now();
-        let _ = self
-            .discover
+        self.discover
             .taste
-            .save_atomic(&self.discover.taste_path, now);
+            .save_background(&self.discover.taste_path, now);
         self.discover.taste_rev = self.discover.taste_rev.wrapping_add(1).max(1);
         let summary = self.discover.taste.summary(now);
         self.discover.taste_summary = summary;

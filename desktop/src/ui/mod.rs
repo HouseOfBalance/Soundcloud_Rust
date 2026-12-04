@@ -483,7 +483,7 @@ impl MotlyApp {
     }
 
     fn save_config(&self) {
-        let _ = self.config.save_to(&self.cfg_path);
+        self.config.save_to_background(self.cfg_path.clone());
     }
 
     fn current_track(&self) -> Option<&Track> {
