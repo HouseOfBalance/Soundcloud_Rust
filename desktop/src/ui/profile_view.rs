@@ -630,7 +630,15 @@ pub fn render_profile_view(ui: &mut Ui, props: ProfileViewProps<'_>) -> ProfileV
                         let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32)
                             / cols as f32)
                             .max(150.0);
+                        let card_h = card_w + 58.0;
                         for chunk in props.playlists.chunks(cols) {
+                            let row_rect =
+                                Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
+                            if !ui.is_rect_visible(row_rect) {
+                                let _ = ui.allocate_space(vec2(avail, card_h));
+                                ui.add_space(10.0);
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for pl in chunk {

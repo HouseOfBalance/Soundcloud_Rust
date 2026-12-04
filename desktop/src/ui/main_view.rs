@@ -4,6 +4,8 @@
 //! - Clean edge-to-edge Search, Liked Tracks, Playlists (grid + detail hero), Queue,
 //!   and Settings pages — and hides the search bar completely when Now Playing is open.
 
+use std::sync::Arc;
+
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, Vec2,
@@ -31,7 +33,7 @@ use crate::ui::theme::{
 use crate::ui::titlebar::{drag_area, right_controls_width, TITLEBAR_HEIGHT};
 use crate::ui::widgets::{
     chip_toggle, empty_state, paint_liquid_glass_panel, paint_spinner, pill_button,
-    playlist_card, render_playlist_detail, track_row,
+    playlist_card, render_playlist_detail, track_row, virtual_rows_begin, virtual_rows_end,
 };
 
 pub struct MainViewProps<'a> {
@@ -712,7 +714,14 @@ fn render_search_tab(
                 let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
                 let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
                     .max(150.0);
+                let card_h = card_w + 56.0;
                 for chunk in user_results.chunks(cols) {
+                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
+                    if !ui.is_rect_visible(row_rect) {
+                        let _ = ui.allocate_space(vec2(avail, card_h));
+                        ui.add_space(10.0);
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for u in chunk {
@@ -778,8 +787,9 @@ fn render_search_tab(
     ScrollArea::vertical()
         .id_salt("motly_search_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, t) in results.iter().enumerate() {
+        .show_viewport(ui, |ui, viewport| {
+            let rows = virtual_rows_begin(ui, viewport, results.len(), compact);
+            for (i, t) in results.iter().enumerate().skip(rows.start).take(rows.len()) {
                 let r = track_row(
                     ui,
                     ("sr", i, t.id),
@@ -807,6 +817,7 @@ fn render_search_tab(
                     action.open_artist = Some(aid);
                 }
             }
+            virtual_rows_end(ui, results.len(), &rows, compact);
             if has_more {
                 ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
@@ -825,6 +836,47 @@ fn render_search_tab(
             }
             ui.add_space(20.0);
         });
+}
+
+#[derive(Clone, Default)]
+struct LikesFilterCache {
+    key: (usize, Option<u64>, Option<u64>, String),
+    indices: Arc<Vec<usize>>,
+}
+
+/// Zero-allocation case-insensitive substring check (`needle_lower` should already be lowercased,
+/// though uppercase ASCII/Unicode in `needle_lower` is also handled gracefully without allocating).
+pub(crate) fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        if needle_lower.len() > haystack.len() {
+            return false;
+        }
+        return haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+
+    let mut needle_iter = needle_lower.chars().flat_map(char::to_lowercase);
+    let Some(first_needle) = needle_iter.next() else {
+        return true;
+    };
+
+    let mut hay_iter = haystack.chars().flat_map(char::to_lowercase);
+    loop {
+        let Some(hc) = hay_iter.next() else {
+            return false;
+        };
+        if hc == first_needle {
+            let mut h_rest = hay_iter.clone();
+            if needle_iter.clone().all(|nc| h_rest.next() == Some(nc)) {
+                return true;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,18 +1020,39 @@ fn render_likes_tab(
     }
     ui.add_space(8.0);
 
-    let needle = filter.trim().to_lowercase();
-    let visible: Vec<(usize, &Track)> = tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            needle.is_empty()
-                || t.title.to_lowercase().contains(&needle)
-                || t.artist.to_lowercase().contains(&needle)
-        })
-        .collect();
+    let trimmed = filter.trim();
+    let matched: Option<Arc<Vec<usize>>> = if trimmed.is_empty() {
+        None
+    } else {
+        let first_id = tracks.first().map(|t| t.id);
+        let last_id = tracks.last().map(|t| t.id);
+        let cache_id = Id::new("motly_likes_filter_cache");
+        Some(ui.ctx().data_mut(|d| {
+            let entry = d.get_temp_mut_or_default::<LikesFilterCache>(cache_id);
+            let hit = entry.key.0 == tracks.len()
+                && entry.key.1 == first_id
+                && entry.key.2 == last_id
+                && entry.key.3 == *filter;
+            if !hit {
+                let needle_lower = trimmed.to_lowercase();
+                let indices: Vec<usize> = tracks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, t)| {
+                        (contains_case_insensitive(&t.title, &needle_lower)
+                            || contains_case_insensitive(&t.artist, &needle_lower))
+                        .then_some(idx)
+                    })
+                    .collect();
+                entry.key = (tracks.len(), first_id, last_id, filter.clone());
+                entry.indices = Arc::new(indices);
+            }
+            Arc::clone(&entry.indices)
+        }))
+    };
 
-    if visible.is_empty() {
+    let total = matched.as_ref().map_or(tracks.len(), |m| m.len());
+    if total == 0 {
         if busy {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -1000,13 +1073,13 @@ fn render_likes_tab(
         .id_salt("motly_likes_scroll")
         .auto_shrink([false, false])
         .show_viewport(ui, |ui, viewport| {
-            let rows = crate::ui::widgets::virtual_rows_begin(ui, viewport, visible.len(), compact);
-            for (display_idx, (orig_idx, track)) in
-                visible.iter().enumerate().skip(rows.start).take(rows.len())
-            {
+            let rows = virtual_rows_begin(ui, viewport, total, compact);
+            for display_idx in rows.clone() {
+                let orig_idx = matched.as_ref().map_or(display_idx, |m| m[display_idx]);
+                let track = &tracks[orig_idx];
                 let r = track_row(
                     ui,
-                    ("lk", *orig_idx, track.id),
+                    ("lk", orig_idx, track.id),
                     display_idx,
                     track,
                     current_id == Some(track.id),
@@ -1019,20 +1092,23 @@ fn render_likes_tab(
                     lang,
                 );
                 if r.play {
-                    let list: Vec<Track> = visible.iter().map(|(_, t)| (*t).clone()).collect();
+                    let list: Vec<Track> = match &matched {
+                        Some(m) => m.iter().filter_map(|&idx| tracks.get(idx).cloned()).collect(),
+                        None => tracks.to_vec(),
+                    };
                     action.play_track_in_list = Some((display_idx, list));
                 }
                 if r.toggle_like {
                     action.toggle_like = Some((track.id, !track.liked));
                 }
                 if r.enqueue {
-                    action.enqueue_track = Some((*track).clone());
+                    action.enqueue_track = Some(track.clone());
                 }
                 if let Some(aid) = r.open_artist {
                     action.open_artist = Some(aid);
                 }
             }
-            crate::ui::widgets::virtual_rows_end(ui, visible.len(), &rows, compact);
+            virtual_rows_end(ui, total, &rows, compact);
             if has_more {
                 ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
@@ -1194,8 +1270,15 @@ fn render_playlists_tab(
             let avail = ui.available_width().max(220.0);
             let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
             let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(150.0);
+            let card_h = card_w + 58.0;
 
             for chunk in playlists.chunks(cols) {
+                let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
+                if !ui.is_rect_visible(row_rect) {
+                    let _ = ui.allocate_space(vec2(avail, card_h));
+                    ui.add_space(10.0);
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for pl in chunk {
@@ -1288,5 +1371,66 @@ fn render_queue_tab(
     action.remove_queue_index = q_act.remove_index;
     if let Some(aid) = q_act.open_artist {
         action.open_artist = Some(aid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::semibold;
+    use egui::FontFamily;
+
+    #[test]
+    fn contains_case_insensitive_empty_and_ascii_fast_path() {
+        assert!(contains_case_insensitive("", ""));
+        assert!(contains_case_insensitive("SoundCloud Go+", ""));
+        assert!(contains_case_insensitive("Sơn Tùng", ""));
+
+        assert!(contains_case_insensitive("SoundCloud Midnight Mix", "soundcloud"));
+        assert!(contains_case_insensitive("SoundCloud Midnight Mix", "midnight"));
+        assert!(contains_case_insensitive("SoundCloud Midnight Mix", "mix"));
+        assert!(contains_case_insensitive("LO-FI BEATS 2026", "lo-fi beats"));
+        assert!(!contains_case_insensitive("short", "longer_needle"));
+        assert!(!contains_case_insensitive("SoundCloud", "spotify"));
+    }
+
+    #[test]
+    fn contains_case_insensitive_vietnamese_diacritics() {
+        assert!(contains_case_insensitive(
+            "Sơn Tùng M-TP - Chúng Ta Của Hiện Tại",
+            "sơn tùng",
+        ));
+        assert!(contains_case_insensitive(
+            "Sơn Tùng M-TP - Chúng Ta Của Hiện Tại",
+            "chúng ta của hiện tại",
+        ));
+        assert!(contains_case_insensitive("Sơn Tùng M-TP", "m-tp"));
+        assert!(!contains_case_insensitive("Sơn Tùng M-TP", "son tung"));
+
+        assert!(contains_case_insensitive("NGHÈO THÌ SAO", "nghèo thì"));
+        assert!(contains_case_insensitive("NGHÈO THÌ", "nghèo thì"));
+        assert!(contains_case_insensitive(
+            "Đen Vâu - Mang Tiền Về Cho Mẹ",
+            "đen vâu",
+        ));
+        assert!(contains_case_insensitive("SSơn Tùng", "sơn tùng"));
+        assert!(!contains_case_insensitive("NGHÈO THÌ", "giàu thì"));
+    }
+
+    #[test]
+    fn cached_font_families_share_arc_allocation() {
+        let f1 = semibold(12.0);
+        let f2 = semibold(16.0);
+        let (FontFamily::Name(a), FontFamily::Name(b)) = (&f1.family, &f2.family) else {
+            panic!("semibold must return FontFamily::Name");
+        };
+        assert!(Arc::ptr_eq(a, b));
+
+        let b1 = bold(14.0);
+        let b2 = bold(24.0);
+        let (FontFamily::Name(c), FontFamily::Name(d)) = (&b1.family, &b2.family) else {
+            panic!("bold must return FontFamily::Name");
+        };
+        assert!(Arc::ptr_eq(c, d));
     }
 }

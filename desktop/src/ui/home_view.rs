@@ -3,8 +3,8 @@
 //! `render_playlist_detail` widgets so rows behave exactly like the rest of the app.
 
 use egui::{
-    vec2, Color32, CornerRadius, CursorIcon, Id, Margin, ScrollArea, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    vec2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::api::discover::{ChartKind, CHART_GENRES};
@@ -531,7 +531,14 @@ pub fn render_search_discover(ui: &mut Ui, props: SearchDiscoverProps<'_>, actio
             let avail = ui.available_width().max(220.0);
             let cols = ((avail + gap) / 186.0).floor().max(1.0) as usize;
             let card_w = ((avail - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(150.0);
+            let card_h = card_w + 58.0;
             for chunk in playlists.chunks(cols) {
+                let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail, card_h));
+                if !ui.is_rect_visible(row_rect) {
+                    let _ = ui.allocate_space(vec2(avail, card_h));
+                    ui.add_space(10.0);
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for pl in chunk {
