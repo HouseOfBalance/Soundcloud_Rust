@@ -12,29 +12,133 @@ use rodio::{Decoder, Player, Source};
 
 use crate::audio::dsp::OutputStage;
 use crate::audio::eq::{EqParams, EqSource};
+use crate::audio::smart_crossfade::{BassDuckControl, BassSwapSource};
 use crate::audio::timestretch::TimeStretchSource;
 
 const READ_BUF_CAPACITY: usize = 64 * 1024;
 const OPUS_SAMPLE_RATE: u32 = 48_000;
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
 
+type DspStage<S> = BassSwapSource<OutputStage<EqSource<TimeStretchSource<S>>>>;
+
 /// Full per-track DSP chain: `source → TimeStretch (keep-pitch tempo) → 10-band EQ →
-/// OutputStage (loudness leveller + limiter + sleep-timer master fade)`.
+/// OutputStage (loudness leveller + limiter + sleep-timer master fade) →
+/// BassSwapSource (per-player outgoing crossfade low-shelf ducking)`.
 fn wrap_dsp<S: Source>(
     source: S,
     eq_params: Arc<EqParams>,
-) -> OutputStage<EqSource<TimeStretchSource<S>>> {
+    bass_duck: Arc<BassDuckControl>,
+) -> DspStage<S> {
     let dsp = eq_params.dsp().clone();
-    OutputStage::new(
-        EqSource::new(TimeStretchSource::new(source, dsp.clone()), eq_params),
+    BassSwapSource::new(
+        OutputStage::new(
+            EqSource::new(TimeStretchSource::new(source, dsp.clone()), eq_params),
+            dsp.clone(),
+        ),
+        bass_duck,
         dsp,
     )
 }
 
 pub type AudioFormat = (u16, u32);
-type DspChain<S> = OutputStage<EqSource<TimeStretchSource<PanicSafeSource<S>>>>;
+type DspChain<S> = DspStage<PanicSafeSource<S>>;
 type OpusFileChain = DspChain<OpusSource<BufReader<std::fs::File>>>;
 type StandardFileChain = DspChain<Decoder<BufReader<std::fs::File>>>;
+
+/// Raw decoded cached file source (without EQ/TimeStretch/Normalizer) for fast energy scanning.
+pub enum RawCachedSource {
+    Opus(Box<PanicSafeSource<OpusSource<BufReader<std::fs::File>>>>),
+    Standard(Box<PanicSafeSource<Decoder<BufReader<std::fs::File>>>>),
+}
+
+impl Iterator for RawCachedSource {
+    type Item = f32;
+
+    #[inline]
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            Self::Opus(s) => s.next(),
+            Self::Standard(s) => s.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Opus(s) => s.size_hint(),
+            Self::Standard(s) => s.size_hint(),
+        }
+    }
+}
+
+impl Source for RawCachedSource {
+    fn current_span_len(&self) -> Option<usize> {
+        match self {
+            Self::Opus(s) => s.current_span_len(),
+            Self::Standard(s) => s.current_span_len(),
+        }
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        match self {
+            Self::Opus(s) => s.channels(),
+            Self::Standard(s) => s.channels(),
+        }
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        match self {
+            Self::Opus(s) => s.sample_rate(),
+            Self::Standard(s) => s.sample_rate(),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Opus(s) => s.total_duration(),
+            Self::Standard(s) => s.total_duration(),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Opus(s) => s.try_seek(pos),
+            Self::Standard(s) => s.try_seek(pos),
+        }
+    }
+}
+
+/// Opens a cached file on disk as a raw panic-safe PCM `Source` (bypassing user DSP stages).
+pub fn open_raw_cached_source(path: &std::path::Path) -> Result<RawCachedSource, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head).unwrap_or(0);
+    drop(file);
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
+    let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
+
+    if is_ogg_opus(&head[..n]) {
+        let source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
+            .map_err(|_| "Opus decoder init panicked".to_string())??;
+        let safe = PanicSafeSource::try_new(source)?;
+        Ok(RawCachedSource::Opus(Box::new(safe)))
+    } else {
+        let mut builder = Decoder::builder()
+            .with_data(buffered)
+            .with_seekable(byte_len > 0);
+        if byte_len > 0 {
+            builder = builder.with_byte_len(byte_len);
+        }
+        let source = catch_unwind(AssertUnwindSafe(|| builder.build()))
+            .map_err(|_| "Decoder probe panicked".to_string())?
+            .map_err(|e| format!("Failed to decode cached track: {e}"))?;
+        let safe = PanicSafeSource::try_new(source)?;
+        Ok(RawCachedSource::Standard(Box::new(safe)))
+    }
+}
 
 /// Concrete DSP-wrapped cached file source (heap-boxed once at track open, zero per-sample vtable).
 pub enum CachedSource {
@@ -45,7 +149,9 @@ pub enum CachedSource {
 pub struct BuiltCachedSource {
     pub source: CachedSource,
     pub duration_secs: Option<f64>,
+    pub applied_seek_secs: f64,
     pub format: AudioFormat,
+    pub bass_duck: Arc<BassDuckControl>,
 }
 
 pub struct BuiltPlayer {
@@ -53,6 +159,7 @@ pub struct BuiltPlayer {
     pub duration_secs: Option<f64>,
     pub applied_seek_secs: f64,
     pub format: AudioFormat,
+    pub bass_duck: Arc<BassDuckControl>,
 }
 
 impl Iterator for CachedSource {
@@ -112,11 +219,12 @@ impl Source for CachedSource {
     }
 }
 
-/// Builds the DSP-wrapped source for a fully cached track starting at 0.0 s, for
-/// sample-accurate gapless appends onto an already playing `Player` queue.
+/// Builds the DSP-wrapped source for a fully cached track (optionally pre-seeking past
+/// leading silence at `initial_seek_secs`) for sample-accurate gapless appends.
 pub fn build_cached_source(
     path: &std::path::Path,
     eq_params: Arc<EqParams>,
+    initial_seek_secs: f64,
 ) -> Result<BuiltCachedSource, String> {
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -127,35 +235,58 @@ pub fn build_cached_source(
     let file = std::fs::File::open(path)
         .map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
+    let mut applied_seek_secs = 0.0f64;
+    let bass_duck = BassDuckControl::new();
 
     if is_ogg_opus(&head[..n]) {
-        let source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
+        let mut source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
             .map_err(|_| "Opus decoder init panicked".to_string())??;
+        if initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
+            let seek_res = catch_unwind(AssertUnwindSafe(|| {
+                source.try_seek(Duration::from_secs_f64(initial_seek_secs))
+            }));
+            if matches!(seek_res, Ok(Ok(()))) {
+                applied_seek_secs = initial_seek_secs;
+            }
+        }
         let safe = PanicSafeSource::try_new(source)?;
         let format = (safe.channels().get(), safe.sample_rate().get());
         let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
         Ok(BuiltCachedSource {
-            source: CachedSource::Opus(Box::new(wrap_dsp(safe, eq_params))),
+            source: CachedSource::Opus(Box::new(wrap_dsp(safe, eq_params, bass_duck.clone()))),
             duration_secs,
+            applied_seek_secs,
             format,
+            bass_duck,
         })
     } else {
+        let enable_seek = byte_len > 0;
         let mut builder = Decoder::builder()
             .with_data(buffered)
-            .with_seekable(byte_len > 0);
+            .with_seekable(enable_seek);
         if byte_len > 0 {
             builder = builder.with_byte_len(byte_len);
         }
-        let source = catch_unwind(AssertUnwindSafe(|| builder.build()))
+        let mut source = catch_unwind(AssertUnwindSafe(|| builder.build()))
             .map_err(|_| "Decoder probe panicked".to_string())?
             .map_err(|e| format!("Failed to decode cached track: {e}"))?;
+        if enable_seek && initial_seek_secs.is_finite() && initial_seek_secs > 0.05 {
+            let seek_res = catch_unwind(AssertUnwindSafe(|| {
+                source.try_seek(Duration::from_secs_f64(initial_seek_secs))
+            }));
+            if matches!(seek_res, Ok(Ok(()))) {
+                applied_seek_secs = initial_seek_secs;
+            }
+        }
         let safe = PanicSafeSource::try_new(source)?;
         let format = (safe.channels().get(), safe.sample_rate().get());
         let duration_secs = safe.total_duration().map(|d| d.as_secs_f64());
         Ok(BuiltCachedSource {
-            source: CachedSource::Standard(Box::new(wrap_dsp(safe, eq_params))),
+            source: CachedSource::Standard(Box::new(wrap_dsp(safe, eq_params, bass_duck.clone()))),
             duration_secs,
+            applied_seek_secs,
             format,
+            bass_duck,
         })
     }
 }
@@ -520,6 +651,7 @@ where
 {
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, reader);
     let mut applied_seek_secs = 0.0f64;
+    let bass_duck = BassDuckControl::new();
 
     if opus {
         let mut source = catch_unwind(AssertUnwindSafe(|| OpusSource::from_reader(buffered)))
@@ -541,12 +673,13 @@ where
         if start_paused {
             player.pause();
         }
-        player.append(wrap_dsp(safe, eq_params));
+        player.append(wrap_dsp(safe, eq_params, bass_duck.clone()));
         Ok(BuiltPlayer {
             player,
             duration_secs,
             applied_seek_secs,
             format,
+            bass_duck,
         })
     } else {
         let enable_seek = seekable && byte_len > 0;
@@ -576,12 +709,13 @@ where
         if start_paused {
             player.pause();
         }
-        player.append(wrap_dsp(safe, eq_params));
+        player.append(wrap_dsp(safe, eq_params, bass_duck.clone()));
         Ok(BuiltPlayer {
             player,
             duration_secs,
             applied_seek_secs,
             format,
+            bass_duck,
         })
     }
 }

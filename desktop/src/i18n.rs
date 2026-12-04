@@ -293,6 +293,11 @@ pub struct Strings {
     pub eq_rename_btn: &'static str,
     pub eq_delete_btn: &'static str,
     pub eq_save_rename_btn: &'static str,
+    // [smart-crossfade]
+    pub smart_crossfade_title: &'static str,
+    pub smart_crossfade_sub: &'static str,
+    pub xf_chip_off: &'static str,
+    pub xf_chip_auto_smart: &'static str,
 }
 
 static ENGLISH_STRINGS: Strings = Strings {
@@ -546,6 +551,11 @@ static ENGLISH_STRINGS: Strings = Strings {
     eq_rename_btn: "Rename",
     eq_delete_btn: "Delete",
     eq_save_rename_btn: "Save",
+    // [smart-crossfade]
+    smart_crossfade_title: "Smart Crossfade (Auto Silence Trim & Bass Swap)",
+    smart_crossfade_sub: "Apple Music-style transitions: skips dead intro/outro silence automatically and ducks outgoing bass so beats never clash.",
+    xf_chip_off: "Off (Gapless 0s)",
+    xf_chip_auto_smart: "Auto Smart 5s",
 };
 
 static VIETNAMESE_STRINGS: Strings = Strings {
@@ -799,6 +809,11 @@ static VIETNAMESE_STRINGS: Strings = Strings {
     eq_rename_btn: "Đổi tên",
     eq_delete_btn: "Xóa",
     eq_save_rename_btn: "Lưu",
+    // [smart-crossfade]
+    smart_crossfade_title: "Crossfade thông minh (Tự cắt khoảng lặng & Đảo Bass)",
+    smart_crossfade_sub: "Chuyển bài chuẩn Apple Music: tự động bỏ khoảng lặng đầu/cuối bài và hạ dải trầm bài cũ để nhịp bass không chồng chéo.",
+    xf_chip_off: "Tắt (Gapless 0s)",
+    xf_chip_auto_smart: "Tự động Smart 5s",
 };
 
 pub const fn tr(lang: Language) -> &'static Strings {
@@ -1113,6 +1128,26 @@ pub fn sleep_status_banner(lang: Language, remaining_secs: Option<f64>, end_of_t
     }
 }
 
+// [smart-crossfade]
+pub fn smart_crossfade_label(lang: Language, secs: f32, smart: bool) -> String {
+    if !smart {
+        return crossfade_label(lang, secs);
+    }
+    if secs < 0.05 {
+        match lang {
+            Language::English => "Crossfade: 0.0 s (Smart Gapless · Auto Silence Trim)".to_string(),
+            Language::Vietnamese => {
+                "Crossfade: 0.0 giây (Gapless thông minh · Tự cắt khoảng lặng)".to_string()
+            }
+        }
+    } else {
+        match lang {
+            Language::English => format!("Crossfade: {secs:.1} s (Smart · Bass Swap)"),
+            Language::Vietnamese => format!("Crossfade: {secs:.1} giây (Thông minh · Đảo Bass)"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,5 +1181,22 @@ mod tests {
         assert_eq!(sleep_preset_min_label(Language::English, 15), "15m");
         assert_eq!(sleep_preset_min_label(Language::Vietnamese, 15), "15p");
         assert_eq!(sleep_countdown_short(Language::English, Some(90.0), false), "1:30");
+    }
+
+    // [smart-crossfade]
+    #[test]
+    fn smart_crossfade_strings_and_labels_are_bilingual() {
+        let en = tr(Language::English);
+        let vi = tr(Language::Vietnamese);
+        assert_ne!(en.smart_crossfade_title, vi.smart_crossfade_title);
+        assert_ne!(en.smart_crossfade_sub, vi.smart_crossfade_sub);
+        assert_ne!(en.xf_chip_off, vi.xf_chip_off);
+        assert_ne!(en.xf_chip_auto_smart, vi.xf_chip_auto_smart);
+        assert!(smart_crossfade_label(Language::English, 5.0, true).contains("Bass Swap"));
+        assert!(smart_crossfade_label(Language::Vietnamese, 5.0, true).contains("Đảo Bass"));
+        assert_eq!(
+            smart_crossfade_label(Language::English, 3.0, false),
+            crossfade_label(Language::English, 3.0)
+        );
     }
 }

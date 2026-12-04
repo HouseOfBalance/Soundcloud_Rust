@@ -8,6 +8,7 @@ pub mod headless;
 pub mod media_keys;
 pub mod normalize;
 pub mod sleep_timer;
+pub mod smart_crossfade;
 pub mod timestretch;
 
 pub use engine::{list_output_devices, AudioEngine, PlayTrackRequest, PlaybackSnapshot};

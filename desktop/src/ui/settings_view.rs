@@ -18,8 +18,8 @@ use crate::audio::eq::{
 use crate::audio::{SleepMode, SleepStatus, SLEEP_PRESETS_MIN};
 use crate::config::{AccentMode, AppConfig, BackdropStyle};
 use crate::i18n::{
-    brightness_label, cache_folder_label, cache_used_label, crossfade_label, eq_preset_label,
-    playback_speed_label, sleep_preset_min_label, sleep_status_banner, tr, Language,
+    brightness_label, cache_folder_label, cache_used_label, eq_preset_label, playback_speed_label,
+    sleep_preset_min_label, sleep_status_banner, smart_crossfade_label, tr, Language,
 };
 use crate::models::{LoginBrowserTab, SettingsTab, User};
 use crate::ui::icons::{paint_brand_mark, paint_lucide, LUCIDE_REFRESH, LUCIDE_SPEAKER};
@@ -486,29 +486,80 @@ fn render_audio_tab(
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(crossfade_label(lang, config.crossfade_secs))
-                        .font(semibold(13.0))
-                        .color(TEXT_PRIMARY),
-                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(s.smart_crossfade_title)
+                            .font(semibold(13.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(s.smart_crossfade_sub)
+                                .font(regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for &preset_s in &[8.0f32, 5.0, 3.0, 0.0] {
-                        let sel = (config.crossfade_secs - preset_s).abs() < 0.1;
-                        let lbl = if preset_s == 0.0 {
-                            "0s".to_string()
-                        } else {
-                            format!("{preset_s:.0}s")
-                        };
-                        if chip_toggle(ui, &lbl, sel, accent).clicked() {
-                            config.crossfade_secs = preset_s;
-                            if preset_s > 0.0 {
-                                config.gapless = true;
+                    if toggle_switch(ui, "smart_xf_sw", &mut config.smart_crossfade, accent) {
+                        if config.smart_crossfade {
+                            config.gapless = true;
+                            if config.crossfade_secs < 0.05 {
+                                config.crossfade_secs = 5.0;
                             }
-                            action.dsp_changed = true;
-                            action.config_changed = true;
                         }
+                        action.dsp_changed = true;
+                        action.config_changed = true;
                     }
                 });
+            });
+
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new(smart_crossfade_label(
+                    lang,
+                    config.crossfade_secs,
+                    config.smart_crossfade,
+                ))
+                .font(semibold(13.0))
+                .color(TEXT_PRIMARY),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                let is_off = config.crossfade_secs < 0.1;
+                if chip_toggle(ui, s.xf_chip_off, is_off, accent).clicked() {
+                    config.crossfade_secs = 0.0;
+                    action.dsp_changed = true;
+                    action.config_changed = true;
+                }
+                let is_3s = (config.crossfade_secs - 3.0).abs() < 0.1;
+                if chip_toggle(ui, "3s", is_3s, accent).clicked() {
+                    config.crossfade_secs = 3.0;
+                    config.gapless = true;
+                    action.dsp_changed = true;
+                    action.config_changed = true;
+                }
+                let is_auto_smart =
+                    (config.crossfade_secs - 5.0).abs() < 0.1 && config.smart_crossfade;
+                if chip_toggle(ui, s.xf_chip_auto_smart, is_auto_smart, accent).clicked() {
+                    config.crossfade_secs = 5.0;
+                    config.smart_crossfade = true;
+                    config.gapless = true;
+                    action.dsp_changed = true;
+                    action.config_changed = true;
+                }
+                for &preset_s in &[6.0f32, 8.0] {
+                    let sel = (config.crossfade_secs - preset_s).abs() < 0.1;
+                    let lbl = format!("{preset_s:.0}s");
+                    if chip_toggle(ui, &lbl, sel, accent).clicked() {
+                        config.crossfade_secs = preset_s;
+                        config.gapless = true;
+                        action.dsp_changed = true;
+                        action.config_changed = true;
+                    }
+                }
             });
             ui.add_space(6.0);
             let mut xf = config.crossfade_secs;

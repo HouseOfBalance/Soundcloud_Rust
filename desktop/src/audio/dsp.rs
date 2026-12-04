@@ -47,6 +47,7 @@ pub struct DspParams {
     norm_gain_bits: AtomicU32,
     gapless: AtomicBool,
     crossfade_ms: AtomicU32,
+    smart_crossfade: AtomicBool,
 }
 
 impl Default for DspParams {
@@ -61,6 +62,7 @@ impl Default for DspParams {
             norm_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             gapless: AtomicBool::new(true),
             crossfade_ms: AtomicU32::new(0),
+            smart_crossfade: AtomicBool::new(true),
         }
     }
 }
@@ -71,6 +73,7 @@ impl DspParams {
         self.set_keep_pitch(cfg.keep_pitch);
         self.set_normalize(cfg.normalize_volume);
         self.set_transition(cfg.gapless, cfg.crossfade_secs);
+        self.set_smart_crossfade(cfg.smart_crossfade);
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -176,6 +179,15 @@ impl DspParams {
     /// Configured crossfade length in seconds (0 = sample-accurate gapless).
     pub fn crossfade_secs(&self) -> f64 {
         self.crossfade_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    pub fn set_smart_crossfade(&self, on: bool) {
+        self.smart_crossfade.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether Apple-style Smart Crossfade (auto intro/outro silence trim + outgoing bass swap) is enabled.
+    pub fn smart_crossfade(&self) -> bool {
+        self.smart_crossfade.load(Ordering::Relaxed)
     }
 }
 
@@ -411,5 +423,8 @@ mod tests {
         p.set_keep_pitch(true);
         assert_eq!(p.tempo(), 2.0);
         assert_eq!(p.player_speed(1.5), 1.0);
+        assert!(p.smart_crossfade());
+        p.set_smart_crossfade(false);
+        assert!(!p.smart_crossfade());
     }
 }

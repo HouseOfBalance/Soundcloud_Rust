@@ -28,11 +28,15 @@ use crate::models::{AppEvent, StreamQuality};
 // [audio] gapless / crossfade / sleep timer / DSP settings
 use crate::audio::dsp::crossfade_gain;
 use crate::audio::gapless::{
-    near_transition, plan_transition, NextProvider, NextState, NextTrackHint, PreparedNext,
+    near_transition, plan_smart_transition, NextProvider, NextState, NextTrackHint, PreparedNext,
     TransitionStep, AUTO_ADVANCE_TTL_SECS, CROSSFADE_TICK_MS, FORMAT_SWITCH_FADE_SECS,
     NEAR_END_TICK_MS,
 };
 use crate::audio::sleep_timer::{SleepAction, SleepMode, SleepStatus, SleepTimer, SLEEP_FADE_SECS};
+use crate::audio::smart_crossfade::{
+    analyze_file_intro_skip, analyze_file_outro_trim, effective_end_secs, BassDuckControl,
+    MIN_TRACK_DURATION_SECS, SMART_OUTRO_MIN_TRIM_SECS,
+};
 use crate::config::AppConfig;
 
 const STREAM_START_BYTES: u64 = 128 * 1024;
@@ -79,11 +83,14 @@ struct ActiveSource {
     cache_limit_mb: u64,
     client: Option<SoundCloudClient>,
     live: Option<Arc<LiveDownload>>,
+    outro_trim_secs: f64,
+    outro_analyzed: bool,
 }
 
 // [audio]
 struct CrossfadeRamp {
     outgoing: Player,
+    outgoing_bass_duck: Arc<BassDuckControl>,
     started_at: Instant,
     duration_secs: f64,
 }
@@ -99,6 +106,7 @@ struct AutoAdvanced {
 struct TransitionState {
     next: NextState,
     active_format: Option<(u16, u32)>,
+    active_bass_duck: Option<Arc<BassDuckControl>>,
     crossfade: Option<CrossfadeRamp>,
     auto_advanced: Option<AutoAdvanced>,
 }
@@ -576,9 +584,11 @@ impl AudioEngine {
         &self,
         generation: u64,
         new_player: Player,
+        bass_duck: Arc<BassDuckControl>,
         meta: ActiveSource,
         initial_pos_secs: f64,
     ) {
+        let track_id = meta.track_id;
         self.suppress_ended();
         self.abort_active_live();
         self.clear_loading_if(generation);
@@ -586,6 +596,7 @@ impl AudioEngine {
         let (stale_next, prev_xf) = {
             let mut tr = lock_unpoisoned(&self.transition);
             tr.auto_advanced = None;
+            tr.active_bass_duck = Some(bass_duck);
             let stale = match std::mem::take(&mut tr.next) {
                 NextState::Idle => NextState::Idle,
                 NextState::Appended { for_track, next, .. } if for_track == meta.track_id => {
@@ -602,6 +613,7 @@ impl AudioEngine {
         };
         Self::abort_next_state(stale_next);
         if let Some(xf) = prev_xf {
+            xf.outgoing_bass_duck.reset();
             xf.outgoing.stop();
         }
         {
@@ -615,6 +627,7 @@ impl AudioEngine {
         *lock_unpoisoned(&self.position_secs) = initial_pos_secs;
         self.has_track.store(true, Ordering::Relaxed);
         self.ended_notified.store(false, Ordering::Relaxed);
+        self.maybe_spawn_outro_analysis(track_id);
     }
 
     fn reload_on_current_device(&self) {
@@ -633,20 +646,21 @@ impl AudioEngine {
 
         let speed = *lock_unpoisoned(&self.speed);
         if let Some(ref path) = src_snapshot.cached_path {
-            if let Ok((new_player, _, applied_seek)) =
+            if let Ok(bp) =
                 self.build_player_from_file_at_offset(path, was_paused, speed, resume_pos)
             {
                 self.suppress_ended();
                 if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
-                    act.base_offset_secs = applied_seek;
+                    act.base_offset_secs = bp.applied_seek_secs;
                     act.last_wall_pos_secs = 0.0;
                 }
-                *lock_unpoisoned(&self.position_secs) = applied_seek;
+                *lock_unpoisoned(&self.position_secs) = bp.applied_seek_secs;
+                lock_unpoisoned(&self.transition).active_bass_duck = Some(bp.bass_duck);
                 let mut guard = lock_unpoisoned(&self.player);
                 if let Some(old) = guard.take() {
                     old.stop();
                 }
-                *guard = Some(new_player);
+                *guard = Some(bp.player);
                 return;
             }
         }
@@ -683,7 +697,7 @@ impl AudioEngine {
         start_paused: bool,
         target_speed: f32,
         initial_seek_secs: f64,
-    ) -> Result<(Player, Option<f64>, f64), String> {
+    ) -> Result<BuiltPlayer, String> {
         let mut file =
             File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -709,7 +723,7 @@ impl AudioEngine {
             start_paused,
         )?;
         lock_unpoisoned(&self.transition).active_format = Some(built.format);
-        Ok((built.player, built.duration_secs, built.applied_seek_secs))
+        Ok(built)
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {
@@ -740,6 +754,14 @@ impl AudioEngine {
         }
         if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
             xf.outgoing.set_speed(player_spd);
+            if !cfg.smart_crossfade {
+                xf.outgoing_bass_duck.reset();
+            }
+        }
+        if cfg.smart_crossfade {
+            if let Some(tid) = self.active_track_id() {
+                self.maybe_spawn_outro_analysis(tid);
+            }
         }
         if !cfg.gapless && cfg.crossfade_secs < 0.05 {
             let stale = {
@@ -810,23 +832,27 @@ impl AudioEngine {
                 .and_then(|r| r);
 
                 if engine.load_gen.load(Ordering::Acquire) != generation {
-                    if let Ok((p, _, _)) = res {
-                        p.stop();
+                    if let Ok(bp) = res {
+                        bp.player.stop();
                     }
                     return;
                 }
                 match res {
-                    Ok((player, decoded_dur, _)) => {
-                        if is_poisoned_preview_cache(fallback_duration, decoded_dur) {
-                            player.stop();
+                    Ok(bp) => {
+                        if is_poisoned_preview_cache(fallback_duration, bp.duration_secs) {
+                            bp.player.stop();
                             let _ = std::fs::remove_file(&cached);
                             let _ = std::fs::remove_file(engine.cache.quality_path(req.track_id));
                         } else {
-                            let dur = decoded_dur.unwrap_or(fallback_duration).max(fallback_duration);
+                            let dur = bp
+                                .duration_secs
+                                .unwrap_or(fallback_duration)
+                                .max(fallback_duration);
                             let quality = engine.cache.read_quality(req.track_id);
                             engine.commit_player(
                                 generation,
-                                player,
+                                bp.player,
+                                bp.bass_duck,
                                 ActiveSource {
                                     track_id: req.track_id,
                                     cached_path: Some(cached),
@@ -837,6 +863,8 @@ impl AudioEngine {
                                     cache_limit_mb: req.cache_limit_mb,
                                     client: Some(client),
                                     live: None,
+                                    outro_trim_secs: 0.0,
+                                    outro_analyzed: false,
                                 },
                                 0.0,
                             );
@@ -925,29 +953,32 @@ impl AudioEngine {
                 .and_then(|r| r);
 
                 if engine.seek_gen.load(Ordering::Acquire) != sgen {
-                    if let Ok((p, _, _)) = built {
-                        p.stop();
+                    if let Ok(bp) = built {
+                        bp.player.stop();
                     }
                     return;
                 }
 
-                if let Ok((new_player, _dur, applied_seek)) = built {
+                if let Ok(bp) = built {
                     let generation = engine.load_gen.load(Ordering::Acquire);
                     engine.commit_player(
                         generation,
-                        new_player,
+                        bp.player,
+                        bp.bass_duck,
                         ActiveSource {
                             track_id: src.track_id,
                             cached_path: Some(path),
                             duration_secs: src.duration_secs,
-                            base_offset_secs: applied_seek,
+                            base_offset_secs: bp.applied_seek_secs,
                             last_wall_pos_secs: 0.0,
                             prefer_hq: src.prefer_hq,
                             cache_limit_mb: src.cache_limit_mb,
                             client: Some(client),
                             live: None,
+                            outro_trim_secs: src.outro_trim_secs,
+                            outro_analyzed: src.outro_analyzed,
                         },
-                        applied_seek,
+                        bp.applied_seek_secs,
                     );
                     engine.clear_pending_seek(sgen);
                     (engine.repaint_notify)();
@@ -1153,6 +1184,7 @@ impl AudioEngine {
                                 self.commit_player(
                                     generation,
                                     player,
+                                    bp.bass_duck,
                                     ActiveSource {
                                         track_id,
                                         cached_path: None,
@@ -1163,6 +1195,8 @@ impl AudioEngine {
                                         cache_limit_mb,
                                         client: Some(client.clone()),
                                         live: Some(live_ref.clone()),
+                                        outro_trim_secs: 0.0,
+                                        outro_analyzed: false,
                                     },
                                     origin_secs,
                                 );
@@ -1220,6 +1254,9 @@ impl AudioEngine {
                             act.live = None;
                         }
                     }
+                    if outcome.is_complete_from_zero && !outcome.quality.is_preview() {
+                        self.maybe_spawn_outro_analysis(track_id);
+                    }
                     let _ = self.event_tx.send(AppEvent::TrackLoadReady {
                         generation,
                         quality: active_quality,
@@ -1259,8 +1296,8 @@ impl AudioEngine {
                     .and_then(|r| r);
 
                     if self.load_gen.load(Ordering::Acquire) != generation {
-                        if let Ok((p, _, _)) = built {
-                            p.stop();
+                        if let Ok(bp) = built {
+                            bp.player.stop();
                         }
                         if !outcome.is_complete_from_zero {
                             let _ = std::fs::remove_file(&part_path);
@@ -1269,7 +1306,8 @@ impl AudioEngine {
                     }
 
                     match built {
-                        Ok((player, decoded_dur, _)) => {
+                        Ok(bp) => {
+                            let decoded_dur = bp.duration_secs;
                             let dur = if outcome.quality.is_preview() {
                                 decoded_dur
                                     .or(outcome.resolved_duration_secs)
@@ -1284,7 +1322,8 @@ impl AudioEngine {
                             };
                             self.commit_player(
                                 generation,
-                                player,
+                                bp.player,
+                                bp.bass_duck,
                                 ActiveSource {
                                     track_id,
                                     cached_path: outcome.is_complete_from_zero.then_some(final_path),
@@ -1295,6 +1334,8 @@ impl AudioEngine {
                                     cache_limit_mb,
                                     client: Some(client),
                                     live: None,
+                                    outro_trim_secs: 0.0,
+                                    outro_analyzed: false,
                                 },
                                 origin,
                             );
@@ -1527,6 +1568,7 @@ impl AudioEngine {
     fn stop_crossfade_and_restore_vol(&self) {
         let old_xf = lock_unpoisoned(&self.transition).crossfade.take();
         if let Some(xf) = old_xf {
+            xf.outgoing_bass_duck.reset();
             xf.outgoing.stop();
             let vol = *lock_unpoisoned(&self.volume);
             if let Some(ref p) = *lock_unpoisoned(&self.player) {
@@ -1543,8 +1585,48 @@ impl AudioEngine {
         };
         Self::abort_next_state(prev_next);
         if let Some(xf) = prev_xf {
+            xf.outgoing_bass_duck.reset();
             xf.outgoing.stop();
         }
+    }
+
+    fn maybe_spawn_outro_analysis(&self, track_id: u64) {
+        let job = {
+            let mut act_guard = lock_unpoisoned(&self.active);
+            let Some(ref mut act) = *act_guard else {
+                return;
+            };
+            if act.track_id != track_id || act.outro_analyzed {
+                return;
+            }
+            let Some(ref path) = act.cached_path else {
+                return;
+            };
+            if act.duration_secs <= 0.0 {
+                return;
+            }
+            if act.duration_secs < MIN_TRACK_DURATION_SECS {
+                act.outro_analyzed = true;
+                act.outro_trim_secs = 0.0;
+                return;
+            }
+            act.outro_analyzed = true;
+            (path.clone(), act.duration_secs)
+        };
+        let (path, dur) = job;
+        let engine = self.clone();
+        self.rt.spawn(async move {
+            let Ok(trim) =
+                tokio::task::spawn_blocking(move || analyze_file_outro_trim(&path, dur)).await
+            else {
+                return;
+            };
+            if let Some(ref mut act) = *lock_unpoisoned(&engine.active) {
+                if act.track_id == track_id {
+                    act.outro_trim_secs = trim;
+                }
+            }
+        });
     }
 
     fn try_claim_auto_advance(
@@ -1581,6 +1663,7 @@ impl AudioEngine {
                 }
             }
         }
+        self.maybe_spawn_outro_analysis(req.track_id);
         self.clear_loading_if(claimed.generation);
         let _ = self.event_tx.send(AppEvent::TrackLoadReady {
             generation: claimed.generation,
@@ -1601,12 +1684,40 @@ impl AudioEngine {
         }
     }
 
+    fn transition_remaining_wall_secs(&self) -> Option<f64> {
+        if !self.has_track.load(Ordering::Relaxed) {
+            return None;
+        }
+        let smart_xf = self.eq_params.dsp().smart_crossfade();
+        let (dur, base_off, outro_trim) = {
+            let act = lock_unpoisoned(&self.active);
+            let a = act.as_ref()?;
+            (
+                a.duration_secs,
+                a.base_offset_secs,
+                if smart_xf { a.outro_trim_secs } else { 0.0 },
+            )
+        };
+        if dur <= 0.0 {
+            return None;
+        }
+        let cand_end = effective_end_secs(dur, outro_trim);
+        let eff_end = if base_off >= cand_end - 1.0 {
+            dur
+        } else {
+            cand_end
+        };
+        let pos = *lock_unpoisoned(&self.position_secs);
+        let spd = *lock_unpoisoned(&self.speed);
+        Some(((eff_end - pos).max(0.0)) / f64::from(spd.max(0.1)))
+    }
+
     fn transition_tick_interval(&self, base_ms: u64) -> u64 {
         let xf_running = lock_unpoisoned(&self.transition).crossfade.is_some();
         if xf_running {
             return CROSSFADE_TICK_MS;
         }
-        if let Some(rem) = self.track_remaining_wall_secs() {
+        if let Some(rem) = self.transition_remaining_wall_secs() {
             let xf_secs = self.eq_params.dsp().crossfade_secs();
             if near_transition(rem, xf_secs) {
                 return NEAR_END_TICK_MS;
@@ -1644,6 +1755,7 @@ impl AudioEngine {
         if t >= 1.0 || out_empty {
             let finished = lock_unpoisoned(&self.transition).crossfade.take();
             if let Some(xf) = finished {
+                xf.outgoing_bass_duck.reset();
                 xf.outgoing.stop();
             }
             if let Some(ref p) = *lock_unpoisoned(&self.player) {
@@ -1652,11 +1764,17 @@ impl AudioEngine {
         } else {
             let in_vol = (base_vol * crossfade_gain(t)).clamp(0.0, 1.0);
             let out_vol = (base_vol * crossfade_gain(1.0 - t)).clamp(0.0, 1.0);
+            let duck_t = if self.eq_params.dsp().smart_crossfade() {
+                t
+            } else {
+                0.0
+            };
             if let Some(ref p) = *lock_unpoisoned(&self.player) {
                 p.set_volume(in_vol);
             }
             if let Some(ref xf) = lock_unpoisoned(&self.transition).crossfade {
                 xf.outgoing.set_volume(out_vol);
+                xf.outgoing_bass_duck.set_progress(duck_t);
             }
         }
     }
@@ -1665,8 +1783,11 @@ impl AudioEngine {
         &self,
         next: PreparedNext,
         decoded_secs: Option<f64>,
+        applied_seek_secs: f64,
+        bass_duck: Arc<BassDuckControl>,
         wall_secs: f64,
     ) {
+        let track_id = next.hint.track_id;
         let client = lock_unpoisoned(&self.active)
             .as_ref()
             .and_then(|a| a.client.clone());
@@ -1677,30 +1798,38 @@ impl AudioEngine {
             decoded_secs.unwrap_or(fallback_dur).max(fallback_dur)
         };
         let spd = *lock_unpoisoned(&self.speed);
-        let song_pos = (wall_secs * f64::from(spd.max(0.01))).clamp(0.0, dur.max(0.0));
+        let song_pos =
+            (applied_seek_secs + wall_secs * f64::from(spd.max(0.01))).clamp(0.0, dur.max(0.0));
         let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.suppress_ended();
         self.abort_active_live();
         *lock_unpoisoned(&self.active) = Some(ActiveSource {
-            track_id: next.hint.track_id,
+            track_id,
             cached_path: Some(next.path),
             duration_secs: dur,
-            base_offset_secs: 0.0,
+            base_offset_secs: applied_seek_secs,
             last_wall_pos_secs: wall_secs,
             prefer_hq: next.hint.prefer_hq,
             cache_limit_mb: next.hint.cache_limit_mb,
             client,
             live: None,
+            outro_trim_secs: 0.0,
+            outro_analyzed: false,
         });
         *lock_unpoisoned(&self.position_secs) = song_pos;
         self.has_track.store(true, Ordering::Relaxed);
         self.ended_notified.store(false, Ordering::Relaxed);
-        lock_unpoisoned(&self.transition).auto_advanced = Some(AutoAdvanced {
-            track_id: next.hint.track_id,
-            generation,
-            quality: next.quality,
-            at: Instant::now(),
-        });
+        {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.active_bass_duck = Some(bass_duck);
+            tr.auto_advanced = Some(AutoAdvanced {
+                track_id,
+                generation,
+                quality: next.quality,
+                at: Instant::now(),
+            });
+        }
+        self.maybe_spawn_outro_analysis(track_id);
         self.emit_auto_advance_event();
     }
 
@@ -1719,16 +1848,26 @@ impl AudioEngine {
                     if matches!(tr.next, NextState::Appended { .. }) {
                         match std::mem::take(&mut tr.next) {
                             NextState::Appended {
-                                next, decoded_secs, ..
-                            } => Some((next, decoded_secs)),
+                                next,
+                                decoded_secs,
+                                applied_seek_secs,
+                                bass_duck,
+                                ..
+                            } => Some((next, decoded_secs, applied_seek_secs, bass_duck)),
                             _ => None,
                         }
                     } else {
                         None
                     }
                 };
-                if let Some((next, decoded_secs)) = appended {
-                    self.commit_appended_metadata(next, decoded_secs, wall_secs);
+                if let Some((next, decoded_secs, applied_seek_secs, bass_duck)) = appended {
+                    self.commit_appended_metadata(
+                        next,
+                        decoded_secs,
+                        applied_seek_secs,
+                        bass_duck,
+                        wall_secs,
+                    );
                     return;
                 }
             }
@@ -1738,25 +1877,41 @@ impl AudioEngine {
             return;
         }
 
-        let (for_track, dur) = {
+        let (for_track, dur, base_off, raw_outro_trim) = {
             let act = lock_unpoisoned(&self.active);
             let Some(ref a) = *act else {
                 return;
             };
-            (a.track_id, a.duration_secs)
+            (
+                a.track_id,
+                a.duration_secs,
+                a.base_offset_secs,
+                a.outro_trim_secs,
+            )
         };
         if dur <= 0.0 {
             return;
         }
-        let spd = *lock_unpoisoned(&self.speed);
-        let remaining = ((dur - song_pos_secs).max(0.0)) / f64::from(spd.max(0.1));
 
         let dsp = self.eq_params.dsp();
         let xf_secs = dsp.crossfade_secs();
+        let smart_xf = dsp.smart_crossfade();
         let enabled = dsp.gapless() || xf_secs >= 0.05;
         if !enabled {
             return;
         }
+
+        let outro_trim = if smart_xf { raw_outro_trim } else { 0.0 };
+        let cand_end = effective_end_secs(dur, outro_trim);
+        let (eff_end, active_trim) = if base_off >= cand_end - 1.0 {
+            (dur, 0.0)
+        } else {
+            (cand_end, (dur - cand_end).max(0.0))
+        };
+        let spd_f = f64::from((*lock_unpoisoned(&self.speed)).max(0.1));
+        let effective_remaining = ((eff_end - song_pos_secs).max(0.0)) / spd_f;
+        let actual_remaining = ((dur - song_pos_secs).max(0.0)) / spd_f;
+        let smart_outro_trimmed = smart_xf && active_trim >= SMART_OUTRO_MIN_TRIM_SECS;
 
         let provider = lock_unpoisoned(&self.next_provider).clone();
         let hint = provider.and_then(|f| f());
@@ -1790,13 +1945,21 @@ impl AudioEngine {
             (idle, ready)
         };
 
-        match plan_transition(enabled, is_idle, is_ready, remaining, xf_secs) {
+        match plan_smart_transition(
+            enabled,
+            is_idle,
+            is_ready,
+            effective_remaining,
+            actual_remaining,
+            xf_secs,
+            smart_outro_trimmed,
+        ) {
             TransitionStep::Wait => {}
             TransitionStep::Prefetch => {
                 self.spawn_prefetch(for_track, hint);
             }
             TransitionStep::AppendGapless => {
-                self.try_append_gapless_or_fade(for_track, remaining);
+                self.try_append_gapless_or_fade(for_track, actual_remaining);
             }
             TransitionStep::Crossfade(fade_secs) => {
                 self.start_crossfade(for_track, fade_secs);
@@ -1807,15 +1970,38 @@ impl AudioEngine {
     fn spawn_prefetch(&self, for_track: u64, hint: NextTrackHint) {
         let fallback_dur = (hint.duration_ms as f64) / 1000.0;
         if let Some(cached) = self.cache.resolve_valid_cached(hint.track_id) {
-            let quality = self.cache.read_quality(hint.track_id);
-            lock_unpoisoned(&self.transition).next = NextState::Ready {
+            let next_id = hint.track_id;
+            let quality = self.cache.read_quality(next_id);
+            lock_unpoisoned(&self.transition).next = NextState::Analyzing {
                 for_track,
-                next: PreparedNext {
-                    hint,
-                    path: cached,
-                    quality,
-                },
+                next_id,
             };
+            let engine = self.clone();
+            let scan_path = cached.clone();
+            self.rt.spawn(async move {
+                let intro_skip_secs =
+                    tokio::task::spawn_blocking(move || analyze_file_intro_skip(&scan_path))
+                        .await
+                        .unwrap_or(0.0);
+                let mut tr = lock_unpoisoned(&engine.transition);
+                if matches!(
+                    tr.next,
+                    NextState::Analyzing {
+                        for_track: ft,
+                        next_id: nid,
+                    } if ft == for_track && nid == next_id
+                ) {
+                    tr.next = NextState::Ready {
+                        for_track,
+                        next: PreparedNext {
+                            hint,
+                            path: cached,
+                            quality,
+                            intro_skip_secs,
+                        },
+                    };
+                }
+            });
             return;
         }
         // If `hint.track_id` is currently streaming to disk (e.g. Repeat-One), wait for it to finish.
@@ -1870,9 +2056,14 @@ impl AudioEngine {
                         engine.cache.write_quality(hint.track_id, outcome.quality);
                         let cache = engine.cache.clone();
                         let limit_mb = hint.cache_limit_mb;
-                        tokio::task::spawn_blocking(move || {
+                        let scan_path = final_path.clone();
+                        let intro_skip_secs = tokio::task::spawn_blocking(move || {
+                            let skip = analyze_file_intro_skip(&scan_path);
                             cache.enforce_limit(limit_mb, Some(for_track));
-                        });
+                            skip
+                        })
+                        .await
+                        .unwrap_or(0.0);
                         let mut tr = lock_unpoisoned(&engine.transition);
                         if matches!(
                             tr.next,
@@ -1888,6 +2079,7 @@ impl AudioEngine {
                                     hint,
                                     path: final_path,
                                     quality: outcome.quality,
+                                    intro_skip_secs,
                                 },
                             };
                         }
@@ -1937,7 +2129,12 @@ impl AudioEngine {
         };
 
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
-        let built = build_cached_source(&next.path, self.eq_params.clone());
+        let intro_skip = if self.eq_params.dsp().smart_crossfade() {
+            next.intro_skip_secs
+        } else {
+            0.0
+        };
+        let built = build_cached_source(&next.path, self.eq_params.clone(), intro_skip);
         let Ok(built_src) = built else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
@@ -1947,8 +2144,13 @@ impl AudioEngine {
             };
             return;
         };
-        let (source, decoded_secs, next_fmt) =
-            (built_src.source, built_src.duration_secs, built_src.format);
+        let (source, decoded_secs, applied_seek_secs, next_fmt, bass_duck) = (
+            built_src.source,
+            built_src.duration_secs,
+            built_src.applied_seek_secs,
+            built_src.format,
+            built_src.bass_duck,
+        );
         if is_poisoned_preview_cache(fallback_dur, decoded_secs) {
             drop(source);
             let _ = std::fs::remove_file(&next.path);
@@ -1990,12 +2192,14 @@ impl AudioEngine {
         };
         lock_unpoisoned(&self.transition).active_format = Some(next_fmt);
         if already_switched {
-            self.commit_appended_metadata(next, decoded_secs, 0.0);
+            self.commit_appended_metadata(next, decoded_secs, applied_seek_secs, bass_duck, 0.0);
         } else {
             lock_unpoisoned(&self.transition).next = NextState::Appended {
                 for_track,
                 next,
                 decoded_secs,
+                applied_seek_secs,
+                bass_duck,
             };
         }
     }
@@ -2020,7 +2224,13 @@ impl AudioEngine {
 
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
         let speed = *lock_unpoisoned(&self.speed);
-        let built = self.build_player_from_file_for_crossfade(&next.path, speed, 0.0);
+        let intro_skip = if self.eq_params.dsp().smart_crossfade() {
+            next.intro_skip_secs
+        } else {
+            0.0
+        };
+        let built =
+            self.build_player_from_file_for_crossfade(&next.path, speed, 0.0, intro_skip);
         let Ok(bp) = built else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
@@ -2030,7 +2240,13 @@ impl AudioEngine {
             };
             return;
         };
-        let (incoming, decoded_dur, fmt) = (bp.player, bp.duration_secs, bp.format);
+        let (incoming, decoded_dur, applied_seek, fmt, incoming_duck) = (
+            bp.player,
+            bp.duration_secs,
+            bp.applied_seek_secs,
+            bp.format,
+            bp.bass_duck,
+        );
         if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             incoming.stop();
             let _ = std::fs::remove_file(&next.path);
@@ -2047,6 +2263,7 @@ impl AudioEngine {
             return;
         }
 
+        let next_track_id = next.hint.track_id;
         let client = lock_unpoisoned(&self.active)
             .as_ref()
             .and_then(|a| a.client.clone());
@@ -2068,8 +2285,12 @@ impl AudioEngine {
         let prev_xf = {
             let mut tr = lock_unpoisoned(&self.transition);
             tr.active_format = Some(fmt);
+            let outgoing_bass_duck = tr
+                .active_bass_duck
+                .replace(incoming_duck)
+                .unwrap_or_else(BassDuckControl::new);
             tr.auto_advanced = Some(AutoAdvanced {
-                track_id: next.hint.track_id,
+                track_id: next_track_id,
                 generation,
                 quality: next.quality,
                 at: Instant::now(),
@@ -2078,6 +2299,7 @@ impl AudioEngine {
             if let Some(outgoing) = old_player {
                 tr.crossfade = Some(CrossfadeRamp {
                     outgoing,
+                    outgoing_bass_duck,
                     started_at: Instant::now(),
                     duration_secs: fade_secs.max(0.05),
                 });
@@ -2085,23 +2307,27 @@ impl AudioEngine {
             prev
         };
         if let Some(xf) = prev_xf {
+            xf.outgoing_bass_duck.reset();
             xf.outgoing.stop();
         }
 
         *lock_unpoisoned(&self.active) = Some(ActiveSource {
-            track_id: next.hint.track_id,
+            track_id: next_track_id,
             cached_path: Some(next.path),
             duration_secs: dur,
-            base_offset_secs: 0.0,
+            base_offset_secs: applied_seek,
             last_wall_pos_secs: 0.0,
             prefer_hq: next.hint.prefer_hq,
             cache_limit_mb: next.hint.cache_limit_mb,
             client,
             live: None,
+            outro_trim_secs: 0.0,
+            outro_analyzed: false,
         });
-        *lock_unpoisoned(&self.position_secs) = 0.0;
+        *lock_unpoisoned(&self.position_secs) = applied_seek;
         self.has_track.store(true, Ordering::Relaxed);
         self.ended_notified.store(false, Ordering::Relaxed);
+        self.maybe_spawn_outro_analysis(next_track_id);
         self.step_crossfade();
         self.emit_auto_advance_event();
     }
@@ -2111,6 +2337,7 @@ impl AudioEngine {
         path: &std::path::Path,
         target_speed: f32,
         initial_vol: f32,
+        initial_seek_secs: f64,
     ) -> Result<BuiltPlayer, String> {
         let mut file =
             File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -2131,7 +2358,7 @@ impl AudioEngine {
             &mixer,
             initial_vol,
             target_speed,
-            0.0,
+            initial_seek_secs,
             self.eq_params.clone(),
             false,
         )
@@ -2155,22 +2382,24 @@ impl AudioEngine {
                     for_track: ft,
                     next,
                     decoded_secs,
-                } if ft == for_track => Some((next, Some(decoded_secs))),
+                    applied_seek_secs,
+                    bass_duck,
+                } if ft == for_track => Some((next, Some((decoded_secs, applied_seek_secs, bass_duck)))),
                 other => {
                     tr.next = other;
                     None
                 }
             }
         };
-        let Some((next, maybe_appended_dur)) = ready else {
+        let Some((next, maybe_appended)) = ready else {
             return false;
         };
-        if let Some(decoded_secs) = maybe_appended_dur {
+        if let Some((decoded_secs, applied_seek_secs, bass_duck)) = maybe_appended {
             let not_empty = lock_unpoisoned(&self.player)
                 .as_ref()
                 .is_some_and(|p| !p.empty());
             if not_empty {
-                self.commit_appended_metadata(next, decoded_secs, 0.0);
+                self.commit_appended_metadata(next, decoded_secs, applied_seek_secs, bass_duck, 0.0);
                 return true;
             }
         }
@@ -2178,12 +2407,25 @@ impl AudioEngine {
         let fallback_dur = (next.hint.duration_ms as f64) / 1000.0;
         let speed = *lock_unpoisoned(&self.speed);
         let vol = *lock_unpoisoned(&self.volume);
-        let Ok(bp) = self.build_player_from_file_for_crossfade(&next.path, speed, vol) else {
+        let intro_skip = if self.eq_params.dsp().smart_crossfade() {
+            next.intro_skip_secs
+        } else {
+            0.0
+        };
+        let Ok(bp) =
+            self.build_player_from_file_for_crossfade(&next.path, speed, vol, intro_skip)
+        else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
             return false;
         };
-        let (player, decoded_dur, fmt) = (bp.player, bp.duration_secs, bp.format);
+        let (player, decoded_dur, applied_seek, fmt, bass_duck) = (
+            bp.player,
+            bp.duration_secs,
+            bp.applied_seek_secs,
+            bp.format,
+            bp.bass_duck,
+        );
         if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             player.stop();
             let _ = std::fs::remove_file(&next.path);
@@ -2203,18 +2445,21 @@ impl AudioEngine {
         self.commit_player(
             generation,
             player,
+            bass_duck,
             ActiveSource {
                 track_id: next.hint.track_id,
                 cached_path: Some(next.path),
                 duration_secs: dur,
-                base_offset_secs: 0.0,
+                base_offset_secs: applied_seek,
                 last_wall_pos_secs: 0.0,
                 prefer_hq: next.hint.prefer_hq,
                 cache_limit_mb: next.hint.cache_limit_mb,
                 client,
                 live: None,
+                outro_trim_secs: 0.0,
+                outro_analyzed: false,
             },
-            0.0,
+            applied_seek,
         );
         {
             let mut tr = lock_unpoisoned(&self.transition);
@@ -2298,30 +2543,36 @@ impl AudioEngine {
                 .and_then(|r| r);
 
                 if engine.load_gen.load(Ordering::Acquire) != generation {
-                    if let Ok((p, _, _)) = res {
-                        p.stop();
+                    if let Ok(bp) = res {
+                        bp.player.stop();
                     }
                     return;
                 }
-                if let Ok((player, decoded_dur, applied_seek)) = res {
-                    if !is_poisoned_preview_cache(fallback_duration, decoded_dur) {
-                        let dur = decoded_dur.unwrap_or(fallback_duration).max(fallback_duration);
+                if let Ok(bp) = res {
+                    if !is_poisoned_preview_cache(fallback_duration, bp.duration_secs) {
+                        let dur = bp
+                            .duration_secs
+                            .unwrap_or(fallback_duration)
+                            .max(fallback_duration);
                         let quality = engine.cache.read_quality(req.track_id);
                         engine.commit_player(
                             generation,
-                            player,
+                            bp.player,
+                            bp.bass_duck,
                             ActiveSource {
                                 track_id: req.track_id,
                                 cached_path: Some(cached),
                                 duration_secs: dur,
-                                base_offset_secs: applied_seek,
+                                base_offset_secs: bp.applied_seek_secs,
                                 last_wall_pos_secs: 0.0,
                                 prefer_hq: req.prefer_hq,
                                 cache_limit_mb: req.cache_limit_mb,
                                 client: Some(client),
                                 live: None,
+                                outro_trim_secs: 0.0,
+                                outro_analyzed: false,
                             },
-                            applied_seek,
+                            bp.applied_seek_secs,
                         );
                         let _ = engine
                             .event_tx
@@ -2329,7 +2580,7 @@ impl AudioEngine {
                         (engine.repaint_notify)();
                         return;
                     }
-                    player.stop();
+                    bp.player.stop();
                 }
             }
 

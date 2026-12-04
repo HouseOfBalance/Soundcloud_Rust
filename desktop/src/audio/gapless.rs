@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::audio::cache::LiveDownload;
+use crate::audio::smart_crossfade::BassDuckControl;
 use crate::models::{RepeatMode, StreamQuality};
 
 /// How long before the end of a track the next one is pre-resolved / pre-buffered.
@@ -23,6 +24,8 @@ pub const PREFETCH_LEAD_SECS: f64 = 15.0;
 pub const APPEND_LEAD_SECS: f64 = 2.5;
 /// Crossfade used when the next track's format differs from the current one (no same-queue append).
 pub const FORMAT_SWITCH_FADE_SECS: f64 = 0.35;
+/// Short click-free handoff fade used when crossfade is 0 s but Smart Crossfade detected trailing dead silence.
+pub const SMART_OUTRO_FADE_SECS: f64 = 0.35;
 /// Watcher cadence close to a transition.
 pub const NEAR_END_TICK_MS: u64 = 100;
 /// Watcher cadence while a crossfade volume ramp is running.
@@ -63,6 +66,7 @@ pub struct PreparedNext {
     pub hint: NextTrackHint,
     pub path: PathBuf,
     pub quality: StreamQuality,
+    pub intro_skip_secs: f64,
 }
 
 /// Pre-buffering state for the track after `for_track`.
@@ -75,6 +79,10 @@ pub enum NextState {
         next_id: u64,
         abort: Arc<LiveDownload>,
     },
+    Analyzing {
+        for_track: u64,
+        next_id: u64,
+    },
     Ready {
         for_track: u64,
         next: PreparedNext,
@@ -83,6 +91,8 @@ pub enum NextState {
         for_track: u64,
         next: PreparedNext,
         decoded_secs: Option<f64>,
+        applied_seek_secs: f64,
+        bass_duck: Arc<BassDuckControl>,
     },
     Failed {
         for_track: u64,
@@ -95,6 +105,7 @@ impl NextState {
         match self {
             Self::Idle => None,
             Self::Fetching { for_track, .. }
+            | Self::Analyzing { for_track, .. }
             | Self::Ready { for_track, .. }
             | Self::Appended { for_track, .. }
             | Self::Failed { for_track, .. } => Some(*for_track),
@@ -104,7 +115,9 @@ impl NextState {
     pub fn next_id(&self) -> Option<u64> {
         match self {
             Self::Idle => None,
-            Self::Fetching { next_id, .. } | Self::Failed { next_id, .. } => Some(*next_id),
+            Self::Fetching { next_id, .. }
+            | Self::Analyzing { next_id, .. }
+            | Self::Failed { next_id, .. } => Some(*next_id),
             Self::Ready { next, .. } | Self::Appended { next, .. } => Some(next.hint.track_id),
         }
     }
@@ -119,25 +132,35 @@ pub enum TransitionStep {
     Crossfade(f64),
 }
 
-/// Pure timing rule. `ready` = next track prepared on disk, `idle` = nothing prepared or in
-/// flight yet, `remaining` = seconds left in the current track.
-pub fn plan_transition(
+/// Pure timing rule supporting Smart Crossfade early outro trimming:
+/// - `effective_remaining`: seconds left until `effective_end_secs` (`duration - outro_trim`).
+/// - `actual_remaining`: seconds left until the actual file EOF.
+/// - `smart_outro_trimmed`: true when Smart Crossfade detected trailing dead silence (`>= 0.35 s`)
+///   so even `crossfade_secs == 0` performs a click-free early handoff instead of waiting through dead air.
+pub fn plan_smart_transition(
     enabled: bool,
     idle: bool,
     ready: bool,
-    remaining: f64,
+    effective_remaining: f64,
+    actual_remaining: f64,
     crossfade_secs: f64,
+    smart_outro_trimmed: bool,
 ) -> TransitionStep {
-    if !enabled || !remaining.is_finite() || remaining < 0.0 {
+    if !enabled
+        || !effective_remaining.is_finite()
+        || !actual_remaining.is_finite()
+        || actual_remaining < 0.0
+    {
         return TransitionStep::Wait;
     }
+    let rem = effective_remaining.max(0.0);
     let xf = if crossfade_secs.is_finite() {
         crossfade_secs.max(0.0)
     } else {
         0.0
     };
     if idle {
-        return if remaining <= PREFETCH_LEAD_SECS + xf {
+        return if rem <= PREFETCH_LEAD_SECS + xf {
             TransitionStep::Prefetch
         } else {
             TransitionStep::Wait
@@ -147,13 +170,35 @@ pub fn plan_transition(
         return TransitionStep::Wait;
     }
     if xf >= 0.05 {
-        if remaining <= xf {
-            return TransitionStep::Crossfade(remaining.clamp(0.05, xf));
+        if rem <= xf {
+            let avail = actual_remaining.max(0.05);
+            let target_fade = if smart_outro_trimmed {
+                rem.max(0.4).min(xf).min(avail)
+            } else {
+                rem.min(xf).min(avail)
+            };
+            return TransitionStep::Crossfade(target_fade.clamp(0.05, xf));
         }
-    } else if remaining <= APPEND_LEAD_SECS {
+    } else if smart_outro_trimmed {
+        if rem <= SMART_OUTRO_FADE_SECS {
+            let fade = actual_remaining.clamp(0.05, SMART_OUTRO_FADE_SECS);
+            return TransitionStep::Crossfade(fade);
+        }
+    } else if rem <= APPEND_LEAD_SECS {
         return TransitionStep::AppendGapless;
     }
     TransitionStep::Wait
+}
+
+#[cfg(test)]
+pub fn plan_transition(
+    enabled: bool,
+    idle: bool,
+    ready: bool,
+    remaining: f64,
+    crossfade_secs: f64,
+) -> TransitionStep {
+    plan_smart_transition(enabled, idle, ready, remaining, remaining, crossfade_secs, false)
 }
 
 /// Whether the watcher should tick faster because a transition point is close.
@@ -203,5 +248,40 @@ mod tests {
         assert!(!near_transition(30.0, 0.0));
         assert!(near_transition(7.0, 6.0));
         assert!(!near_transition(f64::INFINITY, 6.0));
+    }
+
+    #[test]
+    fn smart_transition_triggers_early_on_trimmed_outro_for_crossfade_and_gapless() {
+        // 5 s crossfade when 5 s remain to effective_end (11 s remain to actual EOF) -> full 5 s fade!
+        assert_eq!(
+            plan_smart_transition(true, false, true, 5.0, 11.0, 5.0, true),
+            TransitionStep::Crossfade(5.0)
+        );
+        // Late prefetch arriving right at effective_end still gets a smooth 0.4 s fade over the silent tail.
+        assert_eq!(
+            plan_smart_transition(true, false, true, 0.0, 5.0, 5.0, true),
+            TransitionStep::Crossfade(0.4)
+        );
+        // Gapless (0 s) with silent tail uses a 0.35 s smart handoff right at effective_end instead of waiting!
+        assert_eq!(
+            plan_smart_transition(true, false, true, 2.0, 8.0, 0.0, true),
+            TransitionStep::Wait
+        );
+        assert_eq!(
+            plan_smart_transition(true, false, true, 0.3, 6.3, 0.0, true),
+            TransitionStep::Crossfade(SMART_OUTRO_FADE_SECS)
+        );
+        // Gapless (0 s) without silent tail preserves sample-accurate AppendGapless.
+        assert_eq!(
+            plan_smart_transition(true, false, true, 2.0, 2.0, 0.0, false),
+            TransitionStep::AppendGapless
+        );
+        // Analyzing state tracks for_track and next_id.
+        let st = NextState::Analyzing {
+            for_track: 10,
+            next_id: 20,
+        };
+        assert_eq!(st.for_track(), Some(10));
+        assert_eq!(st.next_id(), Some(20));
     }
 }

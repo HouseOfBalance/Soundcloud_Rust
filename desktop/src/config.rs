@@ -164,6 +164,9 @@ pub struct AppConfig {
     pub crossfade_secs: f32,
     #[serde(default)]
     pub eq_custom_presets: Vec<crate::audio::eq::CustomEqPreset>,
+    // [smart-crossfade]
+    #[serde(default = "default_true")]
+    pub smart_crossfade: bool,
 }
 
 impl Default for AppConfig {
@@ -196,6 +199,7 @@ impl Default for AppConfig {
             gapless: true,
             crossfade_secs: 0.0,
             eq_custom_presets: Vec::new(),
+            smart_crossfade: true, // [smart-crossfade]
         }
     }
 }
@@ -629,6 +633,32 @@ mod tests {
         assert_eq!(loaded.eq_custom_presets.len(), 1);
         assert_eq!(loaded.eq_custom_presets[0].name, "Bass Room");
         assert_eq!(loaded.eq_custom_presets[0].gains[9], 12.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [smart-crossfade]
+    #[test]
+    fn smart_crossfade_defaults_true_and_roundtrips() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("motly_cfg_sxf_{}_{}", std::process::id(), seq));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // Legacy config without `smart_crossfade` defaults to true.
+        fs::write(&path, r#"{"volume":0.75}"#).unwrap();
+        let legacy = AppConfig::load_from(&path);
+        assert!(legacy.smart_crossfade);
+
+        let cfg = AppConfig {
+            smart_crossfade: false,
+            crossfade_secs: 5.0,
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).expect("save_to must succeed");
+        let loaded = AppConfig::load_from(&path);
+        assert!(!loaded.smart_crossfade);
+        assert!((loaded.crossfade_secs - 5.0).abs() < 1e-5);
 
         let _ = fs::remove_dir_all(&dir);
     }
