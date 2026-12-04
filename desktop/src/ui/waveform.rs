@@ -123,10 +123,19 @@ pub fn render_waveform_seek(ui: &mut Ui, rect: Rect, state: &mut DiscoverState, 
         }
     } else {
         let bars = &state.wave_bars;
-        let count = ((bars_rect.width() / BAR_STRIDE).floor() as usize).clamp(24, 640);
+        // [opt-07] Low-Spec mode: downsample waveform bars by 2× (~80-120 bars) and skip
+        // bottom reflection quads to cut Now Playing vertex count by ~75% on weak iGPUs.
+        let low_spec = crate::ui::widgets::low_spec_enabled();
+        let bar_stride = if low_spec { BAR_STRIDE * 2.0 } else { BAR_STRIDE };
+        let max_bars = if low_spec { 120 } else { 640 };
+        let count = ((bars_rect.width() / bar_stride).floor() as usize).clamp(24, max_bars);
         let stride = bars_rect.width() / count as f32;
-        let bar_w = (stride * 0.8).clamp(1.0, BAR_W);
-        let baseline = bars_rect.top() + bars_rect.height() * 0.70;
+        let bar_w = (stride * 0.8).clamp(1.0, if low_spec { BAR_W * 2.0 } else { BAR_W });
+        let baseline = if low_spec {
+            bars_rect.bottom() - 2.0
+        } else {
+            bars_rect.top() + bars_rect.height() * 0.70
+        };
         let up_max = baseline - bars_rect.top();
         let down_max = bars_rect.bottom() - baseline - 1.0;
         let (lo, hi) = match hover_frac {
@@ -156,25 +165,29 @@ pub fn render_waveform_seek(ui: &mut Ui, rect: Rect, state: &mut DiscoverState, 
                 0.0,
                 col,
             );
-            let down_h = (v * down_max * 0.9).max(1.0);
-            painter.rect_filled(
-                Rect::from_min_max(pos2(x, baseline + 1.0), pos2(x + bar_w, baseline + 1.0 + down_h)),
-                0.0,
-                reflect,
-            );
+            if !low_spec {
+                let down_h = (v * down_max * 0.9).max(1.0);
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x, baseline + 1.0), pos2(x + bar_w, baseline + 1.0 + down_h)),
+                    0.0,
+                    reflect,
+                );
+            }
         }
     }
 
     // Elapsed / total timestamps under the band.
     if duration > 0.0 {
-        painter.text(
+        crate::ui::widgets::paint_text_owned(
+            &painter,
             pos2(rect.left(), rect.bottom()),
             Align2::LEFT_BOTTOM,
             format_duration_secs(display_pos),
             regular(11.5),
             TEXT_SECONDARY,
         );
-        painter.text(
+        crate::ui::widgets::paint_text_owned(
+            &painter,
             pos2(rect.right(), rect.bottom()),
             Align2::RIGHT_BOTTOM,
             format_duration_secs(duration),
@@ -187,7 +200,8 @@ pub fn render_waveform_seek(ui: &mut Ui, rect: Rect, state: &mut DiscoverState, 
     if let Some(h) = hover_frac {
         let label = format_duration_secs(f64::from(h) * duration);
         let x = (bars_rect.left() + bars_rect.width() * h).clamp(rect.left() + 44.0, rect.right() - 44.0);
-        painter.text(
+        crate::ui::widgets::paint_text_owned(
+            &painter,
             pos2(x, rect.bottom()),
             Align2::CENTER_BOTTOM,
             label,

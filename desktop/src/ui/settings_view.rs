@@ -970,6 +970,30 @@ fn render_appearance_tab(
         });
     });
 
+    // [opt-07] Low-Spec / Potato PC Mode card
+    section_card(ui, s.low_spec_title, "", |ui| {
+        ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 64.0).max(160.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_w);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(s.low_spec_sub)
+                            .font(regular(12.0))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if toggle_switch(ui, "low_spec_mode", &mut config.low_spec, accent) {
+                    crate::ui::widgets::set_low_spec_enabled(config.low_spec);
+                    action.config_changed = true;
+                }
+            });
+        });
+    });
+
     section_card(
         ui,
         s.backdrop_title,
@@ -1157,14 +1181,46 @@ fn render_storage_tab(
     );
 
     // [library] Pinned offline downloads management card (exempt from LRU cache limit).
+    // [opt-07] Cache `offline::snapshot()` + folder path in egui temp data keyed by
+    // `offline::revision()` via `Arc` so Storage tab avoids cloning every frame.
+    #[derive(Clone)]
+    struct CachedOfflineSnapshot {
+        revision: u64,
+        entries: std::sync::Arc<[crate::library::offline::PinnedEntry]>,
+        total_bytes: u64,
+        dir_str: std::sync::Arc<str>,
+    }
+
     let ls = crate::library::strings::lib_tr(lang);
-    let (off_count, off_bytes) = crate::library::offline::stats();
-    let (entries, _) = crate::library::offline::snapshot();
+    let cur_rev = crate::library::offline::revision();
+    let snap_cache_id = Id::new("motly_storage_offline_snap");
+    let cached_off = ui
+        .ctx()
+        .data(|d| d.get_temp::<CachedOfflineSnapshot>(snap_cache_id))
+        .filter(|c| c.revision == cur_rev)
+        .unwrap_or_else(|| {
+            let (entries_vec, total_bytes) = crate::library::offline::snapshot();
+            let dir_str = crate::library::offline::dir().display().to_string();
+            let fresh = CachedOfflineSnapshot {
+                revision: cur_rev,
+                entries: entries_vec.into(),
+                total_bytes,
+                dir_str: dir_str.into(),
+            };
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(snap_cache_id, fresh.clone()));
+            fresh
+        });
+    let off_count = cached_off.entries.len();
+    let off_bytes = cached_off.total_bytes;
     let (dl_running, dl_waiting) = crate::library::offline::activity();
-    let off_dir = crate::library::offline::dir().display().to_string();
     if dl_running {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(200));
+            .request_repaint_after(std::time::Duration::from_millis(if config.low_spec {
+                250
+            } else {
+                200
+            }));
     }
 
     section_card(ui, ls.offline_storage_title, ls.offline_storage_sub, |ui| {
@@ -1178,7 +1234,7 @@ fn render_storage_tab(
                     .color(TEXT_PRIMARY),
                 );
                 ui.label(
-                    egui::RichText::new(cache_folder_label(lang, &off_dir))
+                    egui::RichText::new(cache_folder_label(lang, &cached_off.dir_str))
                         .font(regular(12.0))
                         .color(TEXT_MUTED),
                 );
@@ -1193,7 +1249,7 @@ fn render_storage_tab(
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if (!entries.is_empty() || dl_running)
+                if (!cached_off.entries.is_empty() || dl_running)
                     && pill_button(ui, ls.remove_all_downloads, false, accent).clicked()
                 {
                     crate::library::push_ui_action(crate::library::LibraryUiAction::UnpinAll);
@@ -1204,18 +1260,33 @@ fn render_storage_tab(
             });
         });
 
-        if !entries.is_empty() {
+        if !cached_off.entries.is_empty() {
             ui.add_space(12.0);
+            const OFF_ROW_H: f32 = 38.0;
             ScrollArea::vertical()
                 .id_salt("motly_storage_offline_list")
                 .max_height(240.0)
-                .show(ui, |ui| {
-                    for e in &entries {
-                        if !crate::library::offline::is_pinned(e.track.id) {
+                .show_viewport(ui, |ui, viewport| {
+                    let sy = ui.spacing().item_spacing.y;
+                    let stride = (OFF_ROW_H + sy).max(1.0);
+                    let total = cached_off.entries.len();
+                    let first =
+                        ((viewport.min.y / stride).floor().max(0.0) as usize).saturating_sub(2);
+                    let last = (((viewport.max.y / stride).ceil().max(0.0) as usize) + 2)
+                        .min(total);
+                    let first = first.min(last);
+                    if first > 0 {
+                        ui.add_space((first as f32 * stride - sy).max(0.0));
+                    }
+
+                    for e in &cached_off.entries[first..last] {
+                        let (row_r, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), OFF_ROW_H),
+                            Sense::hover(),
+                        );
+                        if !ui.is_rect_visible(row_r) {
                             continue;
                         }
-                        let (row_r, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
                         ui.painter()
                             .rect_filled(row_r, CornerRadius::same(9), glass(0.05));
                         let xr = Rect::from_center_size(
@@ -1228,8 +1299,12 @@ fn render_storage_tab(
                                 Id::new(("motly_off_rm", e.track.id)),
                                 Sense::click(),
                             )
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(ls.remove_download);
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let xresp = if xresp.hovered() {
+                            xresp.on_hover_text(ls.remove_download)
+                        } else {
+                            xresp
+                        };
                         if xresp.hovered() {
                             ui.painter().circle_filled(xr.center(), 12.0, glass(0.12));
                         }
@@ -1279,6 +1354,11 @@ fn render_storage_tab(
                             TEXT_PRIMARY,
                             title_w,
                         );
+                    }
+
+                    let rest = total.saturating_sub(last);
+                    if rest > 0 {
+                        ui.add_space((rest as f32 * stride - sy).max(0.0));
                     }
                 });
         }

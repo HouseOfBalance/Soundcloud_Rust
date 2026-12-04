@@ -170,6 +170,9 @@ pub struct AppConfig {
     // [smart-radio] Spotify-style multi-seed taste ranking for Autoplay Radio.
     #[serde(default = "default_true")]
     pub smart_radio: bool,
+    // [opt-07] Low-Spec / Potato PC mode: disables multi-pass blur shadows, glass meshes & Kawarp animation.
+    #[serde(default)]
+    pub low_spec: bool,
 }
 
 impl Default for AppConfig {
@@ -204,6 +207,7 @@ impl Default for AppConfig {
             eq_custom_presets: Vec::new(),
             smart_crossfade: true, // [smart-crossfade]
             smart_radio: true, // [smart-radio]
+            low_spec: false, // [opt-07]
         }
     }
 }
@@ -677,5 +681,25 @@ mod tests {
         let disabled: AppConfig =
             serde_json::from_str(r#"{"smart_radio":false}"#).expect("disabled");
         assert!(!disabled.smart_radio);
+    }
+
+    // [opt-07]
+    #[test]
+    fn low_spec_defaults_false_and_roundtrips() {
+        assert!(!AppConfig::default().low_spec);
+        let legacy: AppConfig = serde_json::from_str(r#"{"volume":0.75}"#).expect("legacy");
+        assert!(!legacy.low_spec);
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("motly_cfg_lowspec_{}_{}", std::process::id(), seq));
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            low_spec: true,
+            ..AppConfig::default()
+        };
+        cfg.save_to(&path).expect("save_to must succeed");
+        let loaded = AppConfig::load_from(&path);
+        assert!(loaded.low_spec);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

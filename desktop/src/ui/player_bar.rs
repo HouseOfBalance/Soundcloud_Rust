@@ -26,7 +26,8 @@ use crate::ui::theme::{
     spring_scale, with_alpha, GLASS_MODAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
-    paint_artwork, paint_liquid_glass_panel, paint_spinner, quality_pill, soft_shadow, text_elided,
+    paint_artwork, paint_liquid_glass_panel, paint_spinner, paint_text_owned, quality_pill,
+    soft_shadow, text_elided,
 };
 
 pub const PLAYER_BAR_HEIGHT: f32 = 90.0;
@@ -218,12 +219,16 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             let play_rect = Rect::from_center_size(play_center, Vec2::splat(44.0));
             let play_resp = ui
                 .interact(play_rect, Id::new("motly_play_btn"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if props.snap.is_playing {
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let play_resp = if play_resp.hovered() {
+                play_resp.on_hover_text(if props.snap.is_playing {
                     s.pause_space_tip
                 } else {
                     s.play_space_tip
-                });
+                })
+            } else {
+                play_resp
+            };
             let play_sc = spring_scale(
                 ctx,
                 Id::new("motly_play_spring"),
@@ -331,12 +336,16 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 let art_rect = Rect::from_center_size(pos2(row.left() + 24.0, cy), Vec2::splat(48.0));
                 let art_resp = ui
                     .interact(art_rect, Id::new("motly_bar_art"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if props.now_playing_open {
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let art_resp = if art_resp.hovered() {
+                    art_resp.on_hover_text(if props.now_playing_open {
                         s.close_now_playing_tip
                     } else {
                         s.now_playing_tip
-                    });
+                    })
+                } else {
+                    art_resp
+                };
                 let ah = ease_out_cubic(anim_bool(
                     ctx,
                     Id::new("motly_bar_art_h"),
@@ -394,8 +403,12 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                             Id::new(("motly_bar_artist", track.id)),
                             Sense::click(),
                         )
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(view_artist_profile_tip(props.lang, &track.artist));
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let aresp = if aresp.hovered() {
+                        aresp.on_hover_text(view_artist_profile_tip(props.lang, &track.artist))
+                    } else {
+                        aresp
+                    };
                     if aresp.hovered() {
                         ui.painter().line_segment(
                             [
@@ -426,8 +439,11 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                                 pos2(q_x, artist_rect.center().y - 10.0),
                                 vec2(w, 20.0),
                             );
-                            ui.interact(pill_rect, Id::new("motly_bar_preview_pill"), Sense::hover())
-                                .on_hover_text(s.preview_badge_tip);
+                            let presp =
+                                ui.interact(pill_rect, Id::new("motly_bar_preview_pill"), Sense::hover());
+                            if presp.hovered() {
+                                presp.on_hover_text(s.preview_badge_tip);
+                            }
                         }
                         text_right = text_right.max(q_x + w);
                     }
@@ -439,8 +455,12 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     let heart_r = Rect::from_center_size(heart_c, Vec2::splat(32.0));
                     let hresp = ui
                         .interact(heart_r, Id::new("motly_bar_like"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(if track.liked { s.unlike_tip } else { s.like_tip });
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let hresp = if hresp.hovered() {
+                        hresp.on_hover_text(if track.liked { s.unlike_tip } else { s.like_tip })
+                    } else {
+                        hresp
+                    };
                     let hh = ease_out_cubic(anim_bool(
                         ctx,
                         Id::new("motly_bar_like_h"),
@@ -633,19 +653,23 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     pos2(sleep_left, cy - 14.0),
                     vec2(sleep_pill_w, 28.0),
                 );
-                let sl_tip = if let Some(st) = props.sleep_status {
-                    sleep_status_banner(
-                        props.lang,
-                        st.remaining_secs,
-                        st.mode == SleepMode::EndOfTrack,
-                    )
-                } else {
-                    s.sleep_timer_title.to_string()
-                };
                 let sl_resp = ui
                     .interact(sl_rect, Id::new("motly_bar_sleep"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(sl_tip);
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let sl_resp = if sl_resp.hovered() {
+                    let sl_tip = if let Some(st) = props.sleep_status {
+                        sleep_status_banner(
+                            props.lang,
+                            st.remaining_secs,
+                            st.mode == SleepMode::EndOfTrack,
+                        )
+                    } else {
+                        s.sleep_timer_title.to_owned()
+                    };
+                    sl_resp.on_hover_text(sl_tip)
+                } else {
+                    sl_resp
+                };
                 let sl_h = ease_out_cubic(anim_bool(
                     ctx,
                     sl_resp.id.with("h"),
@@ -671,7 +695,8 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                         st.remaining_secs,
                         st.mode == SleepMode::EndOfTrack,
                     );
-                    ui.painter().text(
+                    paint_text_owned(
+                        ui.painter(),
                         pos2(sl_rect.left() + 22.0, cy),
                         Align2::LEFT_CENTER,
                         cd,
@@ -699,12 +724,12 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             }
 
             if duration > 0.0 && time_right - right_min > 86.0 {
-                let time_str = format!(
-                    "{} / {}",
-                    format_duration_secs(display_pos),
-                    format_duration_secs(duration)
-                );
-                ui.painter().text(
+                let mut time_str = String::with_capacity(18);
+                push_duration_secs(&mut time_str, display_pos);
+                time_str.push_str(" / ");
+                push_duration_secs(&mut time_str, duration);
+                paint_text_owned(
+                    ui.painter(),
                     pos2(time_right, cy),
                     Align2::RIGHT_CENTER,
                     time_str,
@@ -715,6 +740,23 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
         });
 
     action
+}
+
+fn push_duration_secs(out: &mut String, secs: f64) {
+    use std::fmt::Write as _;
+    if !secs.is_finite() || secs <= 0.0 {
+        out.push_str("0:00");
+        return;
+    }
+    let total = secs.round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem_secs = total % 60;
+    if hours > 0 {
+        let _ = write!(out, "{hours}:{mins:02}:{rem_secs:02}");
+    } else {
+        let _ = write!(out, "{mins}:{rem_secs:02}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,8 +774,12 @@ fn transport_icon(
     let rect = Rect::from_center_size(center, Vec2::splat(hit_size));
     let resp = ui
         .interact(rect, Id::new(id_salt), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if resp.hovered() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp
+    };
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
     let sc = spring_scale(
         ui.ctx(),

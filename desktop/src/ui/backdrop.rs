@@ -39,7 +39,6 @@ impl FloatRgb {
 
 pub struct DynamicBackdrop {
     tex: Option<TextureHandle>,
-    pixels: Vec<Color32>,
     cur: [FloatRgb; 3],
     target: [FloatRgb; 3],
     last_target: ArtworkPalette,
@@ -65,7 +64,6 @@ impl DynamicBackdrop {
         ];
         Self {
             tex: None,
-            pixels: vec![Color32::BLACK; TEX_W * TEX_H],
             cur: f_idle,
             target: f_idle,
             last_target: idle,
@@ -111,6 +109,16 @@ impl DynamicBackdrop {
         brightness: f32,
         now_playing_boost: f32,
     ) -> bool {
+        // [opt-07] Low-Spec / Potato Mode: skip Kawarp CPU rasterization & texture uploads,
+        // freeing the GPU texture and painting a single SolidDark quad.
+        if crate::ui::widgets::low_spec_enabled() {
+            if self.tex.is_some() {
+                self.release_texture();
+            }
+            painter.rect_filled(screen, 0.0, crate::ui::theme::BG_BASE);
+            return false;
+        }
+
         if palette != self.last_target {
             self.last_target = palette;
             self.target = [
@@ -150,8 +158,7 @@ impl DynamicBackdrop {
         if self.tex.is_none() || (self.needs_upload && (now - self.last_upload_time >= 0.030)) || due_anim
         {
             let t = if animated { motion_time as f32 } else { 0.0 };
-            self.rasterize(t, brightness, boost);
-            let img = ColorImage::new([TEX_W, TEX_H], self.pixels.clone());
+            let img = self.rasterize(t, brightness, boost);
             match self.tex.as_mut() {
                 Some(handle) => handle.set(img, TextureOptions::LINEAR),
                 None => {
@@ -178,7 +185,7 @@ impl DynamicBackdrop {
         transitioning
     }
 
-    fn rasterize(&mut self, t: f32, brightness: f32, boost: f32) {
+    fn rasterize(&self, t: f32, brightness: f32, boost: f32) -> ColorImage {
         // Periods matching soundcloud_mod (db-drift-1: 26s, db-drift-2: 32s, db-drift-3: 29s)
         let w1 = t * (std::f32::consts::TAU / 26.0);
         let w2 = t * (std::f32::consts::TAU / 32.0);
@@ -201,6 +208,8 @@ impl DynamicBackdrop {
         let d2 = self.cur[1].0;
         let d3 = self.cur[2].0;
 
+        // [opt-07] Build ColorImage pixel Vec directly in one pass without cloning an intermediate buffer.
+        let mut pixels = Vec::with_capacity(TEX_W * TEX_H);
         for y in 0..TEX_H {
             let v = y as f32 / (TEX_H - 1) as f32;
             let dv = (v - 0.5) * 1.12;
@@ -224,9 +233,10 @@ impl DynamicBackdrop {
                 let r = (base_r * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
                 let g = (base_g * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
                 let b = (base_b * vig + hash * 1.1).clamp(0.0, 255.0) as u8;
-                self.pixels[y * TEX_W + x] = Color32::from_rgb(r, g, b);
+                pixels.push(Color32::from_rgb(r, g, b));
             }
         }
+        ColorImage::new([TEX_W, TEX_H], pixels)
     }
 }
 
@@ -245,10 +255,11 @@ mod tests {
 
     #[test]
     fn dynamic_backdrop_rasterizes_without_nan_or_panic() {
-        let mut bd = DynamicBackdrop::new();
-        bd.rasterize(12.5, 1.0, 0.5);
-        assert_eq!(bd.pixels.len(), TEX_W * TEX_H);
-        let center = bd.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
+        let bd = DynamicBackdrop::new();
+        let img = bd.rasterize(12.5, 1.0, 0.5);
+        assert_eq!(img.size, [TEX_W, TEX_H]);
+        assert_eq!(img.pixels.len(), TEX_W * TEX_H);
+        let center = img.pixels[(TEX_H / 2) * TEX_W + (TEX_W / 2)];
         assert!(center.r() > 0 || center.b() > 0);
     }
 }
