@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use crate::audio::timestretch::TimeStretchSource;
 const READ_BUF_CAPACITY: usize = 64 * 1024;
 const OPUS_SAMPLE_RATE: u32 = 48_000;
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
+const PANIC_SAFE_CHUNK_LEN: usize = 512;
 
 type DspStage<S> = BassSwapSource<OutputStage<EqSource<TimeStretchSource<S>>>>;
 
@@ -115,9 +116,8 @@ pub fn open_raw_cached_source(path: &std::path::Path) -> Result<RawCachedSource,
     let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut head = [0u8; 64];
     let n = file.read(&mut head).unwrap_or(0);
-    drop(file);
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind {}: {e}", path.display()))?;
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
 
     if is_ogg_opus(&head[..n]) {
@@ -231,9 +231,8 @@ pub fn build_cached_source(
     let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut head = [0u8; 64];
     let n = file.read(&mut head).unwrap_or(0);
-    drop(file);
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to reopen {}: {e}", path.display()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind {}: {e}", path.display()))?;
     let buffered = BufReader::with_capacity(READ_BUF_CAPACITY, file);
     let mut applied_seek_secs = 0.0f64;
     let bass_duck = BassDuckControl::new();
@@ -338,11 +337,18 @@ fn opus_packet_samples_48k(pkt: &[u8]) -> u64 {
 /// Wraps any `rodio::Source` so panics inside third-party demuxers or codecs
 /// (`symphonia-format-isomp4`, `opus-decoder`, etc.) cleanly end the track
 /// instead of unwinding into the CPAL WASAPI audio output callback.
+///
+/// Decodes in 512-sample chunks inside a single `catch_unwind` call, amortizing
+/// SEH unwind setup by 512× and keeping `Iterator::next` inlineable on the hot path.
 pub struct PanicSafeSource<S: Source> {
     inner: Option<S>,
     channels: NonZero<u16>,
     sample_rate: NonZero<u32>,
     total_duration: Option<Duration>,
+    chunk: [f32; PANIC_SAFE_CHUNK_LEN],
+    pos: usize,
+    len: usize,
+    ended: bool,
 }
 
 impl<S: Source> PanicSafeSource<S> {
@@ -358,36 +364,84 @@ impl<S: Source> PanicSafeSource<S> {
             channels,
             sample_rate,
             total_duration,
+            chunk: [0.0; PANIC_SAFE_CHUNK_LEN],
+            pos: 0,
+            len: 0,
+            ended: false,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_chunk(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            self.ended = true;
+            return false;
+        };
+
+        let chunk = &mut self.chunk;
+        let mut filled = 0usize;
+        let mut hit_eof = false;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            for slot in chunk.iter_mut() {
+                match inner.next() {
+                    Some(sample) => {
+                        *slot = sample;
+                        filled += 1;
+                    }
+                    None => {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+        }));
+
+        self.pos = 0;
+        self.len = filled;
+        match res {
+            Ok(()) => {
+                if hit_eof {
+                    self.ended = true;
+                }
+            }
+            Err(_) => {
+                self.inner = None;
+                self.ended = true;
+            }
+        }
+        filled > 0
     }
 }
 
 impl<S: Source> Iterator for PanicSafeSource<S> {
     type Item = f32;
 
+    #[inline]
     fn next(&mut self) -> Option<f32> {
-        let inner = self.inner.as_mut()?;
-        match catch_unwind(AssertUnwindSafe(|| inner.next())) {
-            Ok(sample) => {
-                if sample.is_none() {
-                    self.inner = None;
-                }
-                sample
-            }
-            Err(_) => {
-                self.inner = None;
-                None
-            }
+        if self.pos >= self.len && !self.refill_chunk() {
+            return None;
         }
+        let sample = *self.chunk.get(self.pos)?;
+        self.pos += 1;
+        Some(sample)
     }
 }
 
 impl<S: Source> Source for PanicSafeSource<S> {
     fn current_span_len(&self) -> Option<usize> {
+        let buffered = self.len.saturating_sub(self.pos);
+        if self.ended {
+            return (buffered > 0).then_some(buffered);
+        }
         let inner = self.inner.as_ref()?;
         catch_unwind(AssertUnwindSafe(|| inner.current_span_len()))
             .ok()
             .flatten()
+            .map(|n| n.saturating_add(buffered))
     }
 
     fn channels(&self) -> NonZero<u16> {
@@ -409,9 +463,18 @@ impl<S: Source> Source for PanicSafeSource<S> {
             });
         };
         match catch_unwind(AssertUnwindSafe(|| inner.try_seek(pos))) {
-            Ok(res) => res,
+            Ok(Ok(())) => {
+                self.pos = 0;
+                self.len = 0;
+                self.ended = false;
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
             Err(_) => {
                 self.inner = None;
+                self.pos = 0;
+                self.len = 0;
+                self.ended = true;
                 Err(SeekError::NotSupported {
                     underlying_source: "decoder seek panicked",
                 })
@@ -854,5 +917,124 @@ mod tests {
         assert_eq!(safe.next(), Some(0.25));
         assert_eq!(safe.next(), None);
         assert_eq!(safe.next(), None);
+    }
+
+    struct ConfigurableSource {
+        samples: Vec<f32>,
+        pos: usize,
+        panic_at: Option<usize>,
+        sample_rate: u32,
+        channels: u16,
+    }
+
+    impl Iterator for ConfigurableSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            if self.panic_at == Some(self.pos) {
+                panic!("simulated mid-chunk codec panic at {}", self.pos);
+            }
+            let val = *self.samples.get(self.pos)?;
+            self.pos += 1;
+            Some(val)
+        }
+    }
+
+    impl Source for ConfigurableSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> NonZero<u16> {
+            NonZero::new(self.channels).unwrap()
+        }
+
+        fn sample_rate(&self) -> NonZero<u32> {
+            NonZero::new(self.sample_rate).unwrap()
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            let frames = self.samples.len() / self.channels as usize;
+            Some(Duration::from_secs_f64(
+                frames as f64 / self.sample_rate as f64,
+            ))
+        }
+
+        fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+            let target = (pos.as_secs_f64()
+                * (self.sample_rate as usize * self.channels as usize) as f64)
+                .round() as usize;
+            self.pos = target.min(self.samples.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn panic_safe_source_chunked_output_exactness() {
+        for count in [0usize, 1, 511, 512, 513, 1300] {
+            let expected: Vec<f32> = (0..count).map(|i| (i as f32) * 0.0025 - 1.0).collect();
+            let src = ConfigurableSource {
+                samples: expected.clone(),
+                pos: 0,
+                panic_at: None,
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let mut safe = PanicSafeSource::try_new(src).unwrap();
+            let actual: Vec<f32> = (&mut safe).collect();
+            assert_eq!(actual, expected, "exact chunked output mismatch for len={count}");
+            assert_eq!(safe.next(), None);
+            assert_eq!(safe.next(), None);
+        }
+    }
+
+    #[test]
+    fn panic_safe_source_recovers_mid_chunk_after_full_chunk() {
+        // 700 valid samples = 1 full 512-sample chunk + 188 samples in chunk #2 before panic.
+        let all_samples: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+        let src = ConfigurableSource {
+            samples: all_samples,
+            pos: 0,
+            panic_at: Some(700),
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut safe = PanicSafeSource::try_new(src).unwrap();
+        let actual: Vec<f32> = (&mut safe).collect();
+        let expected: Vec<f32> = (0..700).map(|i| i as f32).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(safe.next(), None);
+        assert!(safe.try_seek(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn panic_safe_source_try_seek_flushes_buffered_samples() {
+        let samples: Vec<f32> = (0..2048).map(|i| i as f32).collect();
+        let src = ConfigurableSource {
+            samples,
+            pos: 0,
+            panic_at: None,
+            sample_rate: 1000,
+            channels: 1,
+        };
+        let mut safe = PanicSafeSource::try_new(src).unwrap();
+
+        // Pull 10 samples so 502 buffered samples remain in `chunk`.
+        let head: Vec<f32> = (&mut safe).take(10).collect();
+        let expected_head: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        assert_eq!(head, expected_head);
+
+        // Seek forward to 1.0 s (sample 1000): must discard stale buffered samples 10..512.
+        safe.try_seek(Duration::from_secs(1)).unwrap();
+        assert_eq!(safe.next(), Some(1000.0));
+        let rest: Vec<f32> = (&mut safe).collect();
+        let expected_rest: Vec<f32> = (1001..2048).map(|i| i as f32).collect();
+        assert_eq!(rest, expected_rest);
+        assert_eq!(safe.next(), None);
+
+        // Seek backward to 0.25 s (sample 250) after hitting EOF (`ended == true`).
+        safe.try_seek(Duration::from_millis(250)).unwrap();
+        assert_eq!(safe.next(), Some(250.0));
+        assert_eq!(safe.next(), Some(251.0));
     }
 }

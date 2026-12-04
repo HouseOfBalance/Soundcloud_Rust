@@ -8,8 +8,8 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::api::hls_crypto::{
-    decrypt_aes128_cbc_pkcs7, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
-    unwrap_mpeg_ts_audio, HlsKeyDirective,
+    decrypt_aes128_cbc_pkcs7_in_place, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
+    unwrap_mpeg_ts_audio_in_place, ExpandedAes128Key, HlsKeyDirective,
 };
 use crate::api::oauth_stream::try_stream_oauth_endpoint;
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
@@ -18,6 +18,7 @@ use crate::models::StreamQuality;
 const HLS_PREFETCH_SEGMENTS: usize = 2;
 const SEGMENT_RETRY_DELAY_MS: u64 = 200;
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 560_000;
+const BLOCKING_TRANSFORM_THRESHOLD_BYTES: usize = 32 * 1024;
 
 /// Receives streaming download bytes sequentially so audio can be written directly
 /// to disk with zero whole-track RAM buffering.
@@ -460,7 +461,7 @@ async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>,
         Ok(resp) => resp
             .bytes()
             .await
-            .map(|b| b.to_vec())
+            .map(Vec::from)
             .map_err(|e| format!("Segment body error: {e}")),
         Err(e) => Err(e),
     };
@@ -478,13 +479,16 @@ async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>,
             let resp = send_media_ok(client, url).await?;
             resp.bytes()
                 .await
-                .map(|b| b.to_vec())
+                .map(Vec::from)
                 .map_err(|e| format!("Segment body error: {e}"))
         }
     }
 }
 
-async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 16], String> {
+async fn fetch_hls_aes_key(
+    sc: &SoundCloudClient,
+    key_url: &str,
+) -> Result<ExpandedAes128Key, String> {
     let parsed = Url::parse(key_url).ok();
     let host = parsed
         .as_ref()
@@ -527,7 +531,47 @@ async fn fetch_hls_aes_key(sc: &SoundCloudClient, key_url: &str) -> Result<[u8; 
     }
     let mut key = [0u8; 16];
     key.copy_from_slice(&bytes);
-    Ok(key)
+    Ok(ExpandedAes128Key::new(&key))
+}
+
+fn transform_segment_in_place(
+    buf: &mut Vec<u8>,
+    aes: Option<(ExpandedAes128Key, [u8; 16])>,
+    unwrap_ts: bool,
+) -> Result<(), String> {
+    if let Some((round_keys, iv)) = aes {
+        decrypt_aes128_cbc_pkcs7_in_place(buf, &round_keys, &iv)?;
+    }
+    if unwrap_ts {
+        unwrap_mpeg_ts_audio_in_place(buf);
+    }
+    Ok(())
+}
+
+async fn decrypt_and_unwrap_segment(
+    mut segment: Vec<u8>,
+    aes: Option<(ExpandedAes128Key, [u8; 16])>,
+    unwrap_ts: bool,
+) -> Result<Vec<u8>, String> {
+    let needs_work = aes.is_some()
+        || (unwrap_ts
+            && segment.len() >= 188
+            && segment[0] == 0x47
+            && (segment.len() < 376 || segment[188] == 0x47));
+    if !needs_work {
+        return Ok(segment);
+    }
+    if segment.len() >= BLOCKING_TRANSFORM_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || {
+            transform_segment_in_place(&mut segment, aes, unwrap_ts)?;
+            Ok(segment)
+        })
+        .await
+        .map_err(|e| format!("HLS segment transform panicked: {e}"))?
+    } else {
+        transform_segment_in_place(&mut segment, aes, unwrap_ts)?;
+        Ok(segment)
+    }
 }
 
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
@@ -751,7 +795,7 @@ async fn stream_hls_from_offset_inner(
     let is_complete = start_idx == 0;
 
     // Validate encryption method up front so Widevine/FairPlay CENC falls back immediately.
-    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+    let mut key_cache: HashMap<String, ExpandedAes128Key> = HashMap::new();
     match &playlist.init_key {
         HlsKeyDirective::UnsupportedDrm(m) => {
             return Err(format!("Unsupported HLS init DRM method: {m}"));
@@ -786,11 +830,13 @@ async fn stream_hls_from_offset_inner(
     if let Some(ref init) = playlist.init_url {
         let mut init_data = fetch_segment_with_retry(&sc.media_http, init).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
-            let key = key_cache
+            let round_keys = *key_cache
                 .get(uri)
                 .ok_or_else(|| "Missing AES-128 init key".to_string())?;
             let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
-            init_data = decrypt_aes128_cbc_pkcs7(&init_data, key, &computed_iv)?;
+            init_data =
+                decrypt_and_unwrap_segment(init_data, Some((round_keys, computed_iv)), false)
+                    .await?;
         }
         if !is_streamable_audio_prefix(&init_data) {
             return Err("HLS init segment is encrypted or invalid".to_string());
@@ -801,18 +847,15 @@ async fn stream_hls_from_offset_inner(
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
         let mut seg0 = fetch_segment_with_retry(&sc.media_http, &playlist.segments[0].url).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
-            let key = if let Some(k) = key_cache.get(uri) {
+            let round_keys = if let Some(k) = key_cache.get(uri) {
                 *k
             } else {
                 let k = fetch_hls_aes_key(sc, uri).await?;
                 key_cache.insert(uri.clone(), k);
                 k
             };
-            seg0 = decrypt_aes128_cbc_pkcs7(
-                &seg0,
-                &key,
-                &segment_iv(*iv, playlist.media_sequence, 0),
-            )?;
+            let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
+            seg0 = decrypt_and_unwrap_segment(seg0, Some((round_keys, computed_iv)), false).await?;
         }
         if seg0.starts_with(b"OggS") {
             if let Some(hdr) = extract_ogg_header_pages(&seg0) {
@@ -847,17 +890,32 @@ async fn stream_hls_from_offset_inner(
     while !inflight.is_empty() {
         let (orig_idx, handle) = inflight.remove(0);
         match handle.await {
-            Ok(Ok(mut segment)) => {
-                if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[orig_idx].key {
-                    let key = key_cache
-                        .get(uri)
-                        .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
-                    let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
-                    segment = decrypt_aes128_cbc_pkcs7(&segment, key, &computed_iv)?;
-                }
-                if let Some(stripped) = unwrap_mpeg_ts_audio(&segment) {
-                    segment = stripped;
-                }
+            Ok(Ok(segment)) => {
+                let aes_params = match &playlist.segments[orig_idx].key {
+                    HlsKeyDirective::Aes128 { uri, iv } => {
+                        let round_keys = match key_cache.get(uri) {
+                            Some(&k) => k,
+                            None => {
+                                for (_, pending) in inflight {
+                                    pending.abort();
+                                }
+                                return Err("Missing cached AES-128 key".to_string());
+                            }
+                        };
+                        let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
+                        Some((round_keys, computed_iv))
+                    }
+                    _ => None,
+                };
+                let segment = match decrypt_and_unwrap_segment(segment, aes_params, true).await {
+                    Ok(seg) => seg,
+                    Err(e) => {
+                        for (_, pending) in inflight {
+                            pending.abort();
+                        }
+                        return Err(e);
+                    }
+                };
                 if !emitted_audio_header {
                     if !is_streamable_audio_prefix(&segment) {
                         for (_, pending) in inflight {
