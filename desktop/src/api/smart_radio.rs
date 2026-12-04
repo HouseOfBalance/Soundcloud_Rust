@@ -23,11 +23,16 @@
 //!      (`play_count == 0`), interleaved so the same artist never plays back-to-back.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use futures_util::future::join_all;
+use lru::LruCache;
+use reqwest::header::{CONTENT_TYPE, ORIGIN, REFERER};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::api::SoundCloudClient;
 use crate::i18n::Language;
@@ -50,6 +55,32 @@ pub const MAX_RADIO_SEEDS: usize = 4;
 pub const PER_SEED_FETCH_LIMIT: usize = 25;
 /// Target batch size returned by Smart Radio (~15–20 tracks).
 pub const DEFAULT_SMART_BATCH_SIZE: usize = 18;
+
+/// Heavy score penalty applied to cover / karaoke / nhạc sống / beat / ringtone / derivative
+/// candidates whenever the primary seed track itself is an original song.
+pub const COVER_DERIVATIVE_PENALTY: f32 = -4.5;
+/// Number of recent session/history tracks whose canonical song signatures are excluded.
+pub const MAX_EXCLUDED_HISTORY_SIGNATURES: usize = 25;
+
+/// Crisp HTTP timeout for YouTube Music InnerTube Automix requests so offline mode never stalls.
+pub const YTM_AUTOMIX_TIMEOUT_SECS: u64 = 6;
+/// Maximum diverse YouTube Music Automix recommendations parsed per radio seed.
+pub const YTM_AUTOMIX_PARSE_LIMIT: usize = 12;
+/// Maximum distinct official Automix songs resolved to playable SoundCloud `Track`s per refill.
+pub const YTM_AUTOMIX_RESOLVE_LIMIT: usize = 8;
+/// Bounded concurrency when resolving Automix songs on SoundCloud.
+pub const YTM_RESOLVE_CONCURRENCY: usize = 4;
+/// Capacity of the in-memory `LruCache<String, Track>` for resolved Automix -> SoundCloud tracks.
+pub const YTM_RESOLVE_CACHE_CAP: usize = 256;
+/// Capacity of the in-memory `LruCache` caching raw Automix tracklists by canonical seed key.
+const YTM_SEED_LIST_CACHE_CAP: usize = 64;
+
+const YTM_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+const YTM_ORIGIN: &str = "https://music.youtube.com";
+const YTM_REFERER: &str = "https://music.youtube.com/";
+const YTM_CLIENT_NAME: &str = "WEB_REMIX";
+const YTM_CLIENT_VERSION: &str = "1.20250101.01.00";
 
 /// Listening under 20 seconds on a track `>= 45s` is treated as a Fast Skip.
 pub const FAST_SKIP_THRESHOLD_SECS: f64 = 20.0;
@@ -163,6 +194,702 @@ pub fn extract_vibe_tokens(title: &str) -> Vec<String> {
         }
     }
     out
+}
+
+const STRONG_VERSION_TOKENS: &[&str] = &[
+    "cover",
+    "acoustic",
+    "remix",
+    "bootleg",
+    "mashup",
+    "karaoke",
+    "instrumental",
+    "inst",
+    "lofi",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "8d",
+    "official",
+    "mv",
+    "lyrics",
+    "lyric",
+    "hd",
+    "hq",
+    "4k",
+    "ver",
+    "version",
+    "ost",
+    "ringtone",
+    "parody",
+    "remake",
+    "rework",
+    "remaster",
+    "remastered",
+    "vinahouse",
+    "visualizer",
+    "vietsub",
+    "engsub",
+];
+
+const BRACKET_EXTRA_TOKENS: &[&str] = &[
+    "ft",
+    "feat",
+    "featuring",
+    "prod",
+    "produced",
+    "with",
+    "by",
+    "x",
+    "beat",
+    "live",
+    "video",
+    "audio",
+    "full",
+    "edit",
+    "mix",
+    "vip",
+    "extended",
+    "radio",
+    "piano",
+    "guitar",
+    "violin",
+    "sax",
+    "organ",
+    "ukulele",
+    "band",
+    "session",
+    "unplugged",
+    "demo",
+    "free",
+    "download",
+    "dl",
+];
+
+const ARTIST_CHANNEL_NOISE: &[&str] = &[
+    "official",
+    "music",
+    "channel",
+    "vevo",
+    "topic",
+    "records",
+    "entertainment",
+    "label",
+];
+
+/// Normalizes Unicode NFC + lowercase + Vietnamese open-syllable tone placement (`thuý` -> `thúy`,
+/// `hoà` -> `hòa`) and collapses `lo-fi` -> `lofi`.
+fn normalize_nfc_lower_vn(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().nfc().flat_map(char::to_lowercase).collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 4 < chars.len()
+            && chars[i] == 'l'
+            && chars[i + 1] == 'o'
+            && matches!(chars[i + 2], '-' | '–' | '—')
+            && chars[i + 3] == 'f'
+            && chars[i + 4] == 'i'
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+            && (i + 5 >= chars.len() || !chars[i + 5].is_alphanumeric())
+        {
+            out.push_str("lofi");
+            i += 5;
+            continue;
+        }
+        if i + 1 < chars.len() && (i + 2 >= chars.len() || !chars[i + 2].is_alphanumeric()) {
+            let prev_is_q = i > 0 && chars[i - 1] == 'q';
+            let mapped = match (chars[i], chars[i + 1]) {
+                ('o', 'à') => Some(('ò', 'a')),
+                ('o', 'á') => Some(('ó', 'a')),
+                ('o', 'ả') => Some(('ỏ', 'a')),
+                ('o', 'ã') => Some(('õ', 'a')),
+                ('o', 'ạ') => Some(('ọ', 'a')),
+                ('o', 'è') => Some(('ò', 'e')),
+                ('o', 'é') => Some(('ó', 'e')),
+                ('o', 'ẻ') => Some(('ỏ', 'e')),
+                ('o', 'ẽ') => Some(('õ', 'e')),
+                ('o', 'ẹ') => Some(('ọ', 'e')),
+                ('u', 'ỳ') if !prev_is_q => Some(('ù', 'y')),
+                ('u', 'ý') if !prev_is_q => Some(('ú', 'y')),
+                ('u', 'ỷ') if !prev_is_q => Some(('ủ', 'y')),
+                ('u', 'ỹ') if !prev_is_q => Some(('ũ', 'y')),
+                ('u', 'ỵ') if !prev_is_q => Some(('ụ', 'y')),
+                _ => None,
+            };
+            if let Some((c1, c2)) = mapped {
+                out.push(c1);
+                out.push(c2);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Folds Vietnamese/Latin diacritics and punctuation into space-separated ASCII alphanumeric words
+/// for diacritic-insensitive artist and cross-catalog title matching.
+fn fold_ascii_alnum(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == 'đ' || ch == 'Đ' {
+            out.push('d');
+            prev_space = false;
+            continue;
+        }
+        for d in ch.nfd() {
+            if ('\u{0300}'..='\u{036f}').contains(&d) {
+                continue;
+            }
+            if d.is_alphanumeric() {
+                for lc in d.to_lowercase() {
+                    out.push(lc);
+                }
+                prev_space = false;
+            } else if matches!(d, '\'' | '’') {
+                // Collapse intra-word apostrophes ("don't" -> "dont")
+            } else if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn strip_alphabetic_hashtags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, tok) in raw.split_whitespace().enumerate() {
+        if tok
+            .strip_prefix('#')
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_alphabetic))
+        {
+            continue;
+        }
+        if idx > 0 && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn strip_raw_brackets_simple(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        if matches!(ch, '(' | '[' | '{' | '【' | '《') {
+            depth += 1;
+        } else if matches!(ch, ')' | ']' | '}' | '】' | '》') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_artist_collaborators(artist: &str) -> Vec<String> {
+    let clean = strip_raw_brackets_simple(artist);
+    if clean.trim().is_empty() || clean.trim().eq_ignore_ascii_case("unknown artist") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for chunk in clean.split(['&', ',', '/', ';', '|']) {
+        let folded = fold_ascii_alnum(chunk);
+        if folded.is_empty() {
+            continue;
+        }
+        let words: Vec<&str> = folded.split_whitespace().collect();
+        let mut start = 0usize;
+        for i in 0..=words.len() {
+            let is_sep = i == words.len()
+                || matches!(
+                    words[i],
+                    "ft" | "feat" | "featuring" | "x" | "va" | "with" | "and"
+                );
+            if is_sep {
+                let mut slice = &words[start..i];
+                while slice.len() > 1
+                    && slice
+                        .last()
+                        .is_some_and(|w| ARTIST_CHANNEL_NOISE.contains(w))
+                {
+                    slice = &slice[..slice.len() - 1];
+                }
+                if !slice.is_empty() {
+                    let joined = slice.join(" ");
+                    if !out.contains(&joined) {
+                        out.push(joined);
+                    }
+                }
+                start = i + 1;
+            }
+        }
+    }
+    out
+}
+
+fn segment_matches_artist(seg: &str, artist_parts: &[String]) -> bool {
+    if artist_parts.is_empty() {
+        return false;
+    }
+    let seg_parts = extract_artist_collaborators(seg);
+    seg_parts.iter().any(|sp| {
+        sp.len() >= 2
+            && artist_parts.iter().any(|ap| {
+                sp == ap
+                    || (sp.len() >= 5
+                        && ap.len() >= 5
+                        && (sp.contains(ap.as_str()) || ap.contains(sp.as_str())))
+            })
+    })
+}
+
+fn is_noise_or_version_bracket(inner: &str, artist_parts: &[String]) -> bool {
+    let folded = fold_ascii_alnum(inner);
+    if folded.is_empty() || folded.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let padded = format!(" {folded} ");
+    for phrase in [
+        " nhac song ",
+        " nhac chuong ",
+        " nhac che ",
+        " sped up ",
+        " lo fi ",
+        " out now ",
+        " free dl ",
+        " free download ",
+    ] {
+        if padded.contains(phrase) {
+            return true;
+        }
+    }
+    if folded.split_whitespace().any(|tok| {
+        STRONG_VERSION_TOKENS.contains(&tok) || BRACKET_EXTRA_TOKENS.contains(&tok)
+    }) {
+        return true;
+    }
+    segment_matches_artist(inner, artist_parts)
+}
+
+fn strip_version_and_credit_brackets(raw: &str, artist_parts: &[String]) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '【' => Some('】'),
+            '《' => Some('》'),
+            _ => None,
+        };
+        if let Some(cl) = close {
+            let rel_end = chars[i + 1..].iter().position(|&c| c == cl);
+            let end_idx = rel_end.map_or(chars.len(), |r| i + 1 + r);
+            let inner: String = chars[i + 1..end_idx].iter().collect();
+            if is_noise_or_version_bracket(&inner, artist_parts) {
+                out.push(' ');
+            } else {
+                out.push(' ');
+                out.push_str(&inner);
+                out.push(' ');
+            }
+            i = if rel_end.is_some() { end_idx + 1 } else { chars.len() };
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if out.chars().any(char::is_alphanumeric) {
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn split_clause_segments(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let prev_ws = i == 0 || chars[i - 1].is_whitespace();
+        let next_ws = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
+        let is_sep = matches!(ch, '|' | '–' | '—')
+            || (matches!(ch, '-' | '~') && (prev_ws || next_ws))
+            || (ch == '/' && prev_ws && next_ws);
+        if is_sep {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+    segments
+}
+
+fn strip_inline_feat_and_prod(seg: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for (idx, tok) in seg.split_whitespace().enumerate() {
+        let clean = tok.trim_matches(|c: char| !c.is_alphanumeric());
+        let is_credit = matches!(clean, "ft" | "feat" | "featuring" | "prod" | "produced")
+            || tok == "w/";
+        if is_credit {
+            if idx == 0 {
+                return String::new();
+            }
+            break;
+        }
+        kept.push(tok);
+    }
+    kept.join(" ")
+}
+
+fn is_version_or_promo_segment(seg: &str) -> bool {
+    let folded = fold_ascii_alnum(seg);
+    if folded.is_empty() {
+        return true;
+    }
+    let padded = format!(" {folded} ");
+    for phrase in [
+        " nhac song ",
+        " nhac chuong ",
+        " nhac che ",
+        " sped up ",
+        " lo fi ",
+        " free dl ",
+        " free download ",
+        " out now ",
+    ] {
+        if padded.contains(phrase) {
+            return true;
+        }
+    }
+    let words: Vec<&str> = folded.split_whitespace().collect();
+    if words.iter().any(|w| STRONG_VERSION_TOKENS.contains(w)) {
+        return true;
+    }
+    const MODIFIER_WORDS: &[&str] = &[
+        "beat",
+        "live",
+        "video",
+        "audio",
+        "full",
+        "edit",
+        "mix",
+        "vip",
+        "extended",
+        "radio",
+        "chuan",
+        "goc",
+        "session",
+        "piano",
+        "guitar",
+        "organ",
+        "band",
+        "unplugged",
+    ];
+    if words.iter().all(|w| MODIFIER_WORDS.contains(w)) {
+        return true;
+    }
+    matches!(
+        words.last().copied(),
+        Some("beat" | "live" | "audio" | "video" | "edit" | "mix")
+    ) && words.len() <= 4
+        && (words.len() == 1
+            || words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "chuan" | "goc" | "free" | "type" | "full" | "radio" | "original" | "extended" | "session" | "band"
+                )
+            }))
+}
+
+fn fold_punctuation_keep_unicode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if matches!(ch, '\'' | '’') {
+            // Collapse intra-word apostrophes
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_leading_two_token_tag(a: &str, b: &str) -> bool {
+    matches!(
+        (a, b),
+        ("nhạc", "sống")
+            | ("nhac", "song")
+            | ("nhạc", "chuông")
+            | ("nhac", "chuong")
+            | ("karaoke", "beat")
+            | ("official", "mv")
+            | ("official", "video")
+            | ("official", "audio")
+    )
+}
+
+fn is_trailing_two_token_tag(a: &str, b: &str) -> bool {
+    matches!(
+        (a, b),
+        ("nhạc", "sống")
+            | ("nhac", "song")
+            | ("nhạc", "chuông")
+            | ("nhac", "chuong")
+            | ("nhạc", "chế")
+            | ("nhac", "che")
+            | ("sped", "up")
+            | ("lo", "fi")
+            | ("karaoke", "beat")
+            | ("beat", "chuẩn")
+            | ("beat", "chuan")
+            | ("beat", "gốc")
+            | ("beat", "goc")
+            | ("official", "video")
+            | ("official", "audio")
+            | ("lyric", "video")
+            | ("lyrics", "video")
+            | ("music", "video")
+            | ("full", "audio")
+            | ("full", "video")
+            | ("full", "mv")
+            | ("full", "hd")
+            | ("full", "hq")
+            | ("radio", "edit")
+            | ("original", "mix")
+            | ("extended", "mix")
+            | ("acoustic", "live")
+            | ("live", "session")
+    )
+}
+
+/// Computes a fast, canonical song-title fingerprint so covers, remixes, karaoke beats, lofi edits,
+/// and official MV uploads of the same song collapse to an identical normalized signature.
+///
+/// Example:
+/// - `"Đoàn Thúy Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)"` -> `"tình yêu màu nắng"`
+/// - `"Tình yêu màu nắng (Acoustic Cover by Hương Ly)"` -> `"tình yêu màu nắng"`
+/// - `"TÌNH YÊU MÀU NẮNG | Lofi Ver"` -> `"tình yêu màu nắng"`
+pub fn canonical_song_signature(title: &str, artist: &str) -> String {
+    let low = normalize_nfc_lower_vn(title);
+    if low.is_empty() {
+        return String::new();
+    }
+    let no_hash = strip_alphabetic_hashtags(&low);
+    let artist_parts = extract_artist_collaborators(artist);
+    let no_brackets = strip_version_and_credit_brackets(&no_hash, &artist_parts);
+
+    let mut segments: Vec<String> = split_clause_segments(&no_brackets)
+        .into_iter()
+        .map(|s| strip_inline_feat_and_prod(&s))
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+        .collect();
+
+    if segments.is_empty() {
+        segments.push(no_brackets);
+    }
+
+    // Drop version/promo clauses (e.g. `| Lofi Ver`, `- Cover by X`, `- Official MV`) while preserving >= 1 segment.
+    let mut i = 0;
+    while i < segments.len() && segments.len() > 1 {
+        if is_version_or_promo_segment(&segments[i]) {
+            segments.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+
+    // Strip leading `{artist} - ...` or trailing `... - {artist}` (with SoundCloud `Artist - Title` fallback).
+    if segments.len() >= 2 {
+        if segment_matches_artist(&segments[0], &artist_parts) {
+            segments.remove(0);
+        } else if segment_matches_artist(&segments[segments.len() - 1], &artist_parts) {
+            segments.pop();
+        } else if segments[0].split_whitespace().count() <= 6 {
+            segments.remove(0);
+        }
+    }
+
+    let joined = segments.join(" ");
+    let folded_punct = fold_punctuation_keep_unicode(&joined);
+    let mut tokens: Vec<&str> = folded_punct.split_whitespace().collect();
+    if tokens.is_empty() {
+        return fold_punctuation_keep_unicode(&low);
+    }
+
+    // Strip inline unbracketed `cover by ...` / `remix by ...` / `ft ...` / `prod ...`
+    for idx in 1..tokens.len() {
+        if matches!(tokens[idx], "ft" | "feat" | "featuring" | "prod" | "produced") {
+            tokens.truncate(idx);
+            break;
+        }
+        if idx + 1 < tokens.len()
+            && tokens[idx + 1] == "by"
+            && matches!(tokens[idx], "cover" | "covered" | "remix" | "remake" | "performed")
+        {
+            tokens.truncate(idx);
+            break;
+        }
+    }
+
+    // Peel leading prefix tags (e.g. `MV Tình Yêu Màu Nắng`, `Karaoke Tình Yêu Màu Nắng`)
+    let mut start = 0usize;
+    while tokens.len().saturating_sub(start) > 1 {
+        if tokens.len().saturating_sub(start) > 2
+            && is_leading_two_token_tag(tokens[start], tokens[start + 1])
+        {
+            start += 2;
+        } else if matches!(
+            tokens[start],
+            "mv" | "karaoke" | "cover" | "ringtone" | "nightcore"
+        ) {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = tokens.len();
+
+    // Peel trailing version/media suffixes while keeping >= 1 core title token
+    while end.saturating_sub(start) > 1 {
+        if end.saturating_sub(start) > 2 && is_trailing_two_token_tag(tokens[end - 2], tokens[end - 1])
+        {
+            end -= 2;
+        } else if STRONG_VERSION_TOKENS.contains(&tokens[end - 1]) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+
+    tokens[start..end].join(" ")
+}
+
+fn has_standalone_beat_tag(low: &str) -> bool {
+    let chars: Vec<char> = low.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let close = match chars[i] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '【' => Some('】'),
+            _ => None,
+        };
+        if let Some(cl) = close {
+            let rel_end = chars[i + 1..].iter().position(|&c| c == cl);
+            let end_idx = rel_end.map_or(chars.len(), |r| i + 1 + r);
+            let inner: String = chars[i + 1..end_idx].iter().collect();
+            if fold_ascii_alnum(&inner)
+                .split_whitespace()
+                .any(|w| w == "beat")
+            {
+                return true;
+            }
+            i = if rel_end.is_some() { end_idx + 1 } else { chars.len() };
+            continue;
+        }
+        i += 1;
+    }
+    let segments = split_clause_segments(low);
+    segments.len() >= 2
+        && segments[1..]
+            .iter()
+            .any(|seg| fold_ascii_alnum(seg) == "beat")
+}
+
+/// Returns `true` when `title` is a cover, karaoke, nhạc sống, beat/instrumental, ringtone,
+/// parody, remix, lofi, slowed/sped-up, or mashup derivative upload.
+///
+/// Official artist uploads (`(Official MV)`, `(Official Audio)`, `(Lyrics)`, `ft. ...`) return `false`.
+pub fn is_cover_or_derivative(title: &str) -> bool {
+    let low = normalize_nfc_lower_vn(title);
+    if low.is_empty() {
+        return false;
+    }
+    let folded = fold_ascii_alnum(&low);
+    if folded.is_empty() {
+        return false;
+    }
+    let padded = format!(" {folded} ");
+    const DERIVATIVE_PHRASES: &[&str] = &[
+        " nhac song ",
+        " nhac chuong ",
+        " nhac che ",
+        " sped up ",
+        " lo fi ",
+        " karaoke beat ",
+        " beat chuan ",
+        " beat goc ",
+        " free beat ",
+        " type beat ",
+        " backing track ",
+        " cover by ",
+        " covered by ",
+    ];
+    if DERIVATIVE_PHRASES.iter().any(|p| padded.contains(p)) {
+        return true;
+    }
+
+    const DERIVATIVE_TOKENS: &[&str] = &[
+        "cover",
+        "acoustic",
+        "karaoke",
+        "instrumental",
+        "inst",
+        "ringtone",
+        "parody",
+        "remix",
+        "bootleg",
+        "mashup",
+        "lofi",
+        "slowed",
+        "reverb",
+        "nightcore",
+        "8d",
+        "vinahouse",
+    ];
+    if folded
+        .split_whitespace()
+        .any(|tok| DERIVATIVE_TOKENS.contains(&tok))
+    {
+        return true;
+    }
+
+    has_standalone_beat_tag(&low)
 }
 
 /// Classification of a single listening session on a track.
@@ -878,15 +1605,76 @@ pub enum SeedKind {
     PrimaryAnchor,
     RecentSession,
     AffinityFavorite,
+    AutomixCurator,
 }
 
-/// A weighted seed track passed to `/tracks/{seed_id}/related`.
+/// A weighted seed track passed to `/tracks/{seed_id}/related` (and YTM Automix anchor resolution).
 #[derive(Debug, Clone)]
 pub struct RadioSeed {
     pub track_id: u64,
     pub artist_key: Option<u64>,
     pub weight: f32,
     pub kind: SeedKind,
+    pub title: String,
+    pub artist: String,
+}
+
+fn lookup_seed_meta<'a>(
+    track_id: u64,
+    primary: Option<&'a Track>,
+    history_tracks: &'a [Track],
+    likes: &'a [Track],
+    fallback_pool: &'a [Track],
+) -> (String, String) {
+    for t in primary
+        .into_iter()
+        .chain(history_tracks.iter())
+        .chain(likes.iter())
+        .chain(fallback_pool.iter())
+    {
+        if t.id == track_id {
+            return (t.title.clone(), t.artist.clone());
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// Collects canonical song signatures to strictly exclude from Smart Radio candidate selection:
+/// all tracks currently in `queue` + the last `25` tracks in session/history + `primary` + all `seeds`.
+pub fn collect_excluded_song_signatures<'a>(
+    seeds: &[RadioSeed],
+    primary: Option<&Track>,
+    queue: impl IntoIterator<Item = &'a Track>,
+    recent_history: impl IntoIterator<Item = &'a Track>,
+) -> HashSet<String> {
+    let mut out = HashSet::with_capacity(48);
+    for t in queue {
+        let sig = canonical_song_signature(&t.title, &t.artist);
+        if !sig.is_empty() {
+            out.insert(sig);
+        }
+    }
+    for t in recent_history.into_iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES) {
+        let sig = canonical_song_signature(&t.title, &t.artist);
+        if !sig.is_empty() {
+            out.insert(sig);
+        }
+    }
+    if let Some(p) = primary {
+        let sig = canonical_song_signature(&p.title, &p.artist);
+        if !sig.is_empty() {
+            out.insert(sig);
+        }
+    }
+    for s in seeds {
+        if !s.title.is_empty() {
+            let sig = canonical_song_signature(&s.title, &s.artist);
+            if !sig.is_empty() {
+                out.insert(sig);
+            }
+        }
+    }
+    out
 }
 
 /// Selects up to `MAX_RADIO_SEEDS` (4) diverse seed tracks:
@@ -907,6 +1695,7 @@ pub fn select_radio_seeds(
     let mut seeds: Vec<RadioSeed> = Vec::with_capacity(MAX_RADIO_SEEDS);
     let mut used_ids: HashSet<u64> = HashSet::with_capacity(8);
     let mut used_artists: HashSet<u64> = HashSet::with_capacity(8);
+    let mut used_sigs: HashSet<String> = HashSet::with_capacity(8);
 
     let primary_artist = primary.and_then(effective_artist_key);
     if let Some(anchor) = primary.filter(|t| t.id > 0) {
@@ -914,11 +1703,17 @@ pub fn select_radio_seeds(
         if let Some(ak) = primary_artist {
             used_artists.insert(ak);
         }
+        let sig = canonical_song_signature(&anchor.title, &anchor.artist);
+        if !sig.is_empty() {
+            used_sigs.insert(sig);
+        }
         seeds.push(RadioSeed {
             track_id: anchor.id,
             artist_key: primary_artist,
             weight: 1.0,
             kind: SeedKind::PrimaryAnchor,
+            title: anchor.title.clone(),
+            artist: anchor.artist.clone(),
         });
     } else if let Some(&(tid, akey, _)) = taste
         .top_affinity_tracks(None, &used_ids, now_unix, 1)
@@ -929,11 +1724,20 @@ pub fn select_radio_seeds(
         if let Some(ak) = akey {
             used_artists.insert(ak);
         }
+        let (title, artist) = lookup_seed_meta(tid, primary, history_tracks, likes, fallback_pool);
+        if !title.is_empty() {
+            let sig = canonical_song_signature(&title, &artist);
+            if !sig.is_empty() {
+                used_sigs.insert(sig);
+            }
+        }
         seeds.push(RadioSeed {
             track_id: tid,
             artist_key: akey,
             weight: 1.0,
             kind: SeedKind::AffinityFavorite,
+            title,
+            artist,
         });
     }
 
@@ -961,15 +1765,24 @@ pub fn select_radio_seeds(
             if pass == 0 && akey.is_some_and(|ak| used_artists.contains(&ak)) {
                 continue;
             }
+            let sig = canonical_song_signature(&t.title, &t.artist);
+            if !sig.is_empty() && used_sigs.contains(&sig) {
+                continue;
+            }
             used_ids.insert(t.id);
             if let Some(ak) = akey {
                 used_artists.insert(ak);
+            }
+            if !sig.is_empty() {
+                used_sigs.insert(sig);
             }
             seeds.push(RadioSeed {
                 track_id: t.id,
                 artist_key: akey,
                 weight: 0.75,
                 kind: SeedKind::RecentSession,
+                title: t.title.clone(),
+                artist: t.artist.clone(),
             });
             session_added += 1;
             if session_added >= max_session_seeds || seeds.len() >= MAX_RADIO_SEEDS - 1 {
@@ -985,15 +1798,29 @@ pub fn select_radio_seeds(
             if akey.is_some_and(|ak| used_artists.contains(&ak)) && seeds.len() >= 2 {
                 continue;
             }
+            let (title, artist) = lookup_seed_meta(tid, primary, history_tracks, likes, fallback_pool);
+            let sig = if title.is_empty() {
+                String::new()
+            } else {
+                canonical_song_signature(&title, &artist)
+            };
+            if !sig.is_empty() && used_sigs.contains(&sig) {
+                continue;
+            }
             used_ids.insert(tid);
             if let Some(ak) = akey {
                 used_artists.insert(ak);
+            }
+            if !sig.is_empty() {
+                used_sigs.insert(sig);
             }
             seeds.push(RadioSeed {
                 track_id: tid,
                 artist_key: akey,
                 weight: if seeds.is_empty() { 1.0 } else { 0.60 },
                 kind: SeedKind::AffinityFavorite,
+                title,
+                artist,
             });
             if seeds.len() >= MAX_RADIO_SEEDS {
                 break;
@@ -1014,15 +1841,24 @@ pub fn select_radio_seeds(
             if akey.is_some_and(|ak| used_artists.contains(&ak)) && seeds.len() >= 2 {
                 continue;
             }
+            let sig = canonical_song_signature(&t.title, &t.artist);
+            if !sig.is_empty() && used_sigs.contains(&sig) {
+                continue;
+            }
             used_ids.insert(t.id);
             if let Some(ak) = akey {
                 used_artists.insert(ak);
+            }
+            if !sig.is_empty() {
+                used_sigs.insert(sig);
             }
             seeds.push(RadioSeed {
                 track_id: t.id,
                 artist_key: akey,
                 weight: if seeds.is_empty() { 1.0 } else { 0.60 },
                 kind: SeedKind::AffinityFavorite,
+                title: t.title.clone(),
+                artist: t.artist.clone(),
             });
             if seeds.len() >= MAX_RADIO_SEEDS {
                 break;
@@ -1040,15 +1876,24 @@ pub fn select_radio_seeds(
             if akey.is_some_and(|ak| used_artists.contains(&ak)) && !seeds.is_empty() {
                 continue;
             }
+            let sig = canonical_song_signature(&t.title, &t.artist);
+            if !sig.is_empty() && used_sigs.contains(&sig) {
+                continue;
+            }
             used_ids.insert(t.id);
             if let Some(ak) = akey {
                 used_artists.insert(ak);
+            }
+            if !sig.is_empty() {
+                used_sigs.insert(sig);
             }
             seeds.push(RadioSeed {
                 track_id: t.id,
                 artist_key: akey,
                 weight: if seeds.is_empty() { 1.0 } else { 0.75 },
                 kind: SeedKind::RecentSession,
+                title: t.title.clone(),
+                artist: t.artist.clone(),
             });
             if seeds.len() >= 3 {
                 break;
@@ -1116,6 +1961,8 @@ pub struct SmartRadioRequest {
     pub taste: TasteProfile,
     pub existing_queue_ids: HashSet<u64>,
     pub recent_played_ids: HashSet<u64>,
+    pub excluded_song_signatures: HashSet<String>,
+    pub primary_seed_is_derivative: bool,
     pub median_duration_ms: Option<u64>,
     pub last_artist_key: Option<u64>,
     pub batch_size: usize,
@@ -1146,6 +1993,21 @@ impl SmartRadioRequest {
             })
             .map(|e| e.track.id)
             .collect();
+        let excluded_song_signatures = collect_excluded_song_signatures(
+            &seeds,
+            primary,
+            queue.iter(),
+            hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES),
+        );
+        let primary_seed_is_derivative = primary
+            .map(|t| is_cover_or_derivative(&t.title))
+            .or_else(|| {
+                seeds
+                    .first()
+                    .filter(|s| !s.title.is_empty())
+                    .map(|s| is_cover_or_derivative(&s.title))
+            })
+            .unwrap_or(false);
         let median_duration_ms =
             compute_session_median_duration_ms(primary, &hist_tracks, taste, now_unix);
         let last_artist_key = primary.and_then(effective_artist_key);
@@ -1154,6 +2016,8 @@ impl SmartRadioRequest {
             taste: taste.clone(),
             existing_queue_ids,
             recent_played_ids,
+            excluded_song_signatures,
+            primary_seed_is_derivative,
             median_duration_ms,
             last_artist_key,
             batch_size: DEFAULT_SMART_BATCH_SIZE,
@@ -1166,21 +2030,25 @@ impl SmartRadioRequest {
 struct CandidateAcc {
     track: Track,
     artist_key: Option<u64>,
+    song_sig: String,
     seed_rank_sum: f32,
     seed_mask: u8,
     seed_hits: u32,
+    from_automix: bool,
 }
 
 #[derive(Debug, Clone)]
 struct ScoredCandidate {
     track: Track,
     artist_key: Option<u64>,
+    song_sig: String,
     total_score: f32,
     discovery_score: f32,
     is_discovery_artist: bool,
 }
 
-/// Spotify-style 3-pillar candidate re-ranker + 80/20 exploit/explore selector + artist spacing.
+/// Spotify-style 3-pillar candidate re-ranker + strict canonical anti-cover deduplicator
+/// + 80/20 exploit/explore selector + artist spacing.
 pub fn rank_smart_radio_candidates(
     seed_batches: &[(RadioSeed, Vec<Track>)],
     req: &SmartRadioRequest,
@@ -1188,13 +2056,32 @@ pub fn rank_smart_radio_candidates(
     let target = req.batch_size.max(1);
     let seed_ids: HashSet<u64> = req.seeds.iter().map(|s| s.track_id).collect();
 
+    // Build strict excluded canonical song signature set from queue + last 25 history + all seeds.
+    let mut seen_song_signatures: HashSet<String> = req.excluded_song_signatures.clone();
+    for s in req.seeds.iter().chain(seed_batches.iter().map(|(s, _)| s)) {
+        if !s.title.is_empty() {
+            let sig = canonical_song_signature(&s.title, &s.artist);
+            if !sig.is_empty() {
+                seen_song_signatures.insert(sig);
+            }
+        }
+    }
+
+    let seed_is_derivative = req.primary_seed_is_derivative
+        || req
+            .seeds
+            .first()
+            .is_some_and(|s| !s.title.is_empty() && is_cover_or_derivative(&s.title));
+
     // 1. Merge candidates across seeds and track collaborative co-occurrence.
     let mut merged: HashMap<u64, CandidateAcc> = HashMap::new();
     let mut order_ids: Vec<u64> = Vec::new();
     for (seed_idx, (seed, tracks)) in seed_batches.iter().take(8).enumerate() {
         let bit = 1u8 << seed_idx;
+        let is_automix = seed.kind == SeedKind::AutomixCurator;
         let anchor_bonus = match seed.kind {
             SeedKind::PrimaryAnchor => 0.08,
+            SeedKind::AutomixCurator => 0.35,
             SeedKind::RecentSession => 0.03,
             SeedKind::AffinityFavorite => 0.0,
         };
@@ -1203,21 +2090,30 @@ pub fn rank_smart_radio_candidates(
             if t.id == 0 || req.existing_queue_ids.contains(&t.id) || seed_ids.contains(&t.id) {
                 continue;
             }
+            let cand_sig = canonical_song_signature(&t.title, &t.artist);
+            if !cand_sig.is_empty() && seen_song_signatures.contains(&cand_sig) {
+                continue;
+            }
             let pos_score = weight / (1.0 + (rank_idx as f32) * 0.08) + anchor_bonus;
             let entry = merged.entry(t.id).or_insert_with(|| {
                 order_ids.push(t.id);
                 CandidateAcc {
                     track: t.clone(),
                     artist_key: effective_artist_key(t),
+                    song_sig: cand_sig,
                     seed_rank_sum: 0.0,
                     seed_mask: 0,
                     seed_hits: 0,
+                    from_automix: false,
                 }
             });
             if entry.track.is_go_plus && !t.is_go_plus {
                 entry.track = t.clone();
             }
             entry.seed_rank_sum += pos_score;
+            if is_automix {
+                entry.from_automix = true;
+            }
             if (entry.seed_mask & bit) == 0 {
                 entry.seed_mask |= bit;
                 entry.seed_hits += 1;
@@ -1273,12 +2169,19 @@ pub fn rank_smart_radio_candidates(
         working
     };
 
-    // 3. Score candidates across the 3 Spotify-style pillars.
+    // 3. Score candidates across the 3 Spotify-style pillars + anti-cover derivative penalty.
     let mut scored: Vec<ScoredCandidate> = filtered
         .into_iter()
         .map(|acc| {
-            let co_occurrence_bonus = if acc.seed_hits >= 2 {
-                2.6 * ((acc.seed_hits - 1) as f32)
+            // YouTube Music Automix curated picks receive `co_occurrence >= 2` equivalent weight
+            // (and even stronger boost when corroborated by SoundCloud `/related`).
+            let effective_hits = if acc.from_automix {
+                acc.seed_hits.saturating_add(1).max(2)
+            } else {
+                acc.seed_hits
+            };
+            let co_occurrence_bonus = if effective_hits >= 2 {
+                2.6 * ((effective_hits - 1) as f32)
             } else {
                 0.0
             };
@@ -1306,6 +2209,11 @@ pub fn rank_smart_radio_candidates(
                 .map(|med| duration_coherence_delta(acc.track.duration_ms, med))
                 .unwrap_or(0.0);
             let preview_penalty = if acc.track.is_go_plus { -10.0 } else { 0.0 };
+            let cover_penalty = if !seed_is_derivative && is_cover_or_derivative(&acc.track.title) {
+                COVER_DERIVATIVE_PENALTY
+            } else {
+                0.0
+            };
 
             let total_score = acc.seed_rank_sum
                 + co_occurrence_bonus
@@ -1313,19 +2221,24 @@ pub fn rank_smart_radio_candidates(
                 + track_delta
                 + token_delta
                 + duration_delta
-                + preview_penalty;
+                + preview_penalty
+                + cover_penalty;
 
             let play_count = req.taste.artist_play_count_for_track(&acc.track);
             let is_discovery_artist = play_count == 0
                 && !acc.track.liked
                 && artist_aff >= -0.01
                 && !acc.track.is_go_plus;
-            let discovery_score =
-                co_occurrence_bonus * 1.5 + acc.seed_rank_sum + duration_delta + token_delta * 0.5;
+            let discovery_score = co_occurrence_bonus * 1.5
+                + acc.seed_rank_sum
+                + duration_delta
+                + token_delta * 0.5
+                + cover_penalty;
 
             ScoredCandidate {
                 track: acc.track,
                 artist_key: acc.artist_key,
+                song_sig: acc.song_sig,
                 total_score,
                 discovery_score,
                 is_discovery_artist,
@@ -1344,7 +2257,7 @@ pub fn rank_smart_radio_candidates(
         return Vec::new();
     }
 
-    // 4. 80% Exploitation / 20% Exploration split with per-artist diversity cap.
+    // 4. 80% Exploitation / 20% Exploration split with per-artist diversity & strict song uniqueness.
     let explore_quota = if batch_cap >= 5 {
         ((batch_cap as f32) * 0.20).round().max(1.0) as usize
     } else {
@@ -1359,22 +2272,21 @@ pub fn rank_smart_radio_candidates(
     let mut exploit_picks: Vec<ScoredCandidate> = Vec::with_capacity(exploit_quota);
     let mut explore_picks: Vec<ScoredCandidate> = Vec::with_capacity(explore_quota);
 
-    // Reserve up to `explore_quota` best discovery candidates first? Wait: if we pick `exploit_quota`
-    // top-scored non-discovery (or top-scored overall) first, wait — what if ALL candidates have
-    // `play_count == 0` on cold start, OR what if discovery candidates scored lower than familiar
-    // artists? Picking `exploit_quota` highest `total_score` first, then picking `explore_quota`
-    // highest `discovery_score` where `is_discovery_artist == true` guarantees familiar favorites
-    // get 80% AND unheard discovery artists get their dedicated 20% slot even when familiar artists
-    // have higher personal-affinity boosts!
     for cand in &scored {
         if exploit_picks.len() >= exploit_quota {
             break;
+        }
+        if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+            continue;
         }
         if let Some(ak) = cand.artist_key {
             if artist_counts.get(&ak).copied().unwrap_or(0) >= max_per_artist {
                 continue;
             }
             *artist_counts.entry(ak).or_insert(0) += 1;
+        }
+        if !cand.song_sig.is_empty() {
+            seen_song_signatures.insert(cand.song_sig.clone());
         }
         chosen_ids.insert(cand.track.id);
         exploit_picks.push(cand.clone());
@@ -1395,18 +2307,24 @@ pub fn rank_smart_radio_candidates(
             if explore_picks.len() >= explore_quota {
                 break;
             }
+            if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+                continue;
+            }
             if let Some(ak) = cand.artist_key {
                 if artist_counts.get(&ak).copied().unwrap_or(0) >= max_per_artist {
                     continue;
                 }
                 *artist_counts.entry(ak).or_insert(0) += 1;
             }
+            if !cand.song_sig.is_empty() {
+                seen_song_signatures.insert(cand.song_sig.clone());
+            }
             chosen_ids.insert(cand.track.id);
             explore_picks.push(cand.clone());
         }
     }
 
-    // Backfill any unfilled slots (e.g. if discovery pool was small or artist cap skipped items).
+    // Backfill any unfilled slots (never relaxing `seen_song_signatures` so duplicate songs/covers never enter!).
     for relax_artist_cap in [false, true] {
         if exploit_picks.len() + explore_picks.len() >= batch_cap {
             break;
@@ -1418,6 +2336,9 @@ pub fn rank_smart_radio_candidates(
             if chosen_ids.contains(&cand.track.id) {
                 continue;
             }
+            if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+                continue;
+            }
             if !relax_artist_cap {
                 if let Some(ak) = cand.artist_key {
                     if artist_counts.get(&ak).copied().unwrap_or(0) >= max_per_artist {
@@ -1425,6 +2346,9 @@ pub fn rank_smart_radio_candidates(
                     }
                     *artist_counts.entry(ak).or_insert(0) += 1;
                 }
+            }
+            if !cand.song_sig.is_empty() {
+                seen_song_signatures.insert(cand.song_sig.clone());
             }
             chosen_ids.insert(cand.track.id);
             exploit_picks.push(cand.clone());
@@ -1558,16 +2482,23 @@ fn repair_adjacent_artists(out: &mut [(Track, Option<u64>)], initial_prev: Optio
     }
 }
 
-/// Re-applies queue deduplication while preserving non-clashing artist spacing.
+/// Re-applies queue & canonical song-signature deduplication while preserving artist spacing.
 pub fn filter_fresh_preserving_spacing(
     ranked: Vec<Track>,
     existing_ids: &HashSet<u64>,
     prev_artist: Option<u64>,
 ) -> Vec<Track> {
-    let mut seen = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_sigs = HashSet::new();
     let mut pairs: Vec<(Track, Option<u64>)> = ranked
         .into_iter()
-        .filter(|t| !existing_ids.contains(&t.id) && seen.insert(t.id))
+        .filter(|t| {
+            if existing_ids.contains(&t.id) || !seen_ids.insert(t.id) {
+                return false;
+            }
+            let sig = canonical_song_signature(&t.title, &t.artist);
+            sig.is_empty() || seen_sigs.insert(sig)
+        })
         .map(|t| {
             let ak = effective_artist_key(&t);
             (t, ak)
@@ -1577,26 +2508,808 @@ pub fn filter_fresh_preserving_spacing(
     pairs.into_iter().map(|(t, _)| t).collect()
 }
 
+/// A single song recommendation parsed from YouTube Music InnerTube `/youtubei/v1/next` (`RDAMVM`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtmAutomixTrack {
+    pub video_id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: u64,
+}
+
+static YTM_SC_TRACK_CACHE: OnceLock<Mutex<LruCache<String, Track>>> = OnceLock::new();
+static YTM_SEED_LIST_CACHE: OnceLock<Mutex<LruCache<String, Vec<YtmAutomixTrack>>>> =
+    OnceLock::new();
+
+fn ytm_sc_track_cache() -> &'static Mutex<LruCache<String, Track>> {
+    YTM_SC_TRACK_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(YTM_RESOLVE_CACHE_CAP).expect("non-zero YTM_RESOLVE_CACHE_CAP"),
+        ))
+    })
+}
+
+fn ytm_seed_list_cache() -> &'static Mutex<LruCache<String, Vec<YtmAutomixTrack>>> {
+    YTM_SEED_LIST_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(YTM_SEED_LIST_CACHE_CAP).expect("non-zero YTM_SEED_LIST_CACHE_CAP"),
+        ))
+    })
+}
+
+pub(crate) fn ytm_resolve_cache_key(title: &str, artist: &str, allow_derivative: bool) -> String {
+    let sig = canonical_song_signature(title, artist);
+    let primary_artist = extract_artist_collaborators(artist)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let mode = if allow_derivative { 'd' } else { 'o' };
+    format!("{mode}:{sig}|{primary_artist}")
+}
+
+pub(crate) fn get_cached_automix_track(key: &str) -> Option<Track> {
+    ytm_sc_track_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+pub(crate) fn put_cached_automix_track(key: String, track: Track) {
+    ytm_sc_track_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(key, track);
+}
+
+fn is_valid_yt_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn extract_yt_text(node: Option<&serde_json::Value>) -> String {
+    let Some(v) = node else {
+        return String::new();
+    };
+    if let Some(simple) = v.get("simpleText").and_then(serde_json::Value::as_str) {
+        return simple.trim().nfc().collect();
+    }
+    if let Some(runs) = v.get("runs").and_then(serde_json::Value::as_array) {
+        let mut raw = String::new();
+        for run in runs {
+            if let Some(t) = run.get("text").and_then(serde_json::Value::as_str) {
+                raw.push_str(t);
+            }
+        }
+        return raw.trim().nfc().collect();
+    }
+    String::new()
+}
+
+fn parse_ytm_duration_parts(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut acc_secs = 0u64;
+    let mut parts = 0usize;
+    for part in trimmed.split(':') {
+        let val: u64 = part.trim().parse().ok()?;
+        acc_secs = acc_secs.checked_mul(60)?.checked_add(val)?;
+        parts += 1;
+    }
+    (parts >= 2).then_some(acc_secs.saturating_mul(1_000))
+}
+
+pub(crate) fn parse_ytm_duration_ms(raw: &str) -> u64 {
+    parse_ytm_duration_parts(raw).unwrap_or(0)
+}
+
+fn find_watch_video_id_in_runs(node: Option<&serde_json::Value>) -> Option<String> {
+    let runs = node?.get("runs")?.as_array()?;
+    for run in runs {
+        if let Some(vid) = run
+            .pointer("/navigationEndpoint/watchEndpoint/videoId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| is_valid_yt_video_id(id))
+        {
+            return Some(vid.to_string());
+        }
+    }
+    None
+}
+
+fn collect_video_ids_recursive(
+    node: &serde_json::Value,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 14 || out.len() >= 8 {
+        return;
+    }
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(vid) = map
+                .get("videoId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| is_valid_yt_video_id(id))
+            {
+                let owned = vid.to_string();
+                if !out.contains(&owned) {
+                    out.push(owned);
+                }
+            }
+            for child in map.values() {
+                collect_video_ids_recursive(child, depth + 1, out);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr.iter().take(16) {
+                collect_video_ids_recursive(child, depth + 1, out);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts the best seed `videoId` from a YouTube Music `/youtubei/v1/search` JSON response,
+/// preferring official non-cover Songs matching `anchor_sig`.
+pub fn parse_ytm_search_seed_video_id(
+    root: &serde_json::Value,
+    anchor_sig: &str,
+    allow_derivative: bool,
+) -> Option<String> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+
+    let mut section_lists: Vec<&Vec<serde_json::Value>> = Vec::new();
+    if let Some(tabs) = root
+        .pointer("/contents/tabbedSearchResultsRenderer/tabs")
+        .and_then(serde_json::Value::as_array)
+    {
+        for tab in tabs {
+            if let Some(arr) = tab
+                .pointer("/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+            {
+                section_lists.push(arr);
+            }
+        }
+    }
+    if let Some(arr) = root
+        .pointer("/contents/sectionListRenderer/contents")
+        .and_then(serde_json::Value::as_array)
+    {
+        section_lists.push(arr);
+    }
+
+    for sections in section_lists {
+        for sec in sections {
+            if let Some(card) = sec.get("musicCardShelfRenderer") {
+                let title = extract_yt_text(card.get("title"));
+                let vid = find_watch_video_id_in_runs(card.get("title"))
+                    .or_else(|| {
+                        card.pointer("/onTap/watchEndpoint/videoId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|id| is_valid_yt_video_id(id))
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        card.get("buttons")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|btns| {
+                                btns.iter().find_map(|b| {
+                                    b.pointer("/buttonRenderer/command/watchEndpoint/videoId")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|id| is_valid_yt_video_id(id))
+                                        .map(str::to_string)
+                                })
+                            })
+                    });
+                if let Some(v) = vid {
+                    candidates.push((v, title));
+                }
+            }
+            if let Some(items) = sec
+                .pointer("/musicShelfRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+            {
+                for item in items.iter().take(10) {
+                    let Some(r) = item.get("musicResponsiveListItemRenderer") else {
+                        continue;
+                    };
+                    let col0_text = r
+                        .get("flexColumns")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|cols| cols.first())
+                        .and_then(|c| {
+                            c.pointer("/musicResponsiveListItemFlexColumnRenderer/text")
+                        });
+                    let title = extract_yt_text(col0_text);
+                    let vid = r
+                        .pointer("/playlistItemData/videoId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| is_valid_yt_video_id(id))
+                        .map(str::to_string)
+                        .or_else(|| find_watch_video_id_in_runs(col0_text))
+                        .or_else(|| {
+                            r.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|id| is_valid_yt_video_id(id))
+                                .map(str::to_string)
+                        });
+                    if let Some(v) = vid {
+                        candidates.push((v, title));
+                    }
+                }
+            }
+        }
+    }
+
+    let anchor_folded = fold_ascii_alnum(anchor_sig);
+    if !anchor_folded.is_empty() {
+        for (vid, title) in &candidates {
+            if !allow_derivative && is_cover_or_derivative(title) {
+                continue;
+            }
+            let cand_sig = canonical_song_signature(title, "");
+            if cand_sig == anchor_sig || fold_ascii_alnum(&cand_sig) == anchor_folded {
+                return Some(vid.clone());
+            }
+        }
+    }
+    for (vid, title) in &candidates {
+        if allow_derivative || !is_cover_or_derivative(title) {
+            return Some(vid.clone());
+        }
+    }
+    if let Some((vid, _)) = candidates.first() {
+        return Some(vid.clone());
+    }
+
+    let mut fallback_ids = Vec::new();
+    collect_video_ids_recursive(root, 0, &mut fallback_ids);
+    fallback_ids.into_iter().next()
+}
+
+fn find_playlist_panel_contents(root: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    if let Some(tabs) = root
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(serde_json::Value::as_array)
+    {
+        for tab in tabs {
+            if let Some(arr) = tab
+                .pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+            {
+                return Some(arr);
+            }
+        }
+    }
+    root.pointer("/contents/singleColumnMusicWatchNextResultsRenderer/playlist/playlistPanelRenderer/contents")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            root.pointer("/continuationContents/playlistPanelContinuation/contents")
+                .and_then(serde_json::Value::as_array)
+        })
+        .or_else(|| {
+            root.pointer("/playlistPanelRenderer/contents")
+                .and_then(serde_json::Value::as_array)
+        })
+}
+
+fn extract_raw_ytm_panel_items(root: &serde_json::Value) -> Vec<YtmAutomixTrack> {
+    let Some(items) = find_playlist_panel_contents(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(36));
+    let mut seen_vids = HashSet::new();
+    for entry in items.iter().take(40) {
+        let renderer = entry.get("playlistPanelVideoRenderer").or_else(|| {
+            entry.pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer")
+        });
+        let Some(v) = renderer else {
+            continue;
+        };
+        let Some(vid) = v
+            .get("videoId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| is_valid_yt_video_id(id))
+        else {
+            continue;
+        };
+        if !seen_vids.insert(vid.to_string()) {
+            continue;
+        }
+        let title = extract_yt_text(v.get("title"));
+        if title.is_empty() {
+            continue;
+        }
+        let mut artist = extract_yt_text(v.get("shortBylineText"));
+        if artist.is_empty() {
+            let long_by = extract_yt_text(v.get("longBylineText"));
+            artist = long_by
+                .split(" • ")
+                .next()
+                .unwrap_or("")
+                .split(" · ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+        let duration_ms = parse_ytm_duration_ms(&extract_yt_text(v.get("lengthText")));
+        out.push(YtmAutomixTrack {
+            video_id: vid.to_string(),
+            title,
+            artist,
+            duration_ms,
+        });
+    }
+    out
+}
+
+fn filter_diverse_ytm_automix(
+    items: &[YtmAutomixTrack],
+    excluded_sigs: &HashSet<String>,
+    anchor_artist: &str,
+    allow_derivative: bool,
+    limit: usize,
+) -> Vec<YtmAutomixTrack> {
+    if limit == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    let anchor_parts = extract_artist_collaborators(anchor_artist);
+    let mut seen_sigs: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut seen_artists: HashSet<String> = HashSet::with_capacity(items.len());
+    let mut diverse: Vec<YtmAutomixTrack> = Vec::with_capacity(limit);
+    let mut overflow: Vec<YtmAutomixTrack> = Vec::new();
+
+    for item in items {
+        if item.duration_ms > 0 && !(45_000..=900_000).contains(&item.duration_ms) {
+            continue;
+        }
+        if !allow_derivative && is_cover_or_derivative(&item.title) {
+            continue;
+        }
+        let sig = canonical_song_signature(&item.title, &item.artist);
+        if sig.is_empty() || excluded_sigs.contains(&sig) || !seen_sigs.insert(sig) {
+            continue;
+        }
+        let is_anchor_artist = segment_matches_artist(&item.artist, &anchor_parts);
+        let primary_art = extract_artist_collaborators(&item.artist)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let fresh_artist = primary_art.is_empty() || seen_artists.insert(primary_art);
+        if !is_anchor_artist && fresh_artist {
+            diverse.push(item.clone());
+            if diverse.len() >= limit {
+                return diverse;
+            }
+        } else {
+            overflow.push(item.clone());
+        }
+    }
+
+    for extra in overflow {
+        if diverse.len() >= limit {
+            break;
+        }
+        diverse.push(extra);
+    }
+    diverse
+}
+
+/// Parses up to `limit` diverse, non-cover Automix recommendations from YouTube Music `/youtubei/v1/next`,
+/// filtering out any song whose `canonical_song_signature` matches `excluded_sigs` (anchor/queue/history).
+pub fn parse_ytm_automix_tracks(
+    root: &serde_json::Value,
+    excluded_sigs: &HashSet<String>,
+    anchor_artist: &str,
+    allow_derivative: bool,
+    limit: usize,
+) -> Vec<YtmAutomixTrack> {
+    let raw = extract_raw_ytm_panel_items(root);
+    filter_diverse_ytm_automix(&raw, excluded_sigs, anchor_artist, allow_derivative, limit)
+}
+
+fn word_token_jaccard(a: &str, b: &str) -> f32 {
+    let wa: Vec<&str> = a.split_whitespace().collect();
+    let wb: Vec<&str> = b.split_whitespace().collect();
+    if wa.len() < 2 || wb.len() < 2 {
+        return 0.0;
+    }
+    let mut inter = 0usize;
+    let mut union_cnt = wa.len();
+    for w in &wb {
+        if wa.contains(w) {
+            inter += 1;
+        } else {
+            union_cnt += 1;
+        }
+    }
+    if union_cnt == 0 {
+        0.0
+    } else {
+        (inter as f32) / (union_cnt as f32)
+    }
+}
+
+/// Selects the highest-confidence full-length, non-Go+, non-cover SoundCloud `Track` matching a
+/// YouTube Music Automix song recommendation.
+pub fn pick_best_soundcloud_match(
+    candidates: &[Track],
+    target: &YtmAutomixTrack,
+    allow_derivative: bool,
+) -> Option<Track> {
+    let target_sig = canonical_song_signature(&target.title, &target.artist);
+    let target_folded = fold_ascii_alnum(&target_sig);
+    if target_folded.is_empty() {
+        return None;
+    }
+    let target_artists = extract_artist_collaborators(&target.artist);
+    let mut best: Option<(f32, Track)> = None;
+
+    for (idx, t) in candidates.iter().enumerate() {
+        if t.id == 0 || t.is_go_plus {
+            continue;
+        }
+        if t.duration_ms < 55_000 || (target.duration_ms <= 500_000 && t.duration_ms > 660_000) {
+            continue;
+        }
+        if target.duration_ms >= 55_000 && t.duration_ms.abs_diff(target.duration_ms) > 75_000 {
+            continue;
+        }
+        if !allow_derivative && is_cover_or_derivative(&t.title) {
+            continue;
+        }
+
+        let cand_sig = canonical_song_signature(&t.title, &t.artist);
+        let cand_folded = fold_ascii_alnum(&cand_sig);
+        let title_score = if !cand_sig.is_empty() && cand_sig == target_sig {
+            4.5
+        } else if !cand_folded.is_empty() && cand_folded == target_folded {
+            3.8
+        } else {
+            let jac = word_token_jaccard(&cand_folded, &target_folded);
+            if jac >= 0.80 {
+                2.4
+            } else {
+                continue;
+            }
+        };
+
+        let art_match = segment_matches_artist(&t.artist, &target_artists)
+            || segment_matches_artist(&t.title, &target_artists);
+        let dur_diff = (target.duration_ms >= 55_000)
+            .then(|| t.duration_ms.abs_diff(target.duration_ms));
+
+        if !art_match && !dur_diff.is_some_and(|d| d <= 22_000) {
+            continue;
+        }
+
+        let art_bonus = if art_match { 3.5 } else { 0.0 };
+        let dur_bonus = match dur_diff {
+            Some(d) if d <= 6_000 => 2.5,
+            Some(d) if d <= 18_000 => 1.6,
+            Some(d) if d <= 40_000 => 0.6,
+            _ => 0.0,
+        };
+        let rank_bonus = 0.8 / (1.0 + (idx as f32) * 0.2);
+        let score = title_score + art_bonus + dur_bonus + rank_bonus;
+
+        if best.as_ref().is_none_or(|(best_sc, _)| score > *best_sc) {
+            best = Some((score, t.clone()));
+        }
+    }
+
+    best.map(|(_, tr)| tr)
+}
+
+fn build_ytm_anchor_query(title: &str, artist: &str) -> String {
+    let clean_title = strip_alphabetic_hashtags(&strip_raw_brackets_simple(title));
+    let title_trimmed = clean_title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_artist = strip_raw_brackets_simple(artist);
+    let artist_trimmed = clean_artist
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if artist_trimmed.is_empty()
+        || artist_trimmed.eq_ignore_ascii_case("unknown artist")
+        || segment_matches_artist(&title_trimmed, &extract_artist_collaborators(&artist_trimmed))
+    {
+        title_trimmed
+    } else if title_trimmed.is_empty() {
+        artist_trimmed
+    } else {
+        format!("{title_trimmed} {artist_trimmed}")
+    }
+}
+
+fn build_sc_resolve_query(item: &YtmAutomixTrack) -> String {
+    let clean_title = strip_inline_feat_and_prod(&strip_raw_brackets_simple(&item.title));
+    let title_part = if clean_title.trim().is_empty() {
+        item.title.trim().to_string()
+    } else {
+        clean_title
+    };
+    let primary_artist = item
+        .artist
+        .split(['&', ',', ';', '/'])
+        .next()
+        .unwrap_or("")
+        .split(" và ")
+        .next()
+        .unwrap_or("")
+        .trim();
+    if primary_artist.is_empty() {
+        title_part
+    } else {
+        format!("{title_part} {primary_artist}")
+    }
+}
+
 impl SoundCloudClient {
-    /// Concurrent multi-seed `/tracks/{seed_id}/related` fan-out + Spotify-style hybrid re-ranker.
+    async fn post_ytm_innertube(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let resp = self
+            .http
+            .post(url)
+            .header(ORIGIN, YTM_ORIGIN)
+            .header(REFERER, YTM_REFERER)
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("YTM network error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("YTM HTTP {}", resp.status()));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("YTM JSON error: {e}"))
+    }
+
+    async fn fetch_ytm_automix_raw(
+        &self,
+        anchor_title: &str,
+        anchor_artist: &str,
+        anchor_sig: &str,
+        allow_derivative: bool,
+    ) -> Option<Vec<YtmAutomixTrack>> {
+        let seed_cache_key = format!(
+            "{}:{}|{}",
+            if allow_derivative { 'd' } else { 'o' },
+            anchor_sig,
+            extract_artist_collaborators(anchor_artist)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        );
+        if let Some(cached) = ytm_seed_list_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&seed_cache_key)
+            .cloned()
+        {
+            return Some(cached);
+        }
+
+        let query = build_ytm_anchor_query(anchor_title, anchor_artist);
+        if query.is_empty() {
+            return None;
+        }
+
+        let ctx = serde_json::json!({
+            "client": {
+                "clientName": YTM_CLIENT_NAME,
+                "clientVersion": YTM_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "VN"
+            }
+        });
+        let search_body = serde_json::json!({
+            "context": ctx.clone(),
+            "query": query,
+        });
+
+        let timeout_budget = Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS);
+        let raw_items = tokio::time::timeout(timeout_budget, async {
+            let search_json = self.post_ytm_innertube(YTM_SEARCH_URL, &search_body).await?;
+            let video_id =
+                parse_ytm_search_seed_video_id(&search_json, anchor_sig, allow_derivative)
+                    .ok_or_else(|| "No YTM seed videoId".to_string())?;
+            let next_body = serde_json::json!({
+                "context": ctx,
+                "videoId": video_id,
+                "playlistId": format!("RDAMVM{video_id}"),
+                "isAudioOnly": true,
+            });
+            let next_json = self.post_ytm_innertube(YTM_NEXT_URL, &next_body).await?;
+            Ok::<Vec<YtmAutomixTrack>, String>(extract_raw_ytm_panel_items(&next_json))
+        })
+        .await
+        .ok()?
+        .ok()?;
+
+        if !raw_items.is_empty() {
+            ytm_seed_list_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(seed_cache_key, raw_items.clone());
+        }
+        Some(raw_items)
+    }
+
+    async fn resolve_ytm_item_on_soundcloud(
+        &self,
+        item: &YtmAutomixTrack,
+        allow_derivative: bool,
+    ) -> Option<Track> {
+        let cache_key = ytm_resolve_cache_key(&item.title, &item.artist, allow_derivative);
+        if let Some(hit) = get_cached_automix_track(&cache_key) {
+            return Some(hit);
+        }
+        let query = build_sc_resolve_query(item);
+        if query.is_empty() {
+            return None;
+        }
+        let (results, _) = tokio::time::timeout(
+            Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS),
+            self.search_tracks(&query, 10, 0),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let matched = pick_best_soundcloud_match(&results, item, allow_derivative)?;
+        put_cached_automix_track(cache_key, matched.clone());
+        Some(matched)
+    }
+
+    async fn fetch_ytm_automix_soundcloud_tracks(&self, req: &SmartRadioRequest) -> Vec<Track> {
+        let Some(anchor) = req.seeds.first().filter(|s| !s.title.trim().is_empty()) else {
+            return Vec::new();
+        };
+        let anchor_sig = canonical_song_signature(&anchor.title, &anchor.artist);
+        let allow_derivative = req.primary_seed_is_derivative || is_cover_or_derivative(&anchor.title);
+
+        let mut excluded_sigs = req.excluded_song_signatures.clone();
+        if !anchor_sig.is_empty() {
+            excluded_sigs.insert(anchor_sig.clone());
+        }
+        for s in &req.seeds {
+            if !s.title.is_empty() {
+                let sig = canonical_song_signature(&s.title, &s.artist);
+                if !sig.is_empty() {
+                    excluded_sigs.insert(sig);
+                }
+            }
+        }
+
+        let Some(raw_items) = self
+            .fetch_ytm_automix_raw(&anchor.title, &anchor.artist, &anchor_sig, allow_derivative)
+            .await
+        else {
+            return Vec::new();
+        };
+
+        let candidates = filter_diverse_ytm_automix(
+            &raw_items,
+            &excluded_sigs,
+            &anchor.artist,
+            allow_derivative,
+            YTM_AUTOMIX_PARSE_LIMIT,
+        );
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let seed_ids: HashSet<u64> = req.seeds.iter().map(|s| s.track_id).collect();
+        let mut resolved: Vec<Track> = Vec::with_capacity(YTM_AUTOMIX_RESOLVE_LIMIT);
+        let mut uncached: Vec<YtmAutomixTrack> = Vec::new();
+
+        // Fast synchronous check against the 256-entry LruCache (`0` network lookups on cache hit!).
+        for item in candidates {
+            let key = ytm_resolve_cache_key(&item.title, &item.artist, allow_derivative);
+            if let Some(hit) = get_cached_automix_track(&key) {
+                if !req.existing_queue_ids.contains(&hit.id)
+                    && !seed_ids.contains(&hit.id)
+                    && !resolved.iter().any(|r| r.id == hit.id)
+                {
+                    resolved.push(hit);
+                    if resolved.len() >= YTM_AUTOMIX_RESOLVE_LIMIT {
+                        return resolved;
+                    }
+                }
+            } else {
+                uncached.push(item);
+            }
+        }
+
+        let needed = YTM_AUTOMIX_RESOLVE_LIMIT.saturating_sub(resolved.len());
+        if needed == 0 || uncached.is_empty() {
+            return resolved;
+        }
+
+        // Bounded 4-way concurrent SoundCloud resolution for up to ~8 distinct official songs.
+        let sem = Arc::new(tokio::sync::Semaphore::new(YTM_RESOLVE_CONCURRENCY));
+        let to_resolve: Vec<YtmAutomixTrack> = uncached.into_iter().take(needed).collect();
+        let futs = to_resolve.iter().map(|item| {
+            let sem = sem.clone();
+            async move {
+                let _permit = sem.acquire().await.ok()?;
+                self.resolve_ytm_item_on_soundcloud(item, allow_derivative)
+                    .await
+            }
+        });
+
+        for tr in join_all(futs).await.into_iter().flatten() {
+            if !req.existing_queue_ids.contains(&tr.id)
+                && !seed_ids.contains(&tr.id)
+                && !resolved.iter().any(|r| r.id == tr.id)
+            {
+                resolved.push(tr);
+                if resolved.len() >= YTM_AUTOMIX_RESOLVE_LIMIT {
+                    break;
+                }
+            }
+        }
+
+        resolved
+    }
+
+    /// Concurrent multi-seed SoundCloud `/tracks/{seed_id}/related` fan-out + parallel YouTube
+    /// Music Automix (`RDAMVM`) official track resolution + Spotify-style anti-cover re-ranker.
     ///
-    /// Gracefully succeeds even if a subset of seeds fail, and falls back to single-seed `/related`
-    /// when only 1 seed is available.
+    /// Gracefully succeeds even if `music.youtube.com` fails/times out or a subset of SoundCloud
+    /// seeds fail.
     pub async fn fetch_smart_radio_tracks(&self, req: &SmartRadioRequest) -> Result<Vec<Track>, String> {
         if req.seeds.is_empty() {
             return Err("No seed tracks available for Smart Radio".to_string());
         }
         let seeds: Vec<RadioSeed> = req.seeds.iter().take(MAX_RADIO_SEEDS).cloned().collect();
-        let futs = seeds.iter().map(|s| async move {
+        let sc_futs = seeds.iter().map(|s| async move {
             let res = self
                 .fetch_related_tracks(s.track_id, PER_SEED_FETCH_LIMIT)
                 .await;
             (s.clone(), res)
         });
 
-        let outcomes = join_all(futs).await;
-        let mut ok_batches: Vec<(RadioSeed, Vec<Track>)> = Vec::with_capacity(outcomes.len());
+        let (outcomes, automix_tracks) = tokio::join!(
+            join_all(sc_futs),
+            self.fetch_ytm_automix_soundcloud_tracks(req),
+        );
+
+        let mut ok_batches: Vec<(RadioSeed, Vec<Track>)> =
+            Vec::with_capacity(outcomes.len() + usize::from(!automix_tracks.is_empty()));
         let mut last_err: Option<String> = None;
+
+        if !automix_tracks.is_empty() {
+            let anchor = &seeds[0];
+            ok_batches.push((
+                RadioSeed {
+                    track_id: anchor.track_id,
+                    artist_key: anchor.artist_key,
+                    weight: 1.15,
+                    kind: SeedKind::AutomixCurator,
+                    title: anchor.title.clone(),
+                    artist: anchor.artist.clone(),
+                },
+                automix_tracks,
+            ));
+        }
 
         for (seed, res) in outcomes {
             match res {
@@ -1764,18 +3477,24 @@ mod tests {
             artist_key: Some(10),
             weight: 1.0,
             kind: SeedKind::PrimaryAnchor,
+            title: "Seed One".to_string(),
+            artist: "Artist 10".to_string(),
         };
         let s2 = RadioSeed {
             track_id: 2,
             artist_key: Some(20),
             weight: 0.75,
             kind: SeedKind::RecentSession,
+            title: "Seed Two".to_string(),
+            artist: "Artist 20".to_string(),
         };
         let s3 = RadioSeed {
             track_id: 3,
             artist_key: Some(30),
             weight: 0.60,
             kind: SeedKind::AffinityFavorite,
+            title: "Seed Three".to_string(),
+            artist: "Artist 30".to_string(),
         };
 
         // Track 500 appears in ALL 3 seeds (co-occurrence!).
@@ -1810,6 +3529,8 @@ mod tests {
             taste,
             existing_queue_ids: [504u64].into_iter().collect(),
             recent_played_ids: HashSet::new(),
+            excluded_song_signatures: HashSet::new(),
+            primary_seed_is_derivative: false,
             median_duration_ms: Some(192_000), // ~3m12s session
             last_artist_key: Some(10),
             batch_size: 10,
@@ -1844,24 +3565,46 @@ mod tests {
             artist_key: Some(10), // Seed #1 is by artist 10!
             weight: 1.0,
             kind: SeedKind::PrimaryAnchor,
+            title: "Anchor Song".to_string(),
+            artist: "Artist 10".to_string(),
         };
         let s2 = RadioSeed {
             track_id: 2,
             artist_key: Some(11),
             weight: 0.75,
             kind: SeedKind::RecentSession,
+            title: "Recent Song".to_string(),
+            artist: "Artist 11".to_string(),
         };
 
         let mut b1 = Vec::new();
         let mut b2 = Vec::new();
-        // Add multiple tracks per familiar artist (including artist 10!)
+        // Add multiple distinct tracks per familiar artist (including artist 10!)
         for aid in 10..=18u64 {
-            b1.push(mk_track(1000 + aid * 2, aid, 190_000, false, "Familiar A"));
-            b1.push(mk_track(1001 + aid * 2, aid, 195_000, false, "Familiar B"));
+            b1.push(mk_track(
+                1000 + aid * 2,
+                aid,
+                190_000,
+                false,
+                &format!("Familiar Melody {aid} Alpha"),
+            ));
+            b1.push(mk_track(
+                1001 + aid * 2,
+                aid,
+                195_000,
+                false,
+                &format!("Familiar Melody {aid} Beta"),
+            ));
         }
         // Add unheard discovery artists 200..=205 (`play_count == 0`) co-occurring in both seeds!
         for did in 200..=205u64 {
-            let disc = mk_track(5000 + did, did, 192_000, false, "Fresh Discovery");
+            let disc = mk_track(
+                5000 + did,
+                did,
+                192_000,
+                false,
+                &format!("Fresh Discovery Horizon {did}"),
+            );
             b1.push(disc.clone());
             b2.push(disc);
         }
@@ -1871,6 +3614,8 @@ mod tests {
             taste: taste.clone(),
             existing_queue_ids: HashSet::new(),
             recent_played_ids: HashSet::new(),
+            excluded_song_signatures: HashSet::new(),
+            primary_seed_is_derivative: false,
             median_duration_ms: Some(192_000),
             last_artist_key: Some(10),
             batch_size: 18,
@@ -1954,5 +3699,442 @@ mod tests {
         assert!(bg_loaded.track_score(777_777, now + 1_000) > 3.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_named_track(
+        id: u64,
+        artist_id: u64,
+        artist_name: &str,
+        duration_ms: u64,
+        go_plus: bool,
+        title: &str,
+    ) -> Track {
+        let mut t = mk_track(id, artist_id, duration_ms, go_plus, title);
+        t.artist = artist_name.to_string();
+        t
+    }
+
+    #[test]
+    fn canonical_song_signature_collapses_covers_karaoke_lofi_mv_and_nfc_variants() {
+        let expected = "tình yêu màu nắng";
+
+        let variants = [
+            (
+                "Đoàn Thúy Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)",
+                "Đoàn Thúy Trang",
+            ),
+            (
+                "Đoàn Thuý Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)",
+                "VPop Repost Channel",
+            ),
+            ("Tình yêu màu nắng (Cover by X)", "Singer X"),
+            (
+                "Tình yêu màu nắng (Acoustic Cover by Hương Ly)",
+                "Hương Ly",
+            ),
+            ("Tình Yêu Màu Nắng [Karaoke Beat]", "Karaoke Việt"),
+            ("Tình yêu màu nắng - Lofi Ver", "Chill Lofi"),
+            ("TÌNH YÊU MÀU NẮNG | Lofi Ver", "Lofi Station"),
+            (
+                "Tình Yêu Màu Nắng - Đoàn Thúy Trang x BigDaddy (Official Audio)",
+                "Doan Thuy Trang",
+            ),
+            (
+                "Ti\u{0300}nh ye\u{0302}u ma\u{0300}u na\u{0306}\u{0301}ng (Slowed + Reverb) #vpop #chill",
+                "Night Vibes",
+            ),
+            ("MV Tình Yêu Màu Nắng - Nhạc Sống", "Organ Hà Tây"),
+        ];
+
+        for (title, artist) in variants {
+            assert_eq!(
+                canonical_song_signature(title, artist),
+                expected,
+                "failed to collapse ({title:?}, {artist:?})"
+            );
+        }
+
+        // Preserve legitimate titles containing words like "Beat" or "Live"
+        assert_eq!(
+            canonical_song_signature("Michael Jackson - Beat It (Official Video)", "Michael Jackson"),
+            "beat it"
+        );
+        assert_eq!(
+            canonical_song_signature("T.I. - Live Your Life ft. Rihanna", "T.I."),
+            "live your life"
+        );
+
+        // Cover / derivative detector distinguishes official tracks from covers/karaoke/beats/lofi
+        assert!(!is_cover_or_derivative(
+            "Đoàn Thúy Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)"
+        ));
+        assert!(!is_cover_or_derivative("Michael Jackson - Beat It"));
+        assert!(is_cover_or_derivative("Tình yêu màu nắng (Cover by X)"));
+        assert!(is_cover_or_derivative("Tình Yêu Màu Nắng [Karaoke Beat]"));
+        assert!(is_cover_or_derivative("Tình yêu màu nắng - Nhạc Sống"));
+        assert!(is_cover_or_derivative("Tình yêu màu nắng (Ringtone)"));
+        assert!(is_cover_or_derivative("Tình yêu màu nắng (Parody)"));
+        assert!(is_cover_or_derivative("Tình yêu màu nắng - Lofi Ver"));
+    }
+
+    #[test]
+    fn multi_uploader_covers_are_eliminated_and_diverse_official_artists_win() {
+        let now = 1_700_000_000u64;
+        let taste = TasteProfile::default();
+
+        let anchor = mk_named_track(
+            1,
+            10,
+            "Đoàn Thúy Trang",
+            309_000,
+            false,
+            "Đoàn Thúy Trang - Tình Yêu Màu Nắng ft. BigDaddy (Official MV)",
+        );
+        let queued_song = mk_named_track(
+            2,
+            20,
+            "Bích Phương",
+            223_000,
+            false,
+            "Bích Phương - Bùa Yêu (Official M/V)",
+        );
+        let mut history = History::default();
+        history.record(
+            mk_named_track(
+                3,
+                30,
+                "Hoàng Thùy Linh",
+                210_000,
+                false,
+                "See Tình - Hoàng Thùy Linh",
+            ),
+            now - 600,
+        );
+
+        let req = SmartRadioRequest::from_app_state(
+            Some(&anchor),
+            std::slice::from_ref(&queued_song),
+            &history,
+            &[],
+            &[],
+            &taste,
+            now,
+        );
+
+        // 10 covers/remixes/karaoke uploads of "Tình yêu màu nắng" by 10 distinct uploaders & track_ids!
+        let cover_titles = [
+            "Tình yêu màu nắng (Cover by Singer 1)",
+            "Tình Yêu Màu Nắng - Acoustic Cover",
+            "Tình yêu màu nắng (VinaHouse Remix)",
+            "Tình Yêu Màu Nắng [Karaoke Beat]",
+            "Tình yêu màu nắng - Lofi Ver",
+            "TÌNH YÊU MÀU NẮNG | Slowed + Reverb",
+            "Tình yêu màu nắng (Nhạc Sống Hà Tây)",
+            "Tình yêu màu nắng - Sped Up Nightcore",
+            "Singer 9 - Tình Yêu Màu Nắng (Live Acoustic)",
+            "Tình yêu màu nắng (8D Audio Bootleg)",
+        ];
+        let mut sc_related = Vec::new();
+        for (i, ctitle) in cover_titles.iter().enumerate() {
+            let cid = 100 + (i as u64);
+            sc_related.push(mk_named_track(
+                cid,
+                1000 + (i as u64),
+                &format!("Cover Uploader {i}"),
+                290_000,
+                false,
+                ctitle,
+            ));
+        }
+        // Cover of a queued song ("Bùa Yêu") and cover of a recent history song ("See Tình") -> must ALSO be blocked!
+        sc_related.push(mk_named_track(
+            150,
+            1500,
+            "Another Singer",
+            220_000,
+            false,
+            "Bùa Yêu (Acoustic Cover)",
+        ));
+        sc_related.push(mk_named_track(
+            151,
+            1501,
+            "DJ TikTok",
+            205_000,
+            false,
+            "See Tình (Speed Up Remix)",
+        ));
+
+        // Two uploads of the SAME third song ("Nắng Ấm Xa Dần"): a cover at rank #0 in SC related
+        // vs the official Sơn Tùng M-TP song! Official must beat cover (-4.5 penalty), and NEVER admit both!
+        sc_related.push(mk_named_track(
+            201,
+            2001,
+            "Random Singer",
+            192_000,
+            false,
+            "Nắng Ấm Xa Dần (Cover by Random)",
+        ));
+        sc_related.push(mk_named_track(
+            202,
+            2002,
+            "Sơn Tùng M-TP",
+            192_000,
+            false,
+            "Sơn Tùng M-TP - Nắng Ấm Xa Dần",
+        ));
+
+        let automix_seed = RadioSeed {
+            track_id: anchor.id,
+            artist_key: effective_artist_key(&anchor),
+            weight: 1.15,
+            kind: SeedKind::AutomixCurator,
+            title: anchor.title.clone(),
+            artist: anchor.artist.clone(),
+        };
+        let automix_official = vec![
+            mk_named_track(301, 3001, "Rhymastic", 240_000, false, "Yêu 5 - Rhymastic"),
+            mk_named_track(302, 3002, "MIN", 234_000, false, "MIN - Có Em Chờ (Official MV)"),
+            mk_named_track(
+                303,
+                3003,
+                "Phương Ly",
+                258_000,
+                false,
+                "Anh Là Ai - Phương Ly",
+            ),
+            mk_named_track(
+                304,
+                3004,
+                "JustaTee",
+                262_000,
+                false,
+                "Đã Lỡ Yêu Em Nhiều - JustaTee",
+            ),
+            mk_named_track(
+                305,
+                3005,
+                "Da LAB",
+                283_000,
+                false,
+                "Gác Lại Âu Lo - Da LAB ft. Miu Lê",
+            ),
+        ];
+
+        let batches = vec![
+            (automix_seed, automix_official),
+            (req.seeds[0].clone(), sc_related),
+        ];
+
+        let ranked = rank_smart_radio_candidates(&batches, &req);
+        let ids: Vec<u64> = ranked.iter().map(|t| t.id).collect();
+
+        // ZERO covers of "Tình yêu màu nắng", "Bùa Yêu" (queued), or "See Tình" (history) admitted!
+        for forbidden in (100..=109).chain([150, 151]) {
+            assert!(
+                !ids.contains(&forbidden),
+                "cover/duplicate track {forbidden} must never be admitted: {ids:?}"
+            );
+        }
+        // Official "Nắng Ấm Xa Dần" (202) wins over cover (201), and duplicate cover (201) is blocked!
+        assert!(ids.contains(&202), "official song 202 must be admitted");
+        assert!(
+            !ids.contains(&201),
+            "cover 201 of already-selected song 202 must never appear in the same batch"
+        );
+        // Diverse official V-Pop tracks all present
+        for expected_id in [301, 302, 303, 304, 305] {
+            assert!(ids.contains(&expected_id), "missing official track {expected_id}");
+        }
+        assert_eq!(ranked.len(), 6);
+    }
+
+    #[test]
+    fn innertube_automix_playlist_panel_parser_and_soundcloud_resolver_work() {
+        let search_json = serde_json::json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "COVER_VID11" },
+                                                            "flexColumns": [{
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": { "runs": [{ "text": "Tình Yêu Màu Nắng (Acoustic Cover)" }] }
+                                                                }
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "0pXU75B6R-g" },
+                                                            "flexColumns": [{
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": { "runs": [{ "text": "Tình Yêu Màu Nắng" }] }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let seed_vid = parse_ytm_search_seed_video_id(&search_json, "tình yêu màu nắng", false);
+        assert_eq!(seed_vid.as_deref(), Some("0pXU75B6R-g"));
+
+        let next_json = serde_json::json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "0pXU75B6R-g",
+                                                                "title": { "runs": [{ "text": "Tình Yêu Màu Nắng" }] },
+                                                                "shortBylineText": { "runs": [{ "text": "Đoàn Thuý Trang & BigDaddy" }] },
+                                                                "lengthText": { "runs": [{ "text": "5:09" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "COV12345678",
+                                                                "title": { "runs": [{ "text": "Nắng Ấm Xa Dần (Cover)" }] },
+                                                                "shortBylineText": { "runs": [{ "text": "Cover Channel" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:15" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "HrlpCgMgRVo",
+                                                                "title": { "runs": [{ "text": "Nắng Ấm Xa Dần" }] },
+                                                                "shortBylineText": { "runs": [{ "text": "Sơn Tùng M-TP" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:12" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoWrapperRenderer": {
+                                                                "primaryRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "QFQdIvKSQ2Q",
+                                                                        "title": { "runs": [{ "text": "Yêu 5" }] },
+                                                                        "shortBylineText": { "runs": [{ "text": "Rhymastic" }] },
+                                                                        "lengthText": { "runs": [{ "text": "4:00" }] }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "9mxTxTRHNMU",
+                                                                "title": { "runs": [{ "text": "Da Lo Yeu Em Nhieu" }] },
+                                                                "longBylineText": {
+                                                                    "runs": [
+                                                                        { "text": "JustaTee" },
+                                                                        { "text": " • " },
+                                                                        { "text": "2017" }
+                                                                    ]
+                                                                },
+                                                                "lengthText": { "runs": [{ "text": "4:22" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let excluded: HashSet<String> = ["tình yêu màu nắng".to_string()].into_iter().collect();
+        let recs = parse_ytm_automix_tracks(
+            &next_json,
+            &excluded,
+            "Đoàn Thúy Trang",
+            false,
+            YTM_AUTOMIX_PARSE_LIMIT,
+        );
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].video_id, "HrlpCgMgRVo");
+        assert_eq!(recs[0].title, "Nắng Ấm Xa Dần");
+        assert_eq!(recs[0].artist, "Sơn Tùng M-TP");
+        assert_eq!(recs[0].duration_ms, 192_000);
+        assert_eq!(recs[1].video_id, "QFQdIvKSQ2Q");
+        assert_eq!(recs[1].title, "Yêu 5");
+        assert_eq!(recs[2].artist, "JustaTee");
+        assert_eq!(recs[2].duration_ms, 262_000);
+
+        // Verify SoundCloud matcher resolves unaccented YTM "Da Lo Yeu Em Nhieu" -> official accented
+        // "JustaTee - Đã Lỡ Yêu Em Nhiều" while rejecting Go+ stubs, covers, and 1-hour mixes!
+        let sc_candidates = vec![
+            mk_named_track(
+                901,
+                91,
+                "JustaTee",
+                30_000,
+                true,
+                "Đã Lỡ Yêu Em Nhiều",
+            ),
+            mk_named_track(
+                902,
+                92,
+                "Cover Singer",
+                260_000,
+                false,
+                "Đã Lỡ Yêu Em Nhiều (Acoustic Cover)",
+            ),
+            mk_named_track(
+                903,
+                93,
+                "DJ Nonstop",
+                3_600_000,
+                false,
+                "Đã Lỡ Yêu Em Nhiều",
+            ),
+            mk_named_track(
+                904,
+                94,
+                "JustaTee Official",
+                263_000,
+                false,
+                "JustaTee - Đã Lỡ Yêu Em Nhiều (Official MV)",
+            ),
+        ];
+        let matched = pick_best_soundcloud_match(&sc_candidates, &recs[2], false)
+            .expect("official SoundCloud track must match");
+        assert_eq!(matched.id, 904);
+
+        // Verify 256-entry LruCache roundtrip
+        let cache_key = ytm_resolve_cache_key(&recs[2].title, &recs[2].artist, false);
+        put_cached_automix_track(cache_key.clone(), matched.clone());
+        assert_eq!(
+            get_cached_automix_track(&cache_key).map(|t| t.id),
+            Some(904)
+        );
     }
 }
