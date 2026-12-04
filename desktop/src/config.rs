@@ -434,6 +434,22 @@ impl AppConfig {
         }
         Ok(())
     }
+
+    /// Enqueues an off-thread coalesced `config.json` save on `motly-persist`.
+    /// Clones `self` cheaply on the UI thread while Windows DPAPI `CryptProtectData`,
+    /// pretty JSON serialization, and atomic `.tmp` + rename run on the background worker.
+    #[allow(dead_code)]
+    pub fn save_to_background(&self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let mut persisted = self.clone();
+        crate::library::enqueue_write_deferred(path, move || {
+            protect_optional_secret(&mut persisted.oauth_token).ok()?;
+            protect_optional_secret(&mut persisted.oauth_session_id).ok()?;
+            serde_json::to_vec_pretty(&persisted).ok()
+        });
+    }
 }
 
 #[cfg(test)]
@@ -677,5 +693,30 @@ mod tests {
         let disabled: AppConfig =
             serde_json::from_str(r#"{"smart_radio":false}"#).expect("disabled");
         assert!(!disabled.smart_radio);
+    }
+
+    #[test]
+    fn save_to_background_coalesces_and_protects_secrets_off_thread() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("motly_cfg_bg_{}_{}", std::process::id(), seq));
+        let path = dir.join("config.json");
+
+        for step in 1..=5 {
+            let cfg = AppConfig {
+                oauth_token: Some("2-bg-token-secret".to_string()),
+                oauth_session_id: Some("sid_bg_secret".to_string()),
+                volume: (step as f32) * 0.15,
+                ..AppConfig::default()
+            };
+            cfg.save_to_background(path.clone());
+        }
+        crate::library::flush_pending_writes();
+
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.oauth_token.as_deref(), Some("2-bg-token-secret"));
+        assert_eq!(loaded.oauth_session_id.as_deref(), Some("sid_bg_secret"));
+        assert!((loaded.volume - 0.75).abs() < 1e-5);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

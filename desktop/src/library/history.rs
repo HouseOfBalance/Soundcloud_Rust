@@ -69,12 +69,16 @@ impl History {
     }
 
     /// Keeps the liked flag of remembered tracks in sync with like toggles elsewhere.
-    pub fn apply_like(&mut self, track_id: u64, liked: bool) {
+    /// Returns `true` only when at least one remembered entry actually changed its `liked` flag.
+    pub fn apply_like(&mut self, track_id: u64, liked: bool) -> bool {
+        let mut changed = false;
         for e in &mut self.entries {
-            if e.track.id == track_id {
+            if e.track.id == track_id && e.track.liked != liked {
                 e.track.liked = liked;
+                changed = true;
             }
         }
+        changed
     }
 
     pub fn to_json(&self) -> Result<Vec<u8>, String> {
@@ -149,7 +153,19 @@ mod tests {
         let mut h = History::default();
         h.record(&test_track(1), 1);
         h.record(&test_track(2), 2);
-        h.apply_like(1, true);
+        assert!(
+            !h.apply_like(999, true),
+            "apply_like must return false when track_id is absent from history"
+        );
+        assert!(
+            !h.apply_like(1, false),
+            "apply_like must return false when liked flag is already false"
+        );
+        assert!(h.apply_like(1, true));
+        assert!(
+            !h.apply_like(1, true),
+            "apply_like must return false when liked flag is already true"
+        );
         assert!(h.entries[1].track.liked);
         assert!(h.remove(2));
         assert!(!h.remove(2));

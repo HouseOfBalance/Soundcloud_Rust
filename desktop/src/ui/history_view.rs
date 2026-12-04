@@ -5,7 +5,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, ScrollArea, Sense, Ui, Vec2};
 
@@ -13,7 +13,7 @@ use crate::audio::{PlayTrackRequest, PlaybackSnapshot};
 use crate::i18n::{added_to_queue_toast, tracks_count, tr, Language};
 use crate::library::offline::{self, PinnedEntry};
 use crate::library::queue_ops;
-use crate::library::session::{repeat_to_u8, SessionState};
+use crate::library::session::{repeat_to_u8, snapshot_queue, SessionSnapshot, SessionState};
 use crate::library::strings::{
     added_to_playlist_toast, downloading_status, enqueued_many_toast, lib_tr, offline_stats_label,
     pin_done_toast, pin_failed_toast, pin_queued_toast, play_next_toast, playlist_created_toast,
@@ -21,8 +21,8 @@ use crate::library::strings::{
     removed_downloads_toast, removed_from_playlist_toast,
 };
 use crate::library::{
-    is_owned_by, push_ui_action, take_ui_actions, unix_now, with_ui_ctx_mut, write_atomic,
-    LibraryDialog, LibraryEvent, LibraryState, LibraryUiAction,
+    enqueue_write_deferred, flush_pending_writes, is_owned_by, push_ui_action, take_ui_actions,
+    unix_now, with_ui_ctx_mut, LibraryDialog, LibraryEvent, LibraryState, LibraryUiAction,
 };
 use crate::models::{AppEvent, NavTab, Playlist, SettingsTab, ToastKind, Track};
 use crate::ui::playlist_picker::{render_library_dialog, DialogOutcome};
@@ -338,6 +338,7 @@ impl MotlyApp {
             self.library.last_track_id = self.current_track().map(|t| t.id);
             self.library.last_recorded_id = self.library.last_track_id;
             self.library.last_pos_secs = restored.resume.map(|(_, p)| p).unwrap_or(0.0);
+            self.library.last_saved_pos = self.library.last_pos_secs;
             self.library.last_queue_sig = self.compute_queue_sig();
             if let Some(track) = self.current_track() {
                 let pos = restored
@@ -353,16 +354,35 @@ impl MotlyApp {
         }
     }
 
-    fn compute_queue_sig(&self) -> u64 {
+    fn compute_queue_tracks_sig(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.queue.len().hash(&mut h);
         for t in &self.queue {
             t.id.hash(&mut h);
+            t.liked.hash(&mut h);
         }
+        h.finish()
+    }
+
+    fn compute_queue_sig(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.compute_queue_tracks_sig().hash(&mut h);
         self.queue_index.hash(&mut h);
         self.shuffle.hash(&mut h);
         repeat_to_u8(self.repeat).hash(&mut h);
         h.finish()
+    }
+
+    fn cached_session_queue(&mut self) -> Arc<Vec<Track>> {
+        let tracks_sig = self.compute_queue_tracks_sig();
+        if let Some((sig, ref arc)) = self.library.cached_queue {
+            if sig == tracks_sig && arc.len() == self.queue.len() {
+                return Arc::clone(arc);
+            }
+        }
+        let arc = snapshot_queue(&self.queue);
+        self.library.cached_queue = Some((tracks_sig, Arc::clone(&arc)));
+        arc
     }
 
     fn effective_session_pos(&self, snap: &PlaybackSnapshot) -> f64 {
@@ -383,10 +403,9 @@ impl MotlyApp {
         if self.library.history_path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(bytes) = self.library.history.to_json() {
-            let path = self.library.history_path.clone();
-            let _ = write_atomic(&path, &bytes);
-        }
+        let path = self.library.history_path.clone();
+        let history = self.library.history.clone();
+        enqueue_write_deferred(path, move || history.to_json().ok());
     }
 
     pub(super) fn record_history_track(&mut self, track: &Track) {
@@ -399,17 +418,18 @@ impl MotlyApp {
         if self.library.session_path.as_os_str().is_empty() {
             return;
         }
-        let state = SessionState::capture(
-            &self.queue,
+        let queue_arc = self.cached_session_queue();
+        let snap = SessionSnapshot::from_arc(
+            queue_arc,
             self.queue_index,
             pos_secs,
             self.shuffle,
             self.repeat,
         );
-        if let Ok(bytes) = state.to_json() {
-            let _ = write_atomic(&self.library.session_path, &bytes);
-        }
-        self.library.session_dirty = false;
+        let path = self.library.session_path.clone();
+        enqueue_write_deferred(path, move || snap.to_json().ok());
+        self.library.last_saved_pos = pos_secs;
+        self.library.session_dirty_since = None;
     }
 
     pub(super) fn start_or_resume_queue(&mut self) {
@@ -473,20 +493,33 @@ impl MotlyApp {
                 self.library.pending_resume = (c >= 2.0).then_some((track.id, c));
             }
         }
+        let now_inst = Instant::now();
+        self.library.seek_target_pos = has_track.then_some((clamped, now_inst));
         self.library.last_pos_secs = clamped;
-        self.write_session_pos(clamped);
+        self.library.last_saved_pos = clamped;
+        self.library.session_dirty_since = Some(now_inst);
     }
 
     pub(super) fn on_library_like_changed(&mut self, track_id: u64, liked: bool) {
-        self.library.history.apply_like(track_id, liked);
-        self.persist_history();
+        if self.library.history.apply_like(track_id, liked) {
+            self.persist_history();
+        }
         offline::apply_like(track_id, liked);
     }
 
     pub(super) fn on_library_hide(&mut self) {
         let snap = self.audio.snapshot();
-        let pos = self.effective_session_pos(&snap);
-        self.write_session_pos(pos);
+        let pos = self
+            .library
+            .seek_target_pos
+            .map(|(target, _)| target)
+            .unwrap_or_else(|| self.effective_session_pos(&snap));
+        if self.library.session_dirty_since.is_some()
+            || self.library.cached_queue.is_none()
+            || (pos - self.library.last_saved_pos).abs() >= 0.25
+        {
+            self.write_session_pos(pos);
+        }
     }
 
     pub(super) fn on_library_restore(&mut self) {
@@ -509,6 +542,7 @@ impl MotlyApp {
 
     pub(super) fn save_library_session_on_exit(&mut self) {
         if self.library.exit_saved {
+            flush_pending_writes();
             return;
         }
         if let Some(synced) = self.headless.take_ui_sync() {
@@ -526,7 +560,9 @@ impl MotlyApp {
                 self.record_history_track(&track);
             }
         }
-        let pos = if snap.has_track {
+        let pos = if let Some((target, _)) = self.library.seek_target_pos {
+            target
+        } else if snap.has_track {
             snap.position_secs
         } else if self.current_track().map(|t| t.id) == self.library.last_track_id {
             self.library.last_pos_secs
@@ -535,6 +571,7 @@ impl MotlyApp {
         };
         self.write_session_pos(pos);
         self.library.exit_saved = true;
+        flush_pending_writes();
     }
 
     pub(super) fn prepare_library_frame(&mut self, snap: &mut PlaybackSnapshot) {
@@ -627,21 +664,40 @@ impl MotlyApp {
         }
 
         let cur_tid = self.current_track().map(|t| t.id);
-        let pos = self.effective_session_pos(snap);
+        let track_changed = cur_tid != self.library.last_track_id;
+        if track_changed || !snap.has_track {
+            self.library.seek_target_pos = None;
+        } else if let Some((target, seek_at)) = self.library.seek_target_pos {
+            if (snap.position_secs - target).abs() <= 2.0
+                || seek_at.elapsed() >= Duration::from_secs(3)
+            {
+                self.library.seek_target_pos = None;
+                self.library.last_pos_secs = snap.position_secs.max(0.0);
+            }
+        }
+
+        let pos = self
+            .library
+            .seek_target_pos
+            .map(|(target, _)| target)
+            .unwrap_or_else(|| self.effective_session_pos(snap));
         let q_sig = self.compute_queue_sig();
 
-        let track_changed = cur_tid != self.library.last_track_id;
         let just_paused = self.library.last_playing && !snap.is_playing;
         let jumped = cur_tid.is_some()
-            && cur_tid == self.library.last_track_id
+            && !track_changed
+            && self.library.seek_target_pos.is_none()
             && (pos - self.library.last_pos_secs).abs() > 3.5;
         if q_sig != self.library.last_queue_sig {
-            self.library.session_dirty = true;
+            self.library.session_dirty_since = Some(Instant::now());
         }
         let periodic_due =
             snap.is_playing && (now - self.library.last_periodic_at) >= SESSION_PERIODIC_SECS;
-        let debounce_due =
-            self.library.session_dirty && (now - self.library.last_save_at) >= SESSION_DEBOUNCE_SECS;
+        let debounce_window = Duration::from_secs_f64(SESSION_DEBOUNCE_SECS);
+        let debounce_due = self
+            .library
+            .session_dirty_since
+            .is_some_and(|t| t.elapsed() >= debounce_window);
 
         self.library.last_track_id = cur_tid;
         self.library.last_playing = snap.is_playing;
@@ -650,10 +706,12 @@ impl MotlyApp {
 
         if track_changed || just_paused || jumped || periodic_due || debounce_due {
             self.write_session_pos(pos);
-            self.library.last_save_at = now;
             if periodic_due {
                 self.library.last_periodic_at = now;
             }
+        } else if let Some(dirty_at) = self.library.session_dirty_since {
+            let rem = debounce_window.saturating_sub(dirty_at.elapsed());
+            ctx.request_repaint_after(rem.max(Duration::from_millis(50)));
         }
 
         offline::activity().0

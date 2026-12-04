@@ -3,6 +3,7 @@
 //! saved frequently without churning user settings.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -54,8 +55,88 @@ pub fn repeat_from_u8(v: u8) -> RepeatMode {
     }
 }
 
+fn strip_queue_auth(queue: &[Track]) -> Vec<Track> {
+    queue
+        .iter()
+        .map(|t| {
+            let mut t = t.clone();
+            t.track_authorization = None;
+            t
+        })
+        .collect()
+}
+
+/// Clones `queue` once into an `Arc` with ephemeral stream authorization tokens stripped.
+/// Callers cache this `Arc` while the queue's tracks are unchanged so periodic 15s saves
+/// only bump an atomic reference count (`O(1)`, zero `String` allocations on the UI thread).
+pub fn snapshot_queue(queue: &[Track]) -> Arc<Vec<Track>> {
+    Arc::new(strip_queue_auth(queue))
+}
+
+/// Lightweight `O(1)`-clonable session snapshot backed by a shared `Arc<Vec<Track>>`
+/// for off-thread JSON serialization on `motly-persist`.
+#[derive(Debug, Clone)]
+pub struct SessionSnapshot {
+    pub queue: Arc<Vec<Track>>,
+    pub queue_index: Option<usize>,
+    pub track_id: Option<u64>,
+    pub position_secs: f64,
+    pub shuffle: bool,
+    pub repeat: u8,
+}
+
+#[derive(Serialize)]
+struct SessionWire<'a> {
+    version: u32,
+    queue: &'a [Track],
+    queue_index: Option<usize>,
+    track_id: Option<u64>,
+    position_secs: f64,
+    shuffle: bool,
+    repeat: u8,
+}
+
+impl SessionSnapshot {
+    pub fn from_arc(
+        queue: Arc<Vec<Track>>,
+        queue_index: Option<usize>,
+        position_secs: f64,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) -> Self {
+        let queue_index = queue_index.filter(|&i| i < queue.len());
+        let track_id = queue_index.map(|i| queue[i].id);
+        Self {
+            queue,
+            queue_index,
+            track_id,
+            position_secs: if position_secs.is_finite() {
+                position_secs.max(0.0)
+            } else {
+                0.0
+            },
+            shuffle,
+            repeat: repeat_to_u8(repeat),
+        }
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, String> {
+        let wire = SessionWire {
+            version: SESSION_VERSION,
+            queue: &self.queue,
+            queue_index: self.queue_index,
+            track_id: self.track_id,
+            position_secs: self.position_secs,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        };
+        serde_json::to_vec(&wire).map_err(|e| format!("Serialize session failed: {e}"))
+    }
+}
+
 impl SessionState {
     /// Snapshots the live queue. Stream authorization tokens are stripped (they expire).
+    #[allow(dead_code)]
     pub fn capture(
         queue: &[Track],
         queue_index: Option<usize>,
@@ -63,14 +144,7 @@ impl SessionState {
         shuffle: bool,
         repeat: RepeatMode,
     ) -> Self {
-        let queue: Vec<Track> = queue
-            .iter()
-            .map(|t| {
-                let mut t = t.clone();
-                t.track_authorization = None;
-                t
-            })
-            .collect();
+        let queue = strip_queue_auth(queue);
         let queue_index = queue_index.filter(|&i| i < queue.len());
         let track_id = queue_index.map(|i| queue[i].id);
         Self {
@@ -88,6 +162,7 @@ impl SessionState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn to_json(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|e| format!("Serialize session failed: {e}"))
     }
@@ -180,6 +255,35 @@ mod tests {
         assert_eq!(loaded.queue_index, Some(0));
         assert_eq!(loaded.resume, Some((10, 33.0)));
         assert_eq!(loaded.repeat, RepeatMode::All);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc_session_snapshot_reuses_allocation_and_roundtrips_via_worker() {
+        let queue = [test_track(101), test_track(202), test_track(303)];
+        let shared = snapshot_queue(&queue);
+        assert!(shared.iter().all(|t| t.track_authorization.is_none()));
+
+        let snap_a = SessionSnapshot::from_arc(Arc::clone(&shared), Some(0), 18.0, false, RepeatMode::Off);
+        let snap_b = SessionSnapshot::from_arc(Arc::clone(&shared), Some(2), 75.5, true, RepeatMode::One);
+        assert!(
+            Arc::ptr_eq(&snap_a.queue, &snap_b.queue),
+            "periodic position/index updates must share the exact same Arc<Vec<Track>> buffer"
+        );
+
+        let dir = std::env::temp_dir().join(format!("motly_sess_arc_{}", std::process::id()));
+        let path = dir.join("session.json");
+        crate::library::enqueue_write_deferred(path.clone(), move || snap_a.to_json().ok());
+        crate::library::enqueue_write_deferred(path.clone(), move || snap_b.to_json().ok());
+        crate::library::flush_pending_writes();
+
+        let restored = SessionState::load(&path).unwrap().into_restored().unwrap();
+        assert_eq!(restored.queue.len(), 3);
+        assert_eq!(restored.queue_index, Some(2));
+        assert_eq!(restored.resume, Some((303, 75.5)));
+        assert!(restored.shuffle);
+        assert_eq!(restored.repeat, RepeatMode::One);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
