@@ -571,17 +571,10 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         }
     }
 
-    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        if self.window_hidden.load(Ordering::Acquire) {
-            return;
-        }
-        if let DeviceEvent::MouseMotion { delta } = event {
-            if let Some(st) = self.state.as_mut() {
-                if st.gl_state.window.has_focus() {
-                    st.egui_winit.on_mouse_motion(delta);
-                }
-            }
-        }
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, _: DeviceEvent) {
+        // WindowEvent::CursorMoved delivers exact client-area pointer coordinates; disable raw
+        // WM_INPUT device events so moving the mouse outside the window stops waking the loop.
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     }
 
     fn window_event(

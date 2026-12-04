@@ -4,6 +4,8 @@
 //! Pure state machine driven by the engine's existing watcher thread (no extra thread, no
 //! polling of its own), so it keeps working while the window is hidden to the System Tray.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Length of the fade-out before the timer pauses playback.
@@ -47,9 +49,15 @@ struct Armed {
 #[derive(Debug, Default)]
 pub struct SleepTimer {
     armed: Option<Armed>,
+    armed_flag: Arc<AtomicBool>,
 }
 
 impl SleepTimer {
+    /// Shared lock-free flag reflecting whether the sleep timer is currently armed.
+    pub fn armed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.armed_flag)
+    }
+
     pub fn arm(&mut self, mode: SleepMode, now: Instant) {
         let deadline = match mode {
             SleepMode::Minutes(m) => Some(now + Duration::from_secs(u64::from(m.clamp(1, 24 * 60)) * 60)),
@@ -60,15 +68,19 @@ impl SleepTimer {
             deadline,
             fading: false,
         });
+        self.armed_flag.store(true, Ordering::Release);
     }
 
     /// Disarms the timer. Returns `true` if a fade-out was in progress (gain must be restored).
     pub fn cancel(&mut self) -> bool {
-        self.armed.take().is_some_and(|a| a.fading)
+        let was_fading = self.armed.take().is_some_and(|a| a.fading);
+        self.armed_flag.store(false, Ordering::Release);
+        was_fading
     }
 
+    #[allow(dead_code)]
     pub fn is_armed(&self) -> bool {
-        self.armed.is_some()
+        self.armed_flag.load(Ordering::Acquire)
     }
 
     pub fn end_of_track_armed(&self) -> bool {
@@ -76,6 +88,9 @@ impl SleepTimer {
     }
 
     pub fn status(&self, now: Instant, track_remaining: Option<f64>) -> Option<SleepStatus> {
+        if !self.armed_flag.load(Ordering::Acquire) {
+            return None;
+        }
         let a = self.armed?;
         let remaining_secs = match a.mode {
             SleepMode::Minutes(_) => a
@@ -91,7 +106,11 @@ impl SleepTimer {
 
     /// Advances the timer. `track_remaining` = seconds left in the playing track (if known).
     pub fn tick(&mut self, now: Instant, track_remaining: Option<f64>) -> SleepAction {
+        if !self.armed_flag.load(Ordering::Acquire) {
+            return SleepAction::None;
+        }
         let Some(mut a) = self.armed else {
+            self.armed_flag.store(false, Ordering::Release);
             return SleepAction::None;
         };
         let left = match a.mode {
@@ -106,6 +125,7 @@ impl SleepTimer {
         };
         if left <= 0.0 {
             self.armed = None;
+            self.armed_flag.store(false, Ordering::Release);
             return SleepAction::Pause;
         }
         if left <= SLEEP_FADE_SECS && !a.fading {
@@ -165,5 +185,35 @@ mod tests {
         let _ = st.tick(now, Some(4.0));
         assert!(st.cancel());
         assert!(st.status(now, Some(4.0)).is_none());
+    }
+
+    #[test]
+    fn disarmed_atomic_flag_tracks_arm_cancel_and_fire() {
+        let now = Instant::now();
+        let mut st = SleepTimer::default();
+        let flag = st.armed_flag();
+
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(st.status(now, Some(100.0)).is_none());
+        assert_eq!(st.tick(now, Some(100.0)), SleepAction::None);
+
+        st.arm(SleepMode::Minutes(15), now);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(st.status(now, None).is_some());
+
+        assert!(!st.cancel());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(st.status(now, None).is_none());
+
+        st.arm(SleepMode::EndOfTrack, now);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(matches!(st.tick(now, Some(5.0)), SleepAction::StartFade(_)));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(
+            st.tick(now, Some(END_OF_TRACK_MARGIN_SECS)),
+            SleepAction::Pause
+        );
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(st.status(now, Some(END_OF_TRACK_MARGIN_SECS)).is_none());
     }
 }
