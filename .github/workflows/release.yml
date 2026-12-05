@@ -1,10 +1,10 @@
-name: Release Windows Binary
+name: Release Windows & Android Binaries
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.7.1)"
+        description: "Release tag (e.g. v2.2.0)"
         required: true
         type: string
 
@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Publish Native MSVC Windows Release
+  build-windows:
+    name: Build Native MSVC Windows Binary
     runs-on: windows-latest
 
     steps:
@@ -41,24 +41,177 @@ jobs:
         working-directory: desktop
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Prepare release artifacts
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binary
+          path: desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe
+          if-no-files-found: error
+
+  build-android:
+    name: Build & Sign Native Android APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Android Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/rust-core -> target
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build Rust JNI libraries
+        working-directory: android/rust-core
+        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate release keystore
         shell: bash
         run: |
-          mkdir -p release-dist
-          cp desktop/target/x86_64-pc-windows-msvc/release/motly-scl.exe release-dist/motly-scl.exe
-          cp THIRD_PARTY_NOTICES.md release-dist/THIRD_PARTY_NOTICES.md
+          if [ ! -f android/app/release-keystore.jks ]; then
+            keytool -genkeypair -v \
+              -keystore android/app/release-keystore.jks \
+              -alias motly \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass motlyscl \
+              -keypass motlyscl \
+              -dname "CN=MotlySCL,O=Motlysuana,C=VN"
+          fi
+
+      - name: Assemble signed Android release APKs
+        working-directory: android
+        env:
+          MOTLY_KEYSTORE_PATH: ${{ github.workspace }}/android/app/release-keystore.jks
+          MOTLY_KEYSTORE_PASS: motlyscl
+          MOTLY_KEY_ALIAS: motly
+          MOTLY_KEY_PASS: motlyscl
+        run: gradle assembleRelease --no-daemon
+
+      - name: Stage & rename signed Android APKs
+        shell: bash
+        run: |
+          shopt -s nullglob
+          mkdir -p android-dist
+          APK_DIR="android/app/build/outputs/apk/release"
+
+          universal_apks=( "$APK_DIR"/*universal*.apk )
+          arm64_apks=( "$APK_DIR"/*arm64-v8a*.apk )
+          armv7_apks=( "$APK_DIR"/*armeabi-v7a*.apk )
+          release_apks=( "$APK_DIR"/*release*.apk )
+
+          if [ ${#universal_apks[@]} -gt 0 ]; then
+            cp "${universal_apks[0]}" android-dist/motly-scl-android-universal.apk
+          elif [ ${#arm64_apks[@]} -eq 0 ] && [ ${#armv7_apks[@]} -eq 0 ] && [ ${#release_apks[@]} -eq 1 ]; then
+            cp "${release_apks[0]}" android-dist/motly-scl-android-universal.apk
+          fi
+
+          if [ ${#arm64_apks[@]} -gt 0 ]; then
+            cp "${arm64_apks[0]}" android-dist/motly-scl-android-arm64-v8a.apk
+          fi
+
+          if [ ${#armv7_apks[@]} -gt 0 ]; then
+            cp "${armv7_apks[0]}" android-dist/motly-scl-android-armeabi-v7a.apk
+          fi
+
+          dist_apks=( android-dist/*.apk )
+          if [ ${#dist_apks[@]} -eq 0 ]; then
+            echo "Error: No release APKs produced in $APK_DIR" >&2
+            ls -la "$APK_DIR" || true
+            exit 1
+          fi
+          ls -lh android-dist/
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          APKSIGNER="$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)/apksigner"
+          for apk in android-dist/*.apk; do
+            echo "Verifying signature for $apk..."
+            "$APKSIGNER" verify --verbose "$apk"
+          done
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: android-dist/*.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish Unified GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download Windows binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-binary
+          path: release-dist
+
+      - name: Download Android APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apks
+          path: release-dist
+
+      - name: Prepare release bundle & SHA256SUMS.txt
+        shell: bash
+        run: |
+          shopt -s nullglob
           cp LICENSE release-dist/LICENSE
-          (cd release-dist && sha256sum motly-scl.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cp THIRD_PARTY_NOTICES.md release-dist/THIRD_PARTY_NOTICES.md
+          (
+            cd release-dist
+            apks=( motly-scl-android-*.apk )
+            if [ ! -f motly-scl.exe ] || [ ${#apks[@]} -eq 0 ]; then
+              echo "Error: Missing Windows .exe or Android .apk artifacts in release-dist/" >&2
+              ls -la
+              exit 1
+            fi
+            sha256sum motly-scl.exe "${apks[@]}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          ls -lh release-dist/
 
       - name: Publish GitHub Release
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          gh release create "${{ inputs.tag }}" \
-            release-dist/motly-scl.exe \
-            release-dist/SHA256SUMS.txt \
-            release-dist/THIRD_PARTY_NOTICES.md \
-            release-dist/LICENSE \
-            --title "MotlySCL ${{ inputs.tag }}" \
-            --generate-notes
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-dist/* \
+              --title "MotlySCL $RELEASE_TAG" \
+              --generate-notes
+          fi

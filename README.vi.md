@@ -2,16 +2,17 @@
 
 <img src="desktop/assets/icon.png" alt="MotlySCL" width="84" height="84" />
 
-# MotlySCL
+# MotlySCL (`v2.2`)
 
-**Trình nghe nhạc SoundCloud thuần Native Rust siêu nhẹ cho Windows.**
+**Trình nghe nhạc thuần Native Rust siêu nhẹ cho Windows & Android — phát trực tuyến SoundCloud, tìm kiếm chính thức & Automix Radio từ YouTube Music, nhập playlist Spotify/YouTube không cần API key, hoàn toàn không dùng WebView hay Electron.**
 
-[English](README.md) · [Tiếng Việt](README.vi.md) · [Chính sách Bảo mật (`SECURITY.md`)](SECURITY.md) · [Lộ trình v2.0](#l%E1%BB%99-tr%C3%ACnh-ph%C3%A1t-tri%E1%BB%83n-t%E1%BB%9Bi-v20) · [Trang chủ](https://motlysuana.org) · [Tải bản phát hành mới nhất](https://github.com/motly-suana/MotlySCL/releases/latest) · [Mã nguồn Auth API](https://github.com/motly-suana/motly-auth-api)
+[English](README.md) · [Tiếng Việt](README.vi.md) · [Chính sách Bảo mật (`SECURITY.md`)](SECURITY.md) · [Lộ trình](#l%E1%BB%99-tr%C3%ACnh-ph%C3%A1t-tri%E1%BB%83n) · [Trang chủ](https://motlysuana.org) · [Tải bản phát hành mới nhất](https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest) · [Mã nguồn Auth API](https://github.com/motly-suana/motly-auth-api)
 
 <p>
   <a href="https://motlysuana.org"><img src="https://img.shields.io/badge/Website-motlysuana.org-FF5C1A?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Trang chủ" /></a>
-  <a href="https://github.com/motly-suana/MotlySCL/releases/latest"><img src="https://img.shields.io/github/v/release/motly-suana/MotlySCL?style=for-the-badge&color=FF5C1A&label=Ph%C3%A1t%20h%C3%A0nh" alt="Bản phát hành mới nhất" /></a>
-  <a href="desktop/Cargo.toml"><img src="https://img.shields.io/badge/Thu%E1%BA%A7n_Rust-OpenGL_%C2%B7_egui-18161F?style=for-the-badge&logo=rust&logoColor=FF5C1A" alt="Thuần Rust OpenGL" /></a>
+  <a href="https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest"><img src="https://img.shields.io/github/v/release/HouseOfBalance/Soundcloud_Rust?style=for-the-badge&color=FF5C1A&label=Ph%C3%A1t%20h%C3%A0nh" alt="Bản phát hành mới nhất" /></a>
+  <a href="desktop/Cargo.toml"><img src="https://img.shields.io/badge/Windows-Thu%E1%BA%A7n_Rust_%C2%B7_OpenGL-18161F?style=for-the-badge&logo=rust&logoColor=FF5C1A" alt="Windows Thuần Rust OpenGL" /></a>
+  <a href="https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest"><img src="https://img.shields.io/badge/Android_7.0%2B-Rust_JNI_%C2%B7_Kh%C3%B4ng_WebView-3DDC84?style=for-the-badge&logo=android&logoColor=18161F" alt="Android 7.0+ Thuần Rust JNI" /></a>
   <a href="#%C4%91o-%C4%91%E1%BA%A1c-hi%E1%BB%87u-n%C4%83ng--m%E1%BB%A9c-chi%E1%BA%BFm-t%C3%A0i-nguy%C3%AAn"><img src="https://img.shields.io/badge/RAM-5.2_MB_%E1%BA%A8n_%C2%B7_%3C80_MB_M%E1%BB%9F-10B981?style=for-the-badge" alt="5.2 MB RAM khay hệ thống · Dưới 80 MB khi mở" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Gi%E1%BA%A5y_ph%C3%A9p-GPL--3.0-5B62E8?style=for-the-badge" alt="Giấy phép GPL-3.0" /></a>
 </p>
@@ -25,10 +26,12 @@
     <a href="https://github.com/topics/rust"><code>#rust</code></a> ·
     <a href="https://github.com/topics/soundcloud"><code>#soundcloud</code></a> ·
     <a href="https://github.com/topics/soundcloud-client"><code>#soundcloud-client</code></a> ·
+    <a href="https://github.com/topics/youtube-music"><code>#youtube-music</code></a> ·
     <a href="https://github.com/topics/music-player"><code>#music-player</code></a> ·
     <a href="https://github.com/topics/egui"><code>#egui</code></a> ·
     <a href="https://github.com/topics/rodio"><code>#rodio</code></a> ·
     <a href="https://github.com/topics/windows"><code>#windows</code></a> ·
+    <a href="https://github.com/topics/android"><code>#android</code></a> ·
     <a href="https://github.com/topics/native-app"><code>#native-app</code></a> ·
     <a href="https://github.com/topics/no-electron"><code>#no-electron</code></a> ·
     <a href="https://github.com/topics/gplv3"><code>#gplv3</code></a>
@@ -45,32 +48,32 @@
 
 ## Đo đạc hiệu năng & Mức chiếm tài nguyên
 
-| | **MotlySCL (`v1.7.1`)** | SoundCloud Web (Tab trình duyệt) | Ứng dụng Electron / WebView2 |
+| | **MotlySCL (`v2.2`)** | SoundCloud Web (Tab trình duyệt) | Ứng dụng Electron / WebView |
 | :--- | :--- | :--- | :--- |
-| **RAM (Thu nhỏ xuống Khay hệ thống)** | **5.2 MB** (`0%` CPU) | Tiến trình trình duyệt vẫn chạy nền | Runtime Chromium / WebView2 vẫn thường trực |
+| **RAM (Thu nhỏ xuống Khay hệ thống, Windows)** | **5.2 MB** (`0%` CPU) | Tiến trình trình duyệt vẫn chạy nền | Runtime Chromium / WebView2 vẫn thường trực |
 | **RAM (Khi mở cửa sổ / Phát nhạc)** | **Dưới 80 MB** (thường `35–78 MB`) | Nguyên tab trình duyệt + JS VM + media stack | Tiến trình trình duyệt nhúng + âm thanh |
-| **Tệp tải xuống (Windows)** | **10.07 MiB** (1 tệp `.exe` duy nhất) | Cần có trình duyệt | Bộ cài kèm runtime đầy đủ |
-| **Dung lượng trên ổ đĩa** | **~10.07 MiB** (Portable, không cần cài) | Bộ cài trình duyệt + cache | Runtime + tài nguyên web đóng gói |
-| **Chạy nhân trình duyệt bên trong** | **Không** (Thuần Native Rust OpenGL) | Có | Có |
+| **Bản Windows Native** | **1 tệp `motly-scl.exe` Portable duy nhất** (`~10 MiB`, OpenGL 3.3 / hạ cấp 2.1) | Cần có trình duyệt | Bộ cài kèm runtime đầy đủ |
+| **Bản Android Native (`API 24+`)** | **`motly-scl-android-universal.apk`**, **`arm64-v8a`** & **`armeabi-v7a`** (máy 32-bit yếu) | Tab trình duyệt di động | Bọc WebView / hybrid runtime |
+| **Chạy nhân trình duyệt / WebView bên trong** | **Không** (Thuần Rust OpenGL trên Windows · Compose + Rust JNI trên Android) | Có | Có |
 
 | Trạng thái | Ảnh chụp thực tế Windows Task Manager |
 | :--- | :--- |
 | **Ẩn xuống Khay hệ thống** (`5.2 MB` · `0%` CPU) | <img src="docs/ram-tray.png" alt="Mức RAM MotlySCL khi ẩn xuống khay hệ thống: 5.2 MB, 0% CPU" width="686" /> |
 | **Đang phát nhạc** (`35.2 MB` tĩnh · `< 80 MB` đỉnh khi cuộn UI) | <img src="docs/ram-playing.png" alt="Mức RAM MotlySCL khi đang phát nhạc: 35.2 MB (dưới 80 MB khi mở cửa sổ), 0% CPU" width="685" /> |
 
-<sub><b>Ghi chú:</b> Ảnh đo RAM & CPU trên được chụp trực tiếp qua Windows Task Manager trên <b>Windows 11 Pro PC</b> (đo trên bản <code>v1.6.0</code>); tệp phát hành <code>v1.7.1</code> biên dịch native bằng Windows MSVC nặng <code>10,563,072</code> byte / <code>10.07 MiB</code> (<a href="https://www.virustotal.com/gui/file/9489b3900db418d0ab7fed99daea2def17c4676ba38845fea083bdc41bb9b7dc">Kết quả VirusTotal</a>).</sub>
+<sub><b>Ghi chú:</b> Ảnh đo RAM & CPU trên được chụp trực tiếp qua Windows Task Manager trên <b>Windows 11 Pro PC</b>. Toàn bộ tệp phát hành Windows (<code>motly-scl.exe</code>) và Android đã ký số (<code>motly-scl-android-*.apk</code>) đi kèm bảng băm <code>SHA256SUMS.txt</code> tại <a href="https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest">GitHub Releases</a>.</sub>
 
 ---
 
 ## Tổng quan
 
-MotlySCL là ứng dụng nghe nhạc SoundCloud độc lập viết hoàn toàn bằng Native Rust (`winit` + `glutin` + `egui_glow`/`egui` OpenGL, `rodio`/`symphonia` và `rustls`). Ứng dụng loại bỏ hoàn toàn Electron, Chromium, WebView2 cũng như vòng lặp poll của `eframe` — giữ mức tiêu thụ RAM thấp, triệt tiêu quay vòng CPU khi ẩn xuống khay hệ thống và phát trực tiếp luồng nhạc chất lượng cao từ SoundCloud. *(Hiện phát hành cho Windows x64; bản Linux & macOS nằm trong [Lộ trình v1.8](#l%E1%BB%99-tr%C3%ACnh-ph%C3%A1t-tri%E1%BB%83n-t%E1%BB%9Bi-v20).)*
+MotlySCL (`v2.2`) là trình nghe nhạc siêu nhẹ xây dựng xoay quanh lõi thuần Rust — phát hành đồng thời cho **Windows Desktop** (1 tệp `.exe` độc lập dùng `winit` + `glutin` + `egui_glow`/`egui`, `rodio`/`symphonia`, `rustls`) và **Android Native 7.0+ (`API 24+`)** (nhân `Rust JNI` dùng chung + giao diện Kotlin/Jetpack Compose + phát nền phần cứng `Media3`, hỗ trợ cả `arm64-v8a` 64-bit lẫn `armeabi-v7a` cho điện thoại 32-bit cấu hình yếu). Cả hai phiên bản đều loại bỏ hoàn toàn Electron, Chromium và WebView.
 
-- **Đăng nhập phân theo trình duyệt & Motly Auth API mã nguồn mở:** Hỗ trợ **Đăng nhập 1-click qua trình duyệt (Browser Allow)** qua máy chủ OAuth 2.1 + PKCE mã nguồn mở ([`motlysuana.org`](https://motlysuana.org) · [mã nguồn Go](https://github.com/motly-suana/motly-auth-api)), **tự động nhập cookie Firefox / Zen / LibreWolf**, dán thông minh từ Cookie header / cURL / JSON, hoặc nhập trực tiếp `oauth_token` kết nối thẳng tới `api-v2.soundcloud.com` qua TLS (`rustls`). Không telemetry, không thu thập mật khẩu.
-- **Chất lượng âm thanh & Hỗ trợ một phần Go+ (Không có Widevine/PlayReady CDM):** Phát đầy đủ nhạc SoundCloud thường (MP3, Ogg Opus thuần Rust, AAC, **AES-128-CBC `encrypted-hls`**) cùng các luồng **Go+ HQ không khóa DRM (`256kbps` / `160kbps AAC`)** khi tài khoản của bạn có Go+ và SoundCloud cấp luồng không CENC. Các bài Go+ của hãng đĩa lớn bị mã hóa **Widevine / PlayReady CENC DRM** không thể giải mã bằng app Rust thuần (do không nhúng nhân Chromium/WebView2 CDM), nên MotlySCL sẽ tự phát **bản nghe thử 30s chính chủ** kèm nhãn vàng **`PREVIEW 30S`** rõ ràng thay vì báo lỗi trắng.
-- **Tua không khóa âm thanh & tự khôi phục WASAPI:** Tua trước khi nạp sink (`64 KB` cache đĩa + nhảy segment HLS `#EXTINF`, HTTP `206` Range, đồng bộ header Ogg Opus) loại bỏ triệt để tình trạng mất tiếng vĩnh viễn sau khi tua và tự động nối lại đầu ra âm thanh khi thiết bị gặp sự cố.
-- **Hồ sơ Nghệ sĩ, Tìm kiếm Người dùng & Liquid Glass UI:** Bấm vào tên nghệ sĩ ở mọi danh sách bài hát, thanh phát, Now Playing hoặc Playlist để xem trang Profile đầy đủ (`Popular`, `Tracks`, `Playlists & Albums`, `Likes`, `Follow`), chuyển chế độ tìm kiếm `Tracks | Artists & Users` cùng các khối Liquid Glass bo góc (`20px`/`22px`) trên nền động 3 sắc độ trích xuất từ ảnh bìa và chuẩn hóa Unicode NFC tiếng Việt.
-- **Zero-Spin System Tray & Thu hồi RAM khi ẩn:** Chạy thuần `ControlFlow::Wait`/`WaitUntil` với bộ điều khiển phát nhạc nền lo chuyển bài, phím Media (SMTC) và nút điều khiển System Tray; khi ẩn cửa sổ sẽ giải phóng texture GPU tạm và gọi cắt working set Windows (`K32EmptyWorkingSet`) để CPU và RAM ở mức tối thiểu.
+- **Tìm kiếm chính thức YouTube Music, Automix Radio & Nhập link Spotify/YouTube:** Chuyển đổi linh hoạt giữa **YouTube Music Official Search** (ưu tiên bản thu gốc chính thức) và tìm kiếm SoundCloud gốc; tự động nối bài vô tận bằng **YouTube Music Automix Radio** kết hợp hồ sơ hành vi cục bộ **`TasteProfile` kiểu Spotify** (phạt điểm khi chuyển bài sớm `<20s`) và **Bộ khử trùng bài Cover chuẩn hóa (Anti-Cover Canonical Song Deduplicator)** giúp lọc trùng các bản cover/karaoke/sped-up; đồng thời dán trực tiếp mọi link **Spotify hoặc YouTube / YouTube Music** (Playlist, Album, Track) để nhập ngay không cần API key.
+- **Smart Crossfade kiểu Apple, Giữ cao độ WSOLA & Chuỗi DSP thuần Rust:** Trang bị **Apple-Style Smart Crossfade** (tự cắt khoảng lặng đầu/cuối bài bằng RMS Silence Trim + tự động cắt dải trầm bài cũ bằng Outgoing Bass-Swap để tiếng trống không dẫm nhau), **WSOLA Lock-Pitch Time-Stretch** (`0.50x`–`2.00x`, hỗ trợ cả khóa cao độ lẫn kiểu `Nightcore` / `Slowed`), **Equalizer 10 dải** kèm **Custom EQ Presets** và Auto-Headroom chống vỡ tiếng, **Chuẩn hóa âm lượng (Loudness Normalization)**, **Gapless Playback**, và **Hẹn giờ tắt (Sleep Timer)**.
+- **Lá chắn chặn Quảng cáo, Bài tài trợ & Lọc Preview thuần Rust:** Bộ lọc luồng HLS không khóa (`#EXT-X-CUE-OUT` / interstitial HLS ad-pod stripper) tự bóc tách quảng cáo chèn giữa luồng và bài quảng bá API ngay trước tầng giải mã, đi kèm tùy chọn **Ẩn bài nghe thử Go+ 30 giây**. Các luồng không khóa DRM (MP3, Ogg Opus thuần Rust, AAC `256kbps`/`160kbps`, AES-128-CBC `encrypted-hls`) được phát trọn vẹn; bài khóa Widevine/PlayReady CENC DRM hiển thị nhãn vàng **`PREVIEW 30S`** rõ ràng.
+- **Lời bài hát Karaoke đồng bộ, Thanh tua Waveform & Lưu Offline:** Hiển thị **Lời bài hát Karaoke chạy theo thời gian thực (`LRCLib`)**, **Thanh tua sóng âm (Waveform Seekbar)**, **Ảnh bìa Now Playing HD `500×500`**, **Ghim tải nhạc nghe Offline (Pinned Offline Downloads)**, **Kéo thả sắp xếp hàng đợi (Drag-and-Drop Queue)**, **Chỉnh sửa Playlist**, **Lịch sử nghe (History)** và **Khôi phục phiên nghe (Session Restore)**.
+- **Tối ưu đặc biệt cho Máy yếu (Potato-PC) & Điện thoại đời cũ:** Tự động bật **`Low-Spec Mode`** trên máy `<3 GiB` RAM, `<=2` nhân CPU hoặc card đồ họa **OpenGL 2.1** đời cũ; giao diện co giãn mượt từ màn hình **netbook `640×440`** và **`720p`**; tương thích tần số lấy mẫu **`8kHz..192kHz`** (tai nghe Bluetooth HFP rảnh tay đến DAC phòng thu) kèm tự khôi phục khi rút/cắm thiết bị; nạp sẵn font dự phòng cho bản Windows rút gọn Tiny10 & chữ CJK; System Tray `0%` CPU (`ControlFlow::Wait` + `K32EmptyWorkingSet`) và bản Android `arm64-v8a` + `armeabi-v7a` 32-bit giải mã phần cứng.
 
 ---
 
@@ -94,77 +97,88 @@ Tổng hợp 4 khu vực chính trong cùng không gian **Liquid Glass** — **T
 
 ---
 
-## Tính năng chính
+## Tính năng chính (`v2.2`)
 
 | Nhóm tính năng | Chi tiết |
 | :--- | :--- |
-| **Bộ phát âm thanh** | Streaming qua bộ đệm đĩa (`64 KB`), AAC 256kbps/160kbps (luồng không DRM; **hỗ trợ một phần Go+**: bài khóa Widevine/PlayReady CENC phát thử 30s kèm nhãn `PREVIEW 30S`), MP3, Ogg Opus thuần Rust, giải mã AES-128-CBC `encrypted-hls` & MPEG-TS PES, tua bất đồng bộ chống mất tiếng hoàn toàn, LRU cache ảnh bìa 28 mục, tự khôi phục thiết bị WASAPI |
-| **DSP & Điều khiển** | Equalizer 10 dải (`31 Hz`–`16 kHz`) kèm Auto-Headroom và 8 preset, chọn thiết bị đầu ra `cpal` trực tiếp, tốc độ phát (`0.50x`–`2.00x`), Phát ngẫu nhiên (Shuffle), Lặp lại (Off / All / One) |
-| **Thư viện, Tìm kiếm & Profile** | Tìm kiếm bài hát & **Nghệ sĩ / Người dùng** có phân trang, trang **Hồ sơ Nghệ sĩ** (`Popular`, `Tracks`, `Playlists & Albums`, `Likes`, nút Follow), danh sách Liked Tracks lọc nhanh & đồng bộ Thích/Bỏ thích, duyệt Playlists/Albums, quản lý hàng đợi Queue |
-| **Giao diện & Ngôn ngữ** | Hỗ trợ song ngữ (**English** mặc định / **Tiếng Việt** chuyển tức thì cả menu System Tray), các khối nổi Liquid Glass (`20px`/`22px`, viền phản chiếu, chuyển động mượt), nền chuyển động 3 màu theo ảnh bìa (`Live Backdrop`), Static Cover Blur, Ambient Glow, Solid Dark, thanh chỉnh độ sáng, màu nhấn tự động hoặc cố định, mật độ Compact/Cozy, thanh tiêu đề không viền |
-| **Tích hợp Windows** | System Tray không quay vòng (`ControlFlow::Wait`, giải phóng texture GPU & cắt working set khi ẩn), ẩn khi bấm đóng, hỗ trợ phím Media phần cứng & Windows SMTC, biểu tượng nhúng trực tiếp vào `.exe`, chế độ Portable qua `config.json`, nhật ký lỗi `crash.log` |
+| **Khám phá, Radio & Nhập Playlist** | **Tìm kiếm chính thức YouTube Music** & **Automix Radio**, hồ sơ gu nhạc hành vi **`TasteProfile` kiểu Spotify** (phạt điểm khi skip `<20s`), **Bộ lọc chống trùng bài Cover (`Anti-Cover Deduplicator`)**, **Nhập link Playlist/Album/Track từ Spotify & YouTube** không cần API key, trang Home Stream & Bảng xếp hạng Trending Charts, trang **Hồ sơ Nghệ sĩ** đầy đủ (`Popular`, `Tracks`, `Playlists & Albums`, `Likes`, `Follow`) |
+| **Chặn Quảng cáo & Lọc Preview** | Lá chắn thuần Rust bóc tách đoạn quảng cáo **`#EXT-X-CUE-OUT` / interstitial HLS**, lọc mục tài trợ API, tùy chọn **ẩn bài nghe thử Go+ 30 giây**, và gắn nhãn **`PREVIEW 30S`** minh bạch cho bài khóa Widevine/PlayReady CENC DRM |
+| **Bộ phát âm thanh & Chuyển bài thông minh** | **Apple-Style Smart Crossfade** (cắt lặng đầu/cuối RMS Silence Trim + cắt trầm bài cũ Per-Player Outgoing Bass-Swap), nạp trước **Gapless**, đệm đĩa streaming (`64 KB`), AAC `256kbps`/`160kbps` (Go+ không DRM), MP3, Ogg Opus thuần Rust, AES-128-CBC `encrypted-hls` & MPEG-TS PES, tua bất đồng bộ không khóa tiếng, hỗ trợ **`8kHz..192kHz`** cho Bluetooth HFP / studio DAC & tự nối lại WASAPI |
+| **DSP, Karaoke Lyrics & Now Playing** | **WSOLA Lock-Pitch Time-Stretch** (`0.50x`–`2.00x`, giữ cao độ hoặc `Nightcore` / `Slowed`), **Equalizer 10 dải** (`31 Hz`–`16 kHz`) kèm Auto-Headroom + **Custom EQ Presets**, **Chuẩn hóa âm lượng (Loudness Normalization)**, **Hẹn giờ tắt (Sleep Timer)**, **Lời bài hát Karaoke đồng bộ (`LRCLib`)**, **Thanh tua Waveform**, **Ảnh bìa HD `500×500`** |
+| **Thư viện, Hàng đợi & Nghe Offline** | **Ghim tải nhạc Offline (Pinned Offline Downloads)**, **Kéo thả sắp xếp Queue**, **Chỉnh sửa Playlist** (tạo/đổi tên/sắp xếp/thêm/xóa bài), **Khôi phục phiên nghe (Session Restore)**, **Lịch sử nghe (History)**, lọc nhanh & đồng bộ Liked Tracks |
+| **Tương thích Máy yếu & Đa thiết bị** | **Windows Native (`motly-scl.exe`)** + **Android Native (`Android 7.0+`, `universal` / `arm64-v8a` / 32-bit `armeabi-v7a`, không WebView)**, tự nhận diện **`Low-Spec Mode`** (`<3 GiB` RAM / `<=2` nhân / hạ cấp **OpenGL 2.1**), giao diện co giãn **`640×440` netbook & `720p`**, font dự phòng Tiny10/CJK, song ngữ **English / Tiếng Việt** tức thì, System Tray `0%` CPU & phím Media SMTC |
 
 ---
 
 ## Hướng dẫn sử dụng nhanh
 
-1. Tải tệp `motly-scl.exe` tại trang [Releases](https://github.com/motly-suana/MotlySCL/releases/latest) (một tệp chạy Windows x64 MSVC duy nhất, không cần cài đặt — kiểm tra chéo với `SHA256SUMS.txt` hoặc xem [Kết quả quét VirusTotal](https://www.virustotal.com/gui/file/9489b3900db418d0ab7fed99daea2def17c4676ba38845fea083bdc41bb9b7dc)).
-2. Mở `motly-scl.exe`. Bạn có thể tìm kiếm và nghe ngay các bài hát công khai, hoặc đăng nhập để đồng bộ Liked Tracks, Playlists và nghe các luồng không DRM theo quyền tài khoản SoundCloud của bạn (**hỗ trợ một phần Go+**: bài Go+ không khóa CENC phát full 256kbps; bài khóa Widevine/PlayReady CENC phát thử 30s chính chủ kèm nhãn `PREVIEW 30S`).
+Tải bản dựng chính thức mới nhất tại **[GitHub Releases (`HouseOfBalance/Soundcloud_Rust`)](https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest)** và đối chiếu mã băm trong `SHA256SUMS.txt`:
+
+### Windows Desktop (`motly-scl.exe`)
+1. Tải **`motly-scl.exe`** (một tệp chạy Windows x64 MSVC Portable duy nhất — không cần cài đặt hay WebView2).
+2. Mở `motly-scl.exe`. Bạn có thể tìm nhạc qua **YouTube Music** hoặc **SoundCloud**, dán link **Spotify / YouTube** bất kỳ để nhập playlist/bài hát, hoặc đăng nhập để đồng bộ Liked Tracks, Playlists và luồng chất lượng cao trên tài khoản SoundCloud.
+
+### Android (`Android 7.0+` / `API 24+`, Không dùng WebView)
+1. Tải tệp APK đã ký số phù hợp với điện thoại của bạn tại **[Bản phát hành mới nhất](https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest)**:
+   - **`motly-scl-android-arm64-v8a.apk`** — Bản gọn nhẹ khuyên dùng cho hầu hết điện thoại Android 64-bit hiện nay.
+   - **`motly-scl-android-armeabi-v7a.apk`** — Bản chuyên biệt tối ưu cho điện thoại 32-bit đời cũ hoặc máy RAM thấp.
+   - **`motly-scl-android-universal.apk`** — Bản gộp đa kiến trúc cài được trên mọi thiết bị ARM.
+2. Mở tệp `.apk` trên máy để cài đặt và nghe nhạc trực tiếp với nhân phân giải Rust JNI + trình phát nền phần cứng `Media3` cùng điều khiển trên màn hình khóa.
 
 ### Đăng nhập (Phân theo trình duyệt & Motly Auth API)
 
-Vào **Settings -> Account & General** (hoặc bấm **Sign in with SoundCloud** ở tab Likes/Playlists) và chọn đúng tab trình duyệt của bạn:
+Vào **Settings -> Account & General** (hoặc bấm **Sign in with SoundCloud**) và chọn phương thức thuận tiện nhất:
 
-1. **Chrome / Edge / Brave & Mọi trình duyệt (Khuyên dùng):** Bấm **Sign in with SoundCloud (Browser Allow)** để xác thực qua máy chủ chính `https://motlysuana.org` (tự động chuyển sang máy chủ dự phòng khi cần, hoặc bấm **Use Backup Auth Server** để chọn thủ công).
-2. **Firefox / Zen / LibreWolf / Floorp / Waterfox:** Bấm **Auto-Import Firefox / Zen Cookie** để đọc bản sao tạm an toàn lấy `oauth_token` trực tiếp mà không khóa trình duyệt.
-3. **Nhập Token thủ công (`oauth_token` / Smart Paste qua F12):** Đăng nhập [soundcloud.com](https://soundcloud.com), nhấn `F12` -> **Application** (Chrome/Edge) hoặc **Storage** (Firefox) -> **Cookies**, sao chép `oauth_token` (hoặc dán nguyên chuỗi Cookie / cURL / JSON) rồi bấm **Sign In**.
+1. **Đăng nhập 1-click qua trình duyệt (Khuyên dùng trên Chrome / Edge / Brave / Điện thoại):** Xác thực qua cổng OAuth 2.1 + PKCE mã nguồn mở `https://motlysuana.org` (tự động chuyển đổi sang máy chủ dự phòng khi cần).
+2. **Firefox / Zen / LibreWolf / Floorp / Waterfox (Desktop):** Bấm **Auto-Import Firefox / Zen Cookie** để đọc bản sao tạm an toàn lấy `oauth_token` mà không khóa trình duyệt.
+3. **Nhập Token thủ công (`oauth_token` / Smart Paste qua F12):** Đăng nhập [soundcloud.com](https://soundcloud.com), sao chép `oauth_token` trong Cookies (hoặc dán nguyên chuỗi Cookie / cURL / JSON) rồi bấm **Sign In**.
 
-Thông tin đăng nhập được lưu cục bộ tại `%APPDATA%\MotlySCL\MotlySCL\config\config.json` (hoặc ngay cạnh `motly-scl.exe` nếu bạn tạo sẵn tệp `config.json` cùng thư mục để dùng chế độ Portable).
+Trên Windows, cấu hình được lưu tại `%APPDATA%\MotlySCL\MotlySCL\config\config.json` (hoặc ngay cạnh `motly-scl.exe` nếu bạn tạo tệp `config.json` rỗng cùng thư mục để chạy chế độ Portable).
 
 ---
 
 ## Quyền riêng tư & Bảo mật
 
-MotlySCL được thiết kế để cộng đồng có thể kiểm chứng hoàn toàn cả mã nguồn ứng dụng desktop lẫn máy chủ OAuth đi kèm — xem chi tiết đầy đủ mô hình tin cậy, danh sách kết nối mạng và kênh báo cáo lỗ hổng mật tại **[Chính sách Bảo mật (`SECURITY.md`)](SECURITY.md)**:
+MotlySCL được thiết kế minh bạch để cộng đồng kiểm chứng toàn diện từ ứng dụng Windows, ứng dụng Android tới cổng xác thực OAuth — xem chi tiết tại **[Chính sách Bảo mật (`SECURITY.md`)](SECURITY.md)**:
 
 - **Cơ chế hoạt động của `motlysuana.org` (Motly Auth API) — Mã nguồn mở 100%:**
-  - Luồng SoundCloud OAuth 2.1 + PKCE yêu cầu `SC_CLIENT_SECRET` ở phía server để đổi authorization code và làm mới refresh token dùng một lần, nhằm tránh nhúng secret vào file `.exe`.
-  - Toàn bộ mã nguồn gateway đã được công khai theo giấy phép GPL-3.0 tại [`motly-suana/motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (viết thuần thư viện chuẩn Go `net/http`, không framework ngoài).
-  - **Không ghi log token/query & chính sách header chặt:** Gateway không ghi access token, refresh token hay query string (chứa `code`/`state` OAuth) vào log; trả header `Cache-Control: no-store` và `Referrer-Policy: no-referrer`; chặn SSRF bằng allowlist tên miền SoundCloud; và `GET /tracks/{urn}/stream` trả HTTP `302` chuyển hướng thẳng về CDN của SoundCloud nên luồng âm thanh không đi qua `motlysuana.org`.
-  - **Mã hóa phiên & thu hồi tức thì:** Token phục vụ làm mới phiên được mã hóa lưu trữ bằng **AES-256-GCM**, gắn với `session_id` ngẫu nhiên (khóa cứng theo host `motlysuana.org`, không gửi nhầm sang máy chủ dự phòng) và bị xóa ngay phía server qua `POST /auth/logout` khi bạn đăng xuất. Bạn cũng có thể tự host `motly-auth-api` bằng Docker hoặc Fly.io.
-- **Chế độ không qua máy chủ trung gian (Kết nối thẳng SoundCloud):** Nếu bạn muốn hoàn toàn không đi qua Auth API, hãy dùng **Auto-Import Firefox / Zen** hoặc dán thẳng `oauth_token` (`F12` / Smart Paste). Lúc này MotlySCL chỉ giao tiếp trực tiếp với `soundcloud.com`, `api-v2.soundcloud.com` và CDN của SoundCloud qua TLS (`rustls`).
-- **Minh bạch kết nối mạng:** MotlySCL **không chứa telemetry, không gửi báo cáo lỗi ngầm, không tự động cập nhật nền và không tải công cụ media bên ngoài**. Luồng âm thanh chỉ kết nối tới hệ thống chính thức của SoundCloud (cùng cổng OAuth bạn chọn nếu dùng đăng nhập 1-click Browser Allow).
-- **Mã hóa token cục bộ (`Windows DPAPI`):** Trên Windows, `oauth_token` và `oauth_session_id` trong `config.json` được tự động mã hóa khi lưu trữ bằng **Windows DPAPI** (`CryptProtectData` với cờ `CRYPTPROTECT_UI_FORBIDDEN`, định dạng `dpapi:v1:`) gắn chặt với tài khoản người dùng Windows hiện tại.
+  - Luồng SoundCloud OAuth 2.1 + PKCE yêu cầu `SC_CLIENT_SECRET` khi đổi mã xác thực và làm mới refresh token, nên gateway đảm nhiệm bước này để không bao giờ phải nhúng secret vào tệp `.exe` hay `.apk`.
+  - Mã nguồn gateway công khai theo giấy phép GPL-3.0 tại [`motly-suana/motly-auth-api`](https://github.com/motly-suana/motly-auth-api) (viết thuần thư viện chuẩn Go `net/http`).
+  - **Không ghi log token/query & chống SSRF:** Không bao giờ ghi access/refresh token hay query string OAuth vào log; áp dụng `Cache-Control: no-store` và `Referrer-Policy: no-referrer`; khóa allowlist tên miền SoundCloud; và `GET /tracks/{urn}/stream` trả HTTP `302` thẳng về CDN của SoundCloud nên dữ liệu âm thanh không đi qua `motlysuana.org`.
+  - **Mã hóa phiên & thu hồi tức thì:** Token làm mới phiên được mã hóa bằng **AES-256-GCM**, khóa cứng theo host và xóa ngay lập tức qua `POST /auth/logout` khi đăng xuất.
+- **Chế độ kết nối trực tiếp (Không qua trung gian):** Khi dùng **Auto-Import Firefox / Zen** hoặc dán trực tiếp `oauth_token`, ứng dụng kết nối thẳng tới máy chủ chính thức qua TLS (`rustls`), hoàn toàn không gọi `motlysuana.org`.
+- **Minh bạch kết nối mạng:** Không chứa telemetry, không gắn SDK theo dõi, không gửi báo cáo lỗi ngầm và không tự cập nhật nền.
+- **Bảo vệ Token cục bộ:** Trên Windows, `oauth_token` và `oauth_session_id` trong `config.json` được mã hóa bằng **Windows DPAPI** (`CryptProtectData`, định dạng `dpapi:v1:`) gắn chặt với tài khoản Windows hiện tại; trên Android, thông tin phiên nằm trong vùng lưu trữ riêng cô lập của ứng dụng.
 
 ---
 
-## Lộ trình phát triển tới v2.0
+## Lộ trình phát triển
 
-Tham khảo các chuẩn tính năng từ [`ytm-rs`](https://github.com/grapedjuice/ytm-rs) và [`soundcloud_mod`](https://github.com/LazerProOk1/soundcloud_mod) để mở rộng hệ sinh thái thuần Rust:
+### `v1.7` — Mã hóa Token cục bộ & Chuẩn hóa bản dựng MSVC
+- [x] **Mã hóa token bằng Windows DPAPI (`v1.7.0` / `v1.7.1`):** Tự động mã hóa `oauth_token` và `oauth_session_id` bằng **Windows DPAPI** (`CryptProtectData`), hoàn thiện pipeline biên dịch Windows MSVC và gắn nhãn `PREVIEW 30S` cho bài Go+ khóa Widevine CENC.
 
-### `v1.7` — Bảo mật cục bộ, Discord RPC & Mini Player
-- [x] **Mã hóa token bằng Windows DPAPI (`v1.7.0` / `v1.7.1`):** Tự động mã hóa `oauth_token` và `oauth_session_id` trong `config.json` bằng **Windows DPAPI** (`CryptProtectData`) gắn với người dùng Windows hiện tại (`Secret Service`/Keychain sẽ đi cùng bản Unix ở `v1.8`). Bản `v1.7.1` bổ sung build native Windows MSVC và phát thử `PREVIEW 30S` rõ ràng cho bài Go+ khóa Widevine CENC.
-- [ ] **Discord Rich Presence & Last.fm / ListenBrainz Scrobbling:** Hiển thị bài đang nghe, ảnh bìa và thời gian thực lên Discord cùng hỗ trợ scrobble tùy chọn.
-- [ ] **Chế độ Mini Player & Tùy biến phím tắt toàn cục:** Thanh phát thu gọn nổi trên màn hình (`Ctrl+M`) và cài đặt lại tổ hợp phím tắt hệ thống.
+### `v1.8`–`v1.9` — Smart Crossfade, Chuỗi DSP nâng cao, Nghe Offline & Karaoke Lyrics
+- [x] **Gapless Playback, Apple-Style Smart Crossfade & Chuẩn hóa âm lượng:** Nạp trước bài kế tiếp không ngắt quãng, Smart Crossfade kiểu Apple (cắt khoảng lặng RMS đầu/cuối + Outgoing Bass-Swap), chuẩn hóa âm lượng Loudness Normalization, WSOLA Lock-Pitch Time-Stretch (`Nightcore` / `Slowed`), lưu Custom EQ Presets và hẹn giờ tắt Sleep Timer.
+- [x] **Tải Offline, Quản lý Queue, Chỉnh sửa Playlist & Lịch sử nghe:** Ghim tải bài hát nghe ngoại tuyến (Pinned Offline Downloads), kéo thả sắp xếp hàng đợi, tạo/sửa playlist, tự khôi phục phiên nghe (Session Restore) và xem Lịch sử nghe (History).
+- [x] **Lời bài hát Karaoke đồng bộ (`LRCLib`), Thanh tua Waveform & Ảnh bìa HD `500×500`:** Hiển thị lyric chạy theo từng câu ở màn hình Now Playing, thanh tua sóng âm trực quan và ảnh bìa chất lượng cao `500×500`.
 
-### `v1.8` — Hỗ trợ đa nền tảng Linux & macOS
-- [ ] **Bản cài Linux chính thức (`AppImage`, `.deb`, `.rpm`):** Chạy thuần X11 / Wayland trên nền Rust `egui`/`winit`/`glutin`/`cpal` (không WebKitGTK), tích hợp phím media **MPRIS D-Bus** và System Tray (`StatusNotifierItem`).
-- [ ] **Bản macOS (`.app` Universal):** Hỗ trợ thanh menu và phím media chuẩn `MPNowPlayingInfoCenter`.
-- [ ] **Thông báo cập nhật tùy chọn (Opt-in):** Kiểm tra phiên bản mới từ GitHub Releases ngay trong mục About khi người dùng bật.
+### `v2.0`–`v2.1` — YouTube Music Search, Automix, Nhập link Spotify/YouTube & Chặn Quảng cáo
+- [x] **Tìm kiếm chính thức YouTube Music, Automix Radio & Hồ sơ `TasteProfile`:** Bộ phân giải tìm kiếm bài gốc YouTube Music, đài phát tiếp vô tận Automix Radio, hồ sơ hành vi cục bộ `TasteProfile` kiểu Spotify (phạt điểm khi skip `<20s`), trang Home Stream & Trending Charts, cùng bộ lọc chống trùng bài Cover (`Anti-Cover Canonical Song Deduplicator`).
+- [x] **Nhập Playlist/Album/Track từ Spotify & YouTube không cần API key:** Dán trực tiếp đường dẫn công khai từ Spotify hoặc YouTube / YouTube Music để đối khớp và nhập ngay trong ứng dụng.
+- [x] **Lá chắn chặn Quảng cáo, Bài tài trợ & Lọc Preview thuần Rust:** Tự bóc tách đoạn quảng cáo `#EXT-X-CUE-OUT` / interstitial HLS, lọc mục quảng bá API và tùy chọn ẩn bài nghe thử Go+ 30 giây.
 
-### `v1.9` — Trình phát nâng cao, Lưu Offline & Lời bài hát
-- [ ] **Gapless Playback, Crossfade & Chuẩn hóa âm lượng:** Nạp trước bài kế tiếp phát liền mạch không ngắt quãng, chuyển bài mượt crossfade, cân bằng âm lượng ReplayGain / EBU R128, lặp đoạn A-B và hẹn giờ tắt (Sleep Timer).
-- [ ] **Chỉnh sửa Playlist, Kéo thả Queue & Nghe Offline:** Kéo thả sắp xếp hàng đợi/playlist, ghim playlist ra sidebar, đổi ảnh bìa playlist và tải/đồng bộ Likes & Playlists nghe ngoại tuyến.
-- [ ] **Lời bài hát đồng bộ (`LRCLib`) & Visualizer âm thanh:** Hiển thị lyric chạy theo thời gian thực và thanh phổ tần số GPU nhẹ ở màn hình Now Playing.
+### `v2.2` — Phát hành Android Native & Tối ưu Máy yếu (Potato-PC / Điện thoại 32-bit)
+- [x] **Bản cài Android Native đã ký số (`universal`, `arm64-v8a`, `armeabi-v7a`):** Hỗ trợ Android 7.0+ (`API 24+`) với nhân Rust JNI dùng chung + phát nền phần cứng `Media3` (không dùng WebView), có riêng gói `armeabi-v7a` 32-bit siêu nhẹ cho máy đời cũ.
+- [x] **Tương thích sâu cho Potato-PC & Phần cứng cũ:** Tự động kích hoạt `Low-Spec Mode` (`<3 GiB` RAM / `<=2` nhân CPU / GPU OpenGL 2.1 cũ), giao diện co giãn tới `640×440` netbook & `720p`, hỗ trợ dải tần số `8kHz..192kHz` (Bluetooth HFP / studio DAC) và font dự phòng cho Tiny10 / CJK.
 
-### `v2.0` — Khám phá âm nhạc, Theme Engine & Hệ sinh thái mở
-- [ ] **Trang Khám phá cá nhân hóa & Radio vô tận:** Bảng xếp hạng theo thể loại, gợi ý nhạc theo gu nghe và tự động phát tiếp Track / Artist Radio.
-- [ ] **Nhập thư viện từ nền tảng khác & Bộ chỉnh Theme tự do:** Nhập playlist/bài thích (Spotify / CSV), tùy biến bảng màu / `theme.conf` cùng hiệu ứng kính Mica/Acrylic trên Windows 11.
-- [ ] **Tự cập nhật tùy chọn & Đa ngôn ngữ cộng đồng:** Cập nhật trực tiếp trong app (Windows Portable / Linux AppImage) và mở rộng thêm các ngôn ngữ mới ngoài Tiếng Anh & Tiếng Việt.
+### `v2.3+` — Mở rộng Linux, macOS & Hệ sinh thái Desktop
+- [ ] **Bản cài Linux (`AppImage`, `.deb`, `.rpm`) & macOS (`.app` Universal) chính thức:** Hỗ trợ X11 / Wayland thuần Rust (`egui`/`winit`/`glutin`/`cpal`, không WebKitGTK) kèm MPRIS D-Bus + `Secret Service`, và thanh menu macOS + `MPNowPlayingInfoCenter` + Keychain.
+- [ ] **Discord Rich Presence & Last.fm / ListenBrainz Scrobbling:** Hiển thị bài đang phát lên Discord và đồng bộ lịch sử nghe tùy chọn.
+- [ ] **Mini Player thu gọn, Đổi phím tắt toàn cục & Gói Theme cộng đồng:** Thanh phát nổi (`Ctrl+M`), tùy biến tổ hợp phím hệ thống, bộ màu `theme.conf` và kiểm tra bản mới tùy chọn từ GitHub Releases.
 
 ---
 
-## Phím tắt
+## Phím tắt (Windows Desktop)
 
 | Phím tắt | Chức năng |
 | :--- | :--- |
@@ -179,9 +193,9 @@ Tham khảo các chuẩn tính năng từ [`ytm-rs`](https://github.com/grapedju
 
 ## Biên dịch từ mã nguồn
 
-MotlySCL sử dụng hoàn toàn các thư viện thuần Rust (`rustls-tls`, không phụ thuộc OpenSSL/native-tls), đính kèm `desktop/Cargo.lock` để đảm bảo tái lập bản dựng (`--locked`), hỗ trợ biên dịch trực tiếp trên Windows MSVC hoặc cross-compile từ Linux.
+MotlySCL sử dụng hoàn toàn ngăn xếp mạng và TLS thuần Rust (`rustls-tls`, không phụ thuộc OpenSSL/native-tls) trên cả hai nền tảng Windows và Android.
 
-### Biên dịch trực tiếp trên Windows (MSVC — Bản phát hành chính thức)
+### Biên dịch trực tiếp trên Windows (MSVC — Bản Desktop chính thức)
 
 Yêu cầu cài sẵn toolchain Rust MSVC và Windows SDK (`rc.exe`, đi kèm Visual Studio Build Tools C++):
 
@@ -206,13 +220,30 @@ cargo build --release --locked --target x86_64-pc-windows-gnu
 
 Tệp thực thi đầu ra: `desktop/target/x86_64-pc-windows-gnu/release/motly-scl.exe`
 
+### Biên dịch tệp `.apk` cho Android (Rust JNI + Gradle)
+
+Yêu cầu JDK 17, Android SDK + NDK, Gradle 8.9+ và `cargo-ndk`:
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo install cargo-ndk
+
+cd android/rust-core
+cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+
+cd ..
+gradle assembleRelease --no-daemon
+```
+
+Thư mục APK đầu ra: `android/app/build/outputs/apk/release/`
+
 ---
 
 ## Miễn trừ trách nhiệm & Nhãn hiệu
 
-**MotlySCL** (cùng cổng xác thực tùy chọn [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) / `motlysuana.org`) là **dự án mã nguồn mở độc lập, không chính thức**. Dự án **không liên kết, không trực thuộc, không được tài trợ, chứng thực hay bảo trợ bởi SoundCloud Global Limited & Co. KG** ("SoundCloud").
+**MotlySCL** (cùng cổng xác thực tùy chọn [`motly-auth-api`](https://github.com/motly-suana/motly-auth-api) / `motlysuana.org`) là **dự án mã nguồn mở độc lập, không chính thức**. Dự án **không liên kết, không trực thuộc, không được tài trợ, chứng thực hay bảo trợ bởi SoundCloud Global Limited & Co. KG ("SoundCloud"), Google LLC ("YouTube" / "YouTube Music") hay Spotify AB ("Spotify")**.
 
-Mọi nhãn hiệu, logo, tên thương mại và tên sản phẩm — bao gồm **SoundCloud** và **SoundCloud Go+** — đều thuộc quyền sở hữu của các chủ sở hữu tương ứng và chỉ được dùng để chỉ định khả năng tương thích dịch vụ. MotlySCL chỉ truy cập các luồng âm thanh, bản nghe thử chính thức và tính năng tài khoản mà hệ thống SoundCloud cho phép đối với phiên hiện tại; người dùng tự chịu trách nhiệm tuân thủ Điều khoản Sử dụng của SoundCloud.
+Mọi nhãn hiệu, logo, tên thương mại và tên sản phẩm — bao gồm **SoundCloud**, **SoundCloud Go+**, **YouTube Music** và **Spotify** — đều thuộc quyền sở hữu của các chủ sở hữu tương ứng và chỉ được dùng để mô tả khả năng tương thích. Người dùng tự chịu trách nhiệm tuân thủ Điều khoản Sử dụng của từng dịch vụ.
 
 ---
 

@@ -18,3 +18,14 @@ Thumbs.db
 .vscode/
 .serena/
 Screenshot*.png
+
+# Android & JNI build artifacts
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+android/rust-core/target/
+android/app/src/main/jniLibs/
