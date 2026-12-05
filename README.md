@@ -53,8 +53,8 @@
 | **Memory (Minimized to Tray, Windows)** | **5.2 MB** (`0%` CPU) | Browser process stays resident | Embedded Chromium / WebView2 stays resident |
 | **Memory (Open Window / Playback)** | **< 80 MB** (typically `35–78 MB`) | Full browser tab + JS VM + media stack | Embedded browser renderer + audio process |
 | **Windows Native Package** | **Single portable `motly-scl.exe`** (`~10 MiB`, OpenGL 3.3 / 2.1 fallback) | Browser required | Full runtime installer |
-| **Android Native Packages (`API 24+`)** | **`motly-scl-android-universal.apk`**, **`arm64-v8a`**, & **`armeabi-v7a`** (32-bit phones) | Mobile browser tab | WebView / hybrid runtime |
-| **Runs a Web Browser / WebView Inside** | **No** (Native Rust OpenGL on Windows · Native Compose + Rust JNI on Android) | Yes | Yes |
+| **Android Native Packages (`API 24+`)** | **`motly-scl-android-universal.apk`** (`5.7 MB`), **`arm64-v8a`** (`3.9 MB`), & **`armeabi-v7a`** (`3.5 MB`, 32-bit phones) | Mobile browser tab | WebView / hybrid runtime |
+| **Runs a Web Browser / WebView Inside** | **No** (Native Rust OpenGL on Windows · Native Android Views + Rust JNI on Android) | Yes | Yes |
 
 | State | Windows Task Manager Capture |
 | :--- | :--- |
@@ -67,7 +67,7 @@
 
 ## Overview
 
-MotlySCL (`v2.2`) is an ultra-lightweight native music player engineered around pure Rust — shipping as both a **single-file Windows desktop client** (`winit`, `glutin`, `egui_glow`/`egui`, `rodio`/`symphonia`, `rustls`) and a **native Android 7.0+ (`API 24+`) app** (`Rust JNI` core + Kotlin/Jetpack Compose UI + hardware `Media3` background playback, supporting both 64-bit `arm64-v8a` and weak 32-bit `armeabi-v7a` devices). Neither build embeds Electron, Chromium, or WebView.
+MotlySCL (`v2.2`) is an ultra-lightweight native music player engineered around pure Rust — shipping as both a **single-file Windows desktop client** (`winit`, `glutin`, `egui_glow`/`egui`, `rodio`/`symphonia`, `rustls`) and a **native Android 7.0+ (`API 24+`) app** (`Rust JNI` core + lightweight Kotlin/Android Views UI + dual-`MediaPlayer` `MediaSessionCompat` background service, supporting both 64-bit `arm64-v8a` and weak 32-bit `armeabi-v7a` devices in a `3.5–3.9 MB` APK). Neither build embeds Electron, Chromium, or WebView.
 
 - **YouTube Music Official Search, Automix Radio & Keyless Spotify/YouTube Importer:** Toggle **YouTube Music Official Search** alongside raw SoundCloud search to find official studio releases first, enjoy endless **YouTube Music Automix Radio** blended with a **Spotify-style local behavioral `TasteProfile`** (`<20s` early-skip penalty) and **Anti-Cover Canonical Song Deduplicator** (filtering duplicate covers, karaoke, sped-up/remix clones), and paste any public **Spotify or YouTube / YouTube Music** playlist, album, or track link to import directly with zero API keys.
 - **Apple-Style Smart Crossfade, WSOLA Pitch-Lock & Pure-Rust DSP:** Features **Apple-style Smart Crossfade** (automatic Intro/Outro RMS silence trimming + per-player outgoing bass-swap so kicks never clash), **WSOLA Lock-Pitch Time-Stretch** (`0.50x`–`2.00x` with independent `Nightcore` / `Slowed` pitch/speed behavior), **10-band Graphic Equalizer** with **Custom EQ Presets** and Auto-Headroom anti-clip, **Loudness Normalization**, **Gapless Playback**, and **Sleep Timer**.
@@ -120,10 +120,10 @@ Download the latest signed binaries from **[GitHub Releases (`HouseOfBalance/Sou
 
 ### Android (`Android 7.0+` / `API 24+`, Zero WebView)
 1. Download the signed APK matching your phone from **[Latest Release](https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest)**:
-   - **`motly-scl-android-arm64-v8a.apk`** — Recommended slim build for modern 64-bit Android phones.
-   - **`motly-scl-android-armeabi-v7a.apk`** — Dedicated lightweight 32-bit build for older or low-RAM budget phones.
-   - **`motly-scl-android-universal.apk`** — Combined multi-ABI package that installs on any ARM device.
-2. Open the `.apk` on your device to install and start streaming with native Rust JNI resolution + hardware `Media3` background playback and lock-screen notification controls.
+   - **`motly-scl-android-arm64-v8a.apk`** (`~3.9 MB`) — Recommended slim build for modern 64-bit Android phones.
+   - **`motly-scl-android-armeabi-v7a.apk`** (`~3.5 MB`) — Dedicated lightweight 32-bit build for older or low-RAM budget phones.
+   - **`motly-scl-android-universal.apk`** (`~5.7 MB`) — Combined multi-ABI package that installs on any ARM device.
+2. Open the `.apk` on your device to install and start streaming with native Rust JNI resolution + hardware dual-`MediaPlayer` background playback and `MediaSession` lock-screen/Bluetooth controls.
 
 ### Signing In (Browser-Guided Login & Motly Auth API)
 
@@ -168,7 +168,7 @@ MotlySCL is built to be auditable end-to-end across the Windows desktop client, 
 - [x] **Pure-Rust Native Ad, Promo & Preview Shield:** Lock-free `#EXT-X-CUE-OUT` / interstitial HLS ad-pod stripper, promoted API item filter, and optional 30s Go+ preview track filter.
 
 ### `v2.2` — Native Android Release & Potato-PC / Weak-Device Hardening
-- [x] **Signed Native Android APKs (`universal`, `arm64-v8a`, `armeabi-v7a`):** Android 7.0+ (`API 24+`) native app powered by a shared Rust JNI core + hardware `Media3` background playback (zero WebView), including 32-bit `armeabi-v7a` support for older weak phones.
+- [x] **Signed Native Android APKs (`universal`, `arm64-v8a`, `armeabi-v7a`):** Android 7.0+ (`API 24+`) native app powered by a shared Rust JNI core + dual-`MediaPlayer` `MediaSessionCompat` background playback (zero WebView), including a `3.5 MB` 32-bit `armeabi-v7a` build for older weak phones.
 - [x] **Potato-PC & Legacy Hardware Compatibility:** Auto-detected `Low-Spec Mode` (`<3 GiB` RAM / `<=2` CPU cores / legacy OpenGL 2.1 GPUs), responsive `640×440` netbook & `720p` UI, `8kHz..192kHz` Bluetooth HFP / studio DAC support, and Tiny10 / CJK fallback fonts.
 
 ### `v2.3+` — Desktop Cross-Platform & Ecosystem Extensions

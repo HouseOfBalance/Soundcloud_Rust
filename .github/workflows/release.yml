@@ -69,14 +69,31 @@ jobs:
           workspaces: android/rust-core -> target
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Build Rust JNI libraries
         working-directory: android/rust-core
-        run: cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+            if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+              export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+            else
+              NDK_DIR=$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+              if [ -z "$NDK_DIR" ]; then
+                yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264"
+                NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+              fi
+              export ANDROID_NDK_HOME="$NDK_DIR"
+            fi
+          fi
+          echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/*/libmotly_core.so
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -92,13 +109,14 @@ jobs:
           if [ ! -f android/app/release-keystore.jks ]; then
             keytool -genkeypair -v \
               -keystore android/app/release-keystore.jks \
+              -storetype PKCS12 \
               -alias motly \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
               -storepass motlyscl \
               -keypass motlyscl \
-              -dname "CN=MotlySCL,O=Motlysuana,C=VN"
+              -dname "CN=MotlySCL, OU=Mobile, O=MotlySuana, L=Hanoi, S=HN, C=VN"
           fi
 
       - name: Assemble signed Android release APKs

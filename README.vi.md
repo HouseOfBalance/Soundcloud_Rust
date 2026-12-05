@@ -53,8 +53,8 @@
 | **RAM (Thu nhỏ xuống Khay hệ thống, Windows)** | **5.2 MB** (`0%` CPU) | Tiến trình trình duyệt vẫn chạy nền | Runtime Chromium / WebView2 vẫn thường trực |
 | **RAM (Khi mở cửa sổ / Phát nhạc)** | **Dưới 80 MB** (thường `35–78 MB`) | Nguyên tab trình duyệt + JS VM + media stack | Tiến trình trình duyệt nhúng + âm thanh |
 | **Bản Windows Native** | **1 tệp `motly-scl.exe` Portable duy nhất** (`~10 MiB`, OpenGL 3.3 / hạ cấp 2.1) | Cần có trình duyệt | Bộ cài kèm runtime đầy đủ |
-| **Bản Android Native (`API 24+`)** | **`motly-scl-android-universal.apk`**, **`arm64-v8a`** & **`armeabi-v7a`** (máy 32-bit yếu) | Tab trình duyệt di động | Bọc WebView / hybrid runtime |
-| **Chạy nhân trình duyệt / WebView bên trong** | **Không** (Thuần Rust OpenGL trên Windows · Compose + Rust JNI trên Android) | Có | Có |
+| **Bản Android Native (`API 24+`)** | **`motly-scl-android-universal.apk`** (`5.7 MB`), **`arm64-v8a`** (`3.9 MB`) & **`armeabi-v7a`** (`3.5 MB`, máy 32-bit yếu) | Tab trình duyệt di động | Bọc WebView / hybrid runtime |
+| **Chạy nhân trình duyệt / WebView bên trong** | **Không** (Thuần Rust OpenGL trên Windows · Native Android Views + Rust JNI trên Android) | Có | Có |
 
 | Trạng thái | Ảnh chụp thực tế Windows Task Manager |
 | :--- | :--- |
@@ -67,7 +67,7 @@
 
 ## Tổng quan
 
-MotlySCL (`v2.2`) là trình nghe nhạc siêu nhẹ xây dựng xoay quanh lõi thuần Rust — phát hành đồng thời cho **Windows Desktop** (1 tệp `.exe` độc lập dùng `winit` + `glutin` + `egui_glow`/`egui`, `rodio`/`symphonia`, `rustls`) và **Android Native 7.0+ (`API 24+`)** (nhân `Rust JNI` dùng chung + giao diện Kotlin/Jetpack Compose + phát nền phần cứng `Media3`, hỗ trợ cả `arm64-v8a` 64-bit lẫn `armeabi-v7a` cho điện thoại 32-bit cấu hình yếu). Cả hai phiên bản đều loại bỏ hoàn toàn Electron, Chromium và WebView.
+MotlySCL (`v2.2`) là trình nghe nhạc siêu nhẹ xây dựng xoay quanh lõi thuần Rust — phát hành đồng thời cho **Windows Desktop** (1 tệp `.exe` độc lập dùng `winit` + `glutin` + `egui_glow`/`egui`, `rodio`/`symphonia`, `rustls`) và **Android Native 7.0+ (`API 24+`)** (nhân `Rust JNI` dùng chung + giao diện Kotlin/Android Views siêu nhẹ + dịch vụ phát nền phần cứng dual-`MediaPlayer` `MediaSessionCompat`, hỗ trợ cả `arm64-v8a` 64-bit lẫn `armeabi-v7a` 32-bit chỉ `3.5–3.9 MB`). Cả hai phiên bản đều loại bỏ hoàn toàn Electron, Chromium và WebView.
 
 - **Tìm kiếm chính thức YouTube Music, Automix Radio & Nhập link Spotify/YouTube:** Chuyển đổi linh hoạt giữa **YouTube Music Official Search** (ưu tiên bản thu gốc chính thức) và tìm kiếm SoundCloud gốc; tự động nối bài vô tận bằng **YouTube Music Automix Radio** kết hợp hồ sơ hành vi cục bộ **`TasteProfile` kiểu Spotify** (phạt điểm khi chuyển bài sớm `<20s`) và **Bộ khử trùng bài Cover chuẩn hóa (Anti-Cover Canonical Song Deduplicator)** giúp lọc trùng các bản cover/karaoke/sped-up; đồng thời dán trực tiếp mọi link **Spotify hoặc YouTube / YouTube Music** (Playlist, Album, Track) để nhập ngay không cần API key.
 - **Smart Crossfade kiểu Apple, Giữ cao độ WSOLA & Chuỗi DSP thuần Rust:** Trang bị **Apple-Style Smart Crossfade** (tự cắt khoảng lặng đầu/cuối bài bằng RMS Silence Trim + tự động cắt dải trầm bài cũ bằng Outgoing Bass-Swap để tiếng trống không dẫm nhau), **WSOLA Lock-Pitch Time-Stretch** (`0.50x`–`2.00x`, hỗ trợ cả khóa cao độ lẫn kiểu `Nightcore` / `Slowed`), **Equalizer 10 dải** kèm **Custom EQ Presets** và Auto-Headroom chống vỡ tiếng, **Chuẩn hóa âm lượng (Loudness Normalization)**, **Gapless Playback**, và **Hẹn giờ tắt (Sleep Timer)**.
@@ -120,10 +120,10 @@ Tải bản dựng chính thức mới nhất tại **[GitHub Releases (`HouseOf
 
 ### Android (`Android 7.0+` / `API 24+`, Không dùng WebView)
 1. Tải tệp APK đã ký số phù hợp với điện thoại của bạn tại **[Bản phát hành mới nhất](https://github.com/HouseOfBalance/Soundcloud_Rust/releases/latest)**:
-   - **`motly-scl-android-arm64-v8a.apk`** — Bản gọn nhẹ khuyên dùng cho hầu hết điện thoại Android 64-bit hiện nay.
-   - **`motly-scl-android-armeabi-v7a.apk`** — Bản chuyên biệt tối ưu cho điện thoại 32-bit đời cũ hoặc máy RAM thấp.
-   - **`motly-scl-android-universal.apk`** — Bản gộp đa kiến trúc cài được trên mọi thiết bị ARM.
-2. Mở tệp `.apk` trên máy để cài đặt và nghe nhạc trực tiếp với nhân phân giải Rust JNI + trình phát nền phần cứng `Media3` cùng điều khiển trên màn hình khóa.
+   - **`motly-scl-android-arm64-v8a.apk`** (`~3.9 MB`) — Bản gọn nhẹ khuyên dùng cho hầu hết điện thoại Android 64-bit hiện nay.
+   - **`motly-scl-android-armeabi-v7a.apk`** (`~3.5 MB`) — Bản chuyên biệt tối ưu cho điện thoại 32-bit đời cũ hoặc máy RAM thấp.
+   - **`motly-scl-android-universal.apk`** (`~5.7 MB`) — Bản gộp đa kiến trúc cài được trên mọi thiết bị ARM.
+2. Mở tệp `.apk` trên máy để cài đặt và nghe nhạc trực tiếp với nhân phân giải Rust JNI + trình phát nền phần cứng dual-`MediaPlayer` cùng điều khiển `MediaSession` trên màn hình khóa/Bluetooth.
 
 ### Đăng nhập (Phân theo trình duyệt & Motly Auth API)
 
@@ -168,7 +168,7 @@ MotlySCL được thiết kế minh bạch để cộng đồng kiểm chứng t
 - [x] **Lá chắn chặn Quảng cáo, Bài tài trợ & Lọc Preview thuần Rust:** Tự bóc tách đoạn quảng cáo `#EXT-X-CUE-OUT` / interstitial HLS, lọc mục quảng bá API và tùy chọn ẩn bài nghe thử Go+ 30 giây.
 
 ### `v2.2` — Phát hành Android Native & Tối ưu Máy yếu (Potato-PC / Điện thoại 32-bit)
-- [x] **Bản cài Android Native đã ký số (`universal`, `arm64-v8a`, `armeabi-v7a`):** Hỗ trợ Android 7.0+ (`API 24+`) với nhân Rust JNI dùng chung + phát nền phần cứng `Media3` (không dùng WebView), có riêng gói `armeabi-v7a` 32-bit siêu nhẹ cho máy đời cũ.
+- [x] **Bản cài Android Native đã ký số (`universal`, `arm64-v8a`, `armeabi-v7a`):** Hỗ trợ Android 7.0+ (`API 24+`) với nhân Rust JNI dùng chung + phát nền phần cứng dual-`MediaPlayer` `MediaSessionCompat` (không dùng WebView), có riêng gói `armeabi-v7a` 32-bit siêu nhẹ `3.5 MB` cho máy đời cũ.
 - [x] **Tương thích sâu cho Potato-PC & Phần cứng cũ:** Tự động kích hoạt `Low-Spec Mode` (`<3 GiB` RAM / `<=2` nhân CPU / GPU OpenGL 2.1 cũ), giao diện co giãn tới `640×440` netbook & `720p`, hỗ trợ dải tần số `8kHz..192kHz` (Bluetooth HFP / studio DAC) và font dự phòng cho Tiny10 / CJK.
 
 ### `v2.3+` — Mở rộng Linux, macOS & Hệ sinh thái Desktop
