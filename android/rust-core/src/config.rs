@@ -438,6 +438,9 @@ impl AppConfig {
 }
 
 #[cfg(test)]
+pub(crate) static ANDROID_PATH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -456,6 +459,9 @@ mod tests {
 
     #[test]
     fn android_paths_and_config_roundtrip_atomically() {
+        let _guard = ANDROID_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("motly_android_cfg_{}", std::process::id()));
         let files = tmp.join("files");
         let cache = tmp.join("cache");

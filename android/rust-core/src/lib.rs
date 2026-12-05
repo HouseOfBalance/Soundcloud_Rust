@@ -24,20 +24,7 @@ pub mod api;
 #[path = "../../../desktop/src/library/mod.rs"]
 pub mod library;
 
-pub mod audio {
-    #[path = "../../../../desktop/src/audio/cache.rs"]
-    pub mod cache;
-
-    pub mod eq {
-        use serde::{Deserialize, Serialize};
-
-        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-        pub struct CustomEqPreset {
-            pub name: String,
-            pub gains: [f32; 10],
-        }
-    }
-}
+pub mod audio;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -412,8 +399,8 @@ async fn prepare_track_cached_or_stream(
     let _cleanup = InflightCleanup { state, track_id };
 
     // 2. Stream, strip HLS ad pods, decrypt AES-128-CBC, and unwrap MPEG-TS directly to disk.
-    let gen = PREPARE_GENERATION.fetch_add(1, Ordering::Relaxed);
-    let part_path = cache.part_path(track_id, gen);
+    let seq = PREPARE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let part_path = cache.part_path(track_id, seq);
     let guard = register_live(track_id, part_path.clone());
     let sink = DiskStreamSink::create(part_path.clone(), guard.live.clone())?;
     let duration_secs = if duration_ms > 0 {
@@ -1769,9 +1756,6 @@ pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeInvoke<'loca
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    static CORE_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     fn sample_track(id: u64, title: &str, artist: &str) -> Track {
         Track {
@@ -1793,7 +1777,9 @@ mod tests {
 
     #[test]
     fn init_and_invoke_bootstrap_config_history_session_and_taste_dispatch() {
-        let _guard = CORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::config::ANDROID_PATH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("motly_core_test_{}", std::process::id()));
         let files_dir = root.join("files");
         let cache_dir = root.join("cache");
@@ -1811,13 +1797,13 @@ mod tests {
 
         // 2. Partial config patch updates language + crossfade + EQ without clobbering defaults
         let save_raw = invoke_json_str(
-            r#"{"cmd":"save_config","patch":{"language":"vietnamese","crossfade_secs":5.0,"low_spec":true,"hide_preview_tracks":true}}"#,
+            r#"{"cmd":"save_config","patch":{"language":"vietnamese","crossfade_secs":5.0,"low_spec":true,"prefer_hq":false}}"#,
         );
         let saved: Value = serde_json::from_str(&save_raw).expect("save_config json");
         assert_eq!(saved["ok"], true);
         assert_eq!(saved["data"]["config"]["language"], "vietnamese");
         assert_eq!(saved["data"]["config"]["low_spec"], true);
-        assert!(crate::api::adblock::hide_previews_enabled());
+        assert_eq!(saved["data"]["config"]["prefer_hq"], false);
 
         // 3. Record history & listening taste + save session
         let t1 = sample_track(7001, "Tình Yêu Màu Nắng", "Đoàn Thúy Trang");
