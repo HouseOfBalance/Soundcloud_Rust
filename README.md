@@ -2,7 +2,7 @@
 
 <img src="desktop/assets/icon.png" alt="MotlySCL" width="84" height="84" />
 
-# MotlySCL (`v2.2`)
+# MotlySCL (`v2.3`)
 
 **Ultra-lightweight pure Native Rust music client for Windows & Android — SoundCloud streaming, YouTube Music official search & Automix radio, keyless Spotify/YouTube import, and zero WebView/Electron.**
 

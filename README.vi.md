@@ -2,7 +2,7 @@
 
 <img src="desktop/assets/icon.png" alt="MotlySCL" width="84" height="84" />
 
-# MotlySCL (`v2.2`)
+# MotlySCL (`v2.3`)
 
 **Trình nghe nhạc thuần Native Rust siêu nhẹ cho Windows & Android — phát trực tuyến SoundCloud, tìm kiếm chính thức & Automix Radio từ YouTube Music, nhập playlist Spotify/YouTube không cần API key, hoàn toàn không dùng WebView hay Electron.**
 

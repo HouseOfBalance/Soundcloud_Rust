@@ -29,3 +29,6 @@ local.properties
 *.keystore
 android/rust-core/target/
 android/app/src/main/jniLibs/
+
+# Local Graphify AST knowledge graph
+graphify-out/
