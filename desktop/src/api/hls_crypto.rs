@@ -937,7 +937,7 @@ pub fn sanitize_hls_mp3_segment_in_place(buf: &mut Vec<u8>, strip_id3: bool, str
         return;
     }
     if tail_start != write_pos {
-        buf.copy_within(tail_start..buf.len(), write_pos);
+        buf.copy_within(tail_start.., write_pos);
     }
     write_pos += tail_len;
     buf.truncate(write_pos);
