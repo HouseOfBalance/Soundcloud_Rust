@@ -19,8 +19,8 @@ use crate::ui::discover::{DiscoverState, HomeSection};
 use crate::ui::icons::{paint_lucide, LUCIDE_CHEVRON_LEFT, LUCIDE_REFRESH};
 use crate::ui::main_view::MainViewAction;
 use crate::ui::theme::{
-    anim_bool, bold, glass, regular, semibold, with_alpha, ERROR_RED, GREEN_GO, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_bool, bold, ease_out_cubic, glass, regular, semibold, with_alpha, ERROR_RED, GREEN_GO,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::widgets::{
     chip_toggle, empty_state, paint_artwork, paint_liquid_glass_card, paint_spinner, pill_button,
@@ -87,7 +87,7 @@ fn error_label(ui: &mut Ui, err: &str) {
     ui.add_space(6.0);
 }
 
-/// [smart-radio] Sleek Liquid Glass "Smart Radio For You" hero card on the Home tab.
+/// [smart-radio] Studio tonal "Smart Radio For You" hero card on the Home tab.
 fn render_smart_radio_hero(
     ui: &mut Ui,
     state: &DiscoverState,
@@ -102,25 +102,30 @@ fn render_smart_radio_hero(
 
     egui::Frame::NONE
         .fill(Color32::TRANSPARENT)
-        .inner_margin(Margin::symmetric(16, 12))
+        .inner_margin(Margin::symmetric(18, 14))
         .show(ui, |ui| {
-            let card_rect = ui.max_rect().expand2(vec2(16.0, 12.0));
+            let card_rect = ui.max_rect().expand2(vec2(18.0, 14.0));
             let hovered = ui.rect_contains_pointer(card_rect);
-            let hover_t = anim_bool(ui.ctx(), Id::new("motly_smart_radio_hero"), hovered, 0.18);
+            let hover_t = ease_out_cubic(anim_bool(
+                ui.ctx(),
+                Id::new("motly_smart_radio_hero"),
+                hovered,
+                0.18,
+            ));
             paint_liquid_glass_card(ui.painter(), card_rect, 16, hover_t, Some(accent));
             ui.set_width(ui.available_width());
 
             ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
                 ui.painter().rect_filled(
                     icon_rect,
-                    CornerRadius::same(11),
-                    with_alpha(accent, 0.18 + 0.06 * hover_t),
+                    CornerRadius::same(12),
+                    with_alpha(accent, 0.16 + 0.06 * hover_t),
                 );
                 ui.painter().rect_stroke(
                     icon_rect,
-                    CornerRadius::same(11),
-                    Stroke::new(1.0_f32, with_alpha(accent, 0.36)),
+                    CornerRadius::same(12),
+                    Stroke::new(1.0_f32, with_alpha(accent, 0.34)),
                     StrokeKind::Inside,
                 );
                 paint_lucide(
@@ -128,38 +133,39 @@ fn render_smart_radio_hero(
                     ui.painter(),
                     LUCIDE_RADIO,
                     icon_rect.center(),
-                    19.0,
+                    20.0,
                     accent,
                 );
 
-                ui.add_space(4.0);
-                let text_max_w = (ui.available_width() - 186.0).max(150.0);
+                ui.add_space(6.0);
+                let text_max_w = (ui.available_width() - 190.0).max(150.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_max_w);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
                             egui::RichText::new(d.smart_hero_title)
-                                .font(bold(15.0))
+                                .font(bold(16.5))
                                 .color(TEXT_PRIMARY),
                         );
                         egui::Frame::NONE
                             .fill(with_alpha(accent, 0.16))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(6, 2))
+                            .stroke(Stroke::new(1.0_f32, with_alpha(accent, 0.32)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(d.smart_hero_badge)
-                                        .font(semibold(10.0))
+                                        .font(semibold(10.5))
                                         .color(accent),
                                 );
                             });
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(subtitle)
-                                .font(regular(12.0))
+                                .font(regular(12.5))
                                 .color(TEXT_SECONDARY),
                         )
                         .wrap(),
@@ -221,7 +227,7 @@ fn render_imported_section(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             let card_rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-            paint_liquid_glass_card(ui.painter(), card_rect, 14, 0.08, Some(accent));
+            paint_liquid_glass_card(ui.painter(), card_rect, 14, 0.08, None);
             ui.set_width(ui.available_width());
 
             ui.horizontal(|ui| {

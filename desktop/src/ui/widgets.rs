@@ -106,9 +106,9 @@ pub fn paint_liquid_glass_panel(
         painter.rect_filled(
             rect,
             cr,
-            Color32::from_rgba_unmultiplied(13, 14, 20, base_alpha.max(236)),
+            Color32::from_rgba_unmultiplied(11, 13, 19, base_alpha.max(244)),
         );
-        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.11)), StrokeKind::Inside);
+        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.07)), StrokeKind::Inside);
         return;
     }
 
@@ -118,16 +118,16 @@ pub fn paint_liquid_glass_panel(
             offset: [0, 4],
             blur: 32,
             spread: 0,
-            color: with_alpha(art_tint, 0.14),
+            color: with_alpha(art_tint, 0.12),
         };
         painter.add(aura.as_shape(rect, cr));
     }
 
-    // Smoked translucent glass body so underlying animated cover colors refract cleanly
+    // Deep smoked studio body so underlying animated cover colors refract with crisp contrast
     painter.rect_filled(
         rect,
         cr,
-        Color32::from_rgba_unmultiplied(11, 12, 18, base_alpha),
+        Color32::from_rgba_unmultiplied(10, 12, 18, base_alpha),
     );
 
     // [opt-07] Stack-allocated 15-triangle top ~48px sheen + upper-left refraction strip
@@ -152,9 +152,9 @@ pub fn paint_liquid_glass_panel(
                 let nx = ((pt.x - inner.left()) / w).clamp(0.0, 1.0);
                 let fade = (1.0 - (pt.y - inner.top()) / h_band).clamp(0.0, 1.0);
                 let corner = ((1.0 - nx * 0.95) * fade).clamp(0.0, 1.0).powi(2);
-                let top_sheen = fade * fade * 0.055;
+                let top_sheen = fade * fade * 0.035;
 
-                let alpha_tint = corner * 0.15;
+                let alpha_tint = corner * 0.11;
                 let rr = (tint_rgb[0] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let gg = (tint_rgb[1] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
                 let bb = (tint_rgb[2] * alpha_tint + 255.0 * top_sheen).clamp(0.0, 255.0) as u8;
@@ -168,18 +168,18 @@ pub fn paint_liquid_glass_panel(
         }
     }
 
-    // Crisp 1px outer glass rim + inner soft highlight + top bright edge chord
-    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.13)), StrokeKind::Inside);
+    // Subtle 1px outer studio rim + soft top specular chord
+    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.075)), StrokeKind::Inside);
     if rect.width() > r * 2.2 {
         painter.line_segment(
             [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right() - r, rect.top() + 1.0)],
-            Stroke::new(1.0_f32, glass(0.22)),
+            Stroke::new(1.0_f32, glass(0.11)),
         );
     }
 }
 
-/// Paints a sleek rounded Liquid Glass card (`Settings` blocks, dialogs, queue dock)
-/// with bright top glass highlight and smooth hover elevation.
+/// Paints a sleek rounded studio card (`Settings` blocks, dialogs, queue dock)
+/// with clean dark tonal elevation and restrained hairline border.
 pub fn paint_liquid_glass_card(
     painter: &Painter,
     rect: Rect,
@@ -190,27 +190,18 @@ pub fn paint_liquid_glass_card(
     let cr = CornerRadius::same(radius);
     let fill = match accent {
         Some(acc) => lerp_color(
-            Color32::from_rgba_unmultiplied(18, 20, 28, 128),
-            with_alpha(acc, 0.22),
-            0.35 + 0.35 * hover_t,
+            Color32::from_rgba_unmultiplied(18, 21, 31, 175),
+            with_alpha(acc, 0.18),
+            0.45 + 0.30 * hover_t,
         ),
-        None => Color32::from_rgba_unmultiplied(255, 255, 255, (12.0 + 10.0 * hover_t) as u8),
+        None => Color32::from_rgba_unmultiplied(18, 21, 31, (148.0 + 34.0 * hover_t) as u8),
     };
     painter.rect_filled(rect, cr, fill);
     let rim = match accent {
-        Some(acc) => with_alpha(acc, 0.36 + 0.24 * hover_t),
-        None => glass(0.11 + 0.08 * hover_t),
+        Some(acc) => with_alpha(acc, 0.32 + 0.20 * hover_t),
+        None => glass(0.065 + 0.045 * hover_t),
     };
     painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, rim), StrokeKind::Inside);
-    if !low_spec_enabled() {
-        let r = radius as f32;
-        if rect.width() > r * 2.2 {
-            painter.line_segment(
-                [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right() - r, rect.top() + 1.0)],
-                Stroke::new(1.0_f32, glass(0.18 + 0.08 * hover_t)),
-            );
-        }
-    }
 }
 
 fn radial_glow(painter: &Painter, center: Pos2, rx: f32, ry: f32, color: Color32) {
@@ -280,7 +271,7 @@ pub fn paint_artwork(
                 ),
             );
             ui.painter()
-                .rect_stroke(rect, cr, Stroke::new(0.8_f32, glass(0.14)), StrokeKind::Inside);
+                .rect_stroke(rect, cr, Stroke::new(0.8_f32, glass(0.08)), StrokeKind::Inside);
             return;
         }
     }
@@ -304,7 +295,7 @@ pub fn paint_artwork_hero(
                 ),
             );
             ui.painter()
-                .rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.20)), StrokeKind::Inside);
+                .rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.12)), StrokeKind::Inside);
             return;
         }
     }
@@ -400,12 +391,9 @@ pub fn text_elided(
 }
 
 pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> Response {
-    let font = semibold(13.0);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        font,
-        if primary { Color32::WHITE } else { TEXT_PRIMARY },
-    );
+    let font = if primary { bold(13.0) } else { semibold(13.0) };
+    let fg = if primary { Color32::WHITE } else { TEXT_PRIMARY };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let size = galley.size() + vec2(28.0, 14.0);
     let (base_rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -419,9 +407,13 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
     let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
     let r = (rect.height() * 0.5).round() as u8;
     let fill = if primary {
-        lerp_color(with_alpha(accent, 0.90), Color32::WHITE, 0.14 * h)
+        lerp_color(accent, Color32::WHITE, 0.10 * h)
     } else {
-        glass(0.08 + 0.08 * h)
+        lerp_color(
+            Color32::from_rgba_unmultiplied(22, 26, 38, 215),
+            Color32::from_rgba_unmultiplied(32, 38, 54, 230),
+            h,
+        )
     };
     ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
     ui.painter().rect_stroke(
@@ -430,9 +422,9 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
         Stroke::new(
             1.0_f32,
             if primary {
-                glass(0.28 + 0.14 * h)
+                glass(0.18 + 0.08 * h)
             } else {
-                glass(0.14 + 0.10 * h)
+                glass(0.09 + 0.06 * h)
             },
         ),
         StrokeKind::Inside,
@@ -440,7 +432,11 @@ pub fn pill_button(ui: &mut Ui, label: &str, primary: bool, accent: Color32) -> 
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
         galley,
-        if primary { Color32::WHITE } else { TEXT_PRIMARY },
+        if primary {
+            Color32::WHITE
+        } else {
+            lerp_color(TEXT_PRIMARY, Color32::WHITE, h)
+        },
     );
     resp
 }
@@ -454,24 +450,28 @@ pub fn chip_toggle(ui: &mut Ui, label: &str, selected: bool, accent: Color32) ->
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
     let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.16));
-    let sc = if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+    let sc = if resp.is_pointer_button_down_on() { 0.97 } else { 1.0 };
     let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
     let r = (rect.height() * 0.5).round() as u8;
-    let fill = lerp_color(glass(0.07 + 0.06 * h), with_alpha(accent, 0.86), s);
+    let fill = lerp_color(
+        glass(0.045 + 0.04 * h),
+        with_alpha(accent, 0.18 + 0.04 * h),
+        s,
+    );
     ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(r),
         Stroke::new(
             1.0_f32,
-            lerp_color(glass(0.12 + 0.06 * h), glass(0.32), s),
+            lerp_color(glass(0.075 + 0.04 * h), with_alpha(accent, 0.58), s),
         ),
         StrokeKind::Inside,
     );
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
         galley,
-        lerp_color(TEXT_SECONDARY, Color32::WHITE, (h + s).min(1.0)),
+        lerp_color(lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h), Color32::WHITE, s),
     );
     resp
 }
@@ -616,16 +616,25 @@ pub fn track_row(
     let h = ease_out_cubic(anim_bool(ui.ctx(), id.with("h"), pointer_in_row, 0.13));
 
     if is_current {
-        paint_liquid_glass_card(ui.painter(), rect, 11, h, Some(accent));
-    } else if h > 0.01 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(11), glass(0.075 * h));
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            with_alpha(accent, 0.11 + 0.04 * h),
+        );
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(11),
-            Stroke::new(1.0_f32, glass(0.11 * h)),
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, with_alpha(accent, 0.24)),
             StrokeKind::Inside,
         );
+        let bar = Rect::from_center_size(
+            pos2(rect.left() + 4.0, rect.center().y),
+            vec2(3.0, if compact { 18.0 } else { 22.0 }),
+        );
+        ui.painter().rect_filled(bar, CornerRadius::same(2), accent);
+    } else if h > 0.01 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), glass(0.055 * h));
     }
 
     // Track number / live equalizer / play hover indicator
@@ -1014,11 +1023,11 @@ pub fn playlist_card(
         rect.min + vec2(pad, pad - 1.5 * h),
         Vec2::splat(art_side),
     );
-    soft_shadow(ui.painter(), art_rect, 11.0, 16.0, 0.34);
-    paint_artwork(ui, artwork, playlist.artwork_url.as_deref(), art_rect, 11.0);
+    soft_shadow(ui.painter(), art_rect, 10.0, 16.0, 0.34);
+    paint_artwork(ui, artwork, playlist.artwork_url.as_deref(), art_rect, 10.0);
 
-    // Floating Play FAB with spring slide-in
-    let fab_center = pos2(art_rect.right() - 26.0, art_rect.bottom() - 26.0 + 6.0 * (1.0 - h));
+    // Floating high-contrast Play FAB with subtle slide-in
+    let fab_center = pos2(art_rect.right() - 26.0, art_rect.bottom() - 26.0 + 5.0 * (1.0 - h));
     let fab_rect = Rect::from_center_size(fab_center, Vec2::splat(40.0));
     let mut play_clicked = false;
     if h > 0.05 {
@@ -1027,15 +1036,22 @@ pub fn playlist_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(s.play_playlist_tip);
         let fh = ease_out_cubic(anim_bool(ui.ctx(), id.with("fh"), fab_resp.hovered(), 0.12));
-        let r = 19.0 + 2.0 * fh;
-        ui.painter()
-            .circle_filled(fab_center, r, with_alpha(accent, h));
-        ui.painter().circle_stroke(
-            fab_center,
+        let r = 20.0 + fh;
+        soft_shadow(
+            ui.painter(),
+            Rect::from_center_size(fab_center, Vec2::splat(r * 2.0)),
             r,
-            Stroke::new(1.0_f32, glass(0.32 * h)),
+            14.0,
+            0.44 * h,
         );
-        paint_play(ui.painter(), fab_center + vec2(1.0, 0.0), 7.5, with_alpha(Color32::WHITE, h));
+        let fab_fill = with_alpha(lerp_color(Color32::WHITE, accent, 0.12 * fh), h);
+        ui.painter().circle_filled(fab_center, r, fab_fill);
+        paint_play(
+            ui.painter(),
+            fab_center + vec2(1.2, 0.0),
+            7.8,
+            with_alpha(Color32::from_rgb(9, 10, 15), h),
+        );
         if fab_resp.clicked() {
             play_clicked = true;
             act.play = true;

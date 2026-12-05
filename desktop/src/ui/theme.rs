@@ -18,23 +18,23 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     )
 }
 
-// ── Liquid Glass Smoked Translucent Palette (soundcloud_mod inspired) ─────────
-pub const BG_BASE: Color32 = Color32::from_rgb(8, 9, 13);
-pub const GLASS_MODAL: Color32 = rgba(18, 19, 26, 238);
-pub const GLASS_INPUT: Color32 = rgba(255, 255, 255, 16);
+// ── Studio OLED Dark & Refined Smoked Surfaces ────────────────────────────────
+pub const BG_BASE: Color32 = Color32::from_rgb(7, 8, 12);
+pub const GLASS_MODAL: Color32 = rgba(14, 16, 24, 246);
+pub const GLASS_INPUT: Color32 = rgba(255, 255, 255, 13);
 
-pub const ACCENT: Color32 = Color32::from_rgb(255, 85, 0);
-pub const TEXT_PRIMARY: Color32 = rgba(247, 248, 252, 248);
-pub const TEXT_SECONDARY: Color32 = rgba(210, 214, 226, 186);
-pub const TEXT_MUTED: Color32 = rgba(184, 190, 208, 128);
+pub const ACCENT: Color32 = Color32::from_rgb(255, 90, 31);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(163, 174, 191);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(118, 130, 150);
 
 pub const GREEN_GO: Color32 = Color32::from_rgb(52, 211, 153);
 pub const AMBER_PREVIEW: Color32 = Color32::from_rgb(251, 191, 36);
 pub const ERROR_RED: Color32 = Color32::from_rgb(248, 113, 113);
 
-pub const RADIUS_PANEL: CornerRadius = CornerRadius::same(20);
+pub const RADIUS_PANEL: CornerRadius = CornerRadius::same(18);
 pub const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
-pub const RADIUS_ROW: CornerRadius = CornerRadius::same(11);
+pub const RADIUS_ROW: CornerRadius = CornerRadius::same(10);
 
 pub fn glass(alpha: f32) -> Color32 {
     Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
@@ -93,11 +93,11 @@ pub fn anim_bool(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 
     ctx.animate_bool_with_time(id, on, secs)
 }
 
-/// Interactive spring scale factor (gentle lift on hover, tactile squeeze on press).
+/// Interactive spring scale factor (precision micro-lift on hover, subtle press).
 pub fn spring_scale(ctx: &egui::Context, id: egui::Id, hovered: bool, pressed: bool) -> f32 {
     let h = ease_out_cubic(anim_bool(ctx, id.with("sp_h"), hovered, 0.14));
     let p = ease_out_cubic(anim_bool(ctx, id.with("sp_p"), pressed, 0.08));
-    1.0 + 0.06 * h - 0.11 * p
+    1.0 + 0.025 * h - 0.045 * p
 }
 
 static SEMIBOLD_FAMILY: OnceLock<FontFamily> = OnceLock::new();
@@ -146,7 +146,7 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     visuals.window_corner_radius = RADIUS_PANEL;
     visuals.menu_corner_radius = RADIUS_CARD;
-    visuals.window_stroke = Stroke::new(1.0_f32, glass(0.10));
+    visuals.window_stroke = Stroke::new(1.0_f32, glass(0.08));
     visuals.interact_cursor = Some(CursorIcon::PointingHand);
 
     visuals.selection.bg_fill = with_alpha(ACCENT, 0.28);
@@ -155,21 +155,21 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.warn_fg_color = ACCENT;
     visuals.error_fg_color = ERROR_RED;
 
-    visuals.widgets.noninteractive.bg_fill = glass(0.05);
-    visuals.widgets.noninteractive.weak_bg_fill = glass(0.04);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, glass(0.07));
+    visuals.widgets.noninteractive.bg_fill = glass(0.045);
+    visuals.widgets.noninteractive.weak_bg_fill = glass(0.035);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, glass(0.06));
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = RADIUS_ROW;
 
-    visuals.widgets.inactive.bg_fill = glass(0.07);
-    visuals.widgets.inactive.weak_bg_fill = glass(0.06);
+    visuals.widgets.inactive.bg_fill = glass(0.055);
+    visuals.widgets.inactive.weak_bg_fill = glass(0.045);
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.corner_radius = RADIUS_ROW;
 
-    visuals.widgets.hovered.bg_fill = glass(0.12);
-    visuals.widgets.hovered.weak_bg_fill = glass(0.11);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, glass(0.16));
+    visuals.widgets.hovered.bg_fill = glass(0.095);
+    visuals.widgets.hovered.weak_bg_fill = glass(0.085);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, glass(0.10));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = RADIUS_ROW;
     visuals.widgets.hovered.expansion = 0.0;
@@ -181,8 +181,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = RADIUS_ROW;
     visuals.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.bg_fill = glass(0.12);
-    visuals.widgets.open.weak_bg_fill = glass(0.12);
+    visuals.widgets.open.bg_fill = glass(0.095);
+    visuals.widgets.open.weak_bg_fill = glass(0.095);
     visuals.widgets.open.corner_radius = RADIUS_ROW;
 
     style.visuals = visuals;
@@ -274,6 +274,8 @@ pub(crate) fn build_font_definitions_with_roots(
     let mut defs = FontDefinitions::default();
 
     let mut reg_candidates = vec![
+        win_fonts_dir.join("Inter-Regular.ttf"),
+        win_fonts_dir.join("SegUIVar.ttf"),
         win_fonts_dir.join("segoeui.ttf"),
         win_fonts_dir.join("arial.ttf"),
         win_fonts_dir.join("tahoma.ttf"),
@@ -293,6 +295,7 @@ pub(crate) fn build_font_definitions_with_roots(
     }
 
     let mut semi_candidates = vec![
+        win_fonts_dir.join("Inter-SemiBold.ttf"),
         win_fonts_dir.join("seguisb.ttf"),
         win_fonts_dir.join("arialbd.ttf"),
         win_fonts_dir.join("tahomabd.ttf"),
@@ -375,6 +378,7 @@ pub(crate) fn build_font_definitions_with_roots(
 
     if has_reg {
         let mut bold_candidates = vec![
+            win_fonts_dir.join("Inter-Bold.ttf"),
             win_fonts_dir.join("segoeuib.ttf"),
             win_fonts_dir.join("arialbd.ttf"),
             win_fonts_dir.join("tahomabd.ttf"),

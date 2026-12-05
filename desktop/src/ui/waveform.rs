@@ -143,9 +143,10 @@ pub fn render_waveform_seek(ui: &mut Ui, rect: Rect, state: &mut DiscoverState, 
             None => (frac, frac),
         };
         let unplayed = glass(0.30 + 0.08 * hover_t);
-        let unplayed_reflect = glass(0.12);
-        let played_reflect = with_alpha(accent, 0.42);
+        let unplayed_reflect = glass(0.09);
+        let played_reflect = with_alpha(accent, 0.28);
         let hover_col = with_alpha(accent, 0.55);
+        let bar_cr = CornerRadius::same(1);
 
         for i in 0..count {
             let src = (i * bars.len() / count).min(bars.len() - 1);
@@ -155,21 +156,21 @@ pub fn render_waveform_seek(ui: &mut Ui, rect: Rect, state: &mut DiscoverState, 
             let (col, reflect) = if x_frac <= lo {
                 (accent, played_reflect)
             } else if x_frac <= hi {
-                (hover_col, with_alpha(accent, 0.25))
+                (hover_col, with_alpha(accent, 0.18))
             } else {
                 (unplayed, unplayed_reflect)
             };
             let up_h = (v * up_max).max(1.5);
             painter.rect_filled(
                 Rect::from_min_max(pos2(x, baseline - up_h), pos2(x + bar_w, baseline)),
-                0.0,
+                bar_cr,
                 col,
             );
             if !low_spec {
                 let down_h = (v * down_max * 0.9).max(1.0);
                 painter.rect_filled(
                     Rect::from_min_max(pos2(x, baseline + 1.0), pos2(x + bar_w, baseline + 1.0 + down_h)),
-                    0.0,
+                    bar_cr,
                     reflect,
                 );
             }

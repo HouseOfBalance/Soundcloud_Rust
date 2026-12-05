@@ -7,7 +7,9 @@ use egui::{
 };
 
 use crate::i18n::{tr, Language};
-use crate::ui::theme::{anim_bool, glass, lerp_color, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::theme::{
+    anim_bool, ease_out_cubic, glass, lerp_color, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 pub const TITLEBAR_HEIGHT: f32 = 54.0;
 const BTN_W: f32 = 36.0;
@@ -60,8 +62,8 @@ pub fn drag_area(ui: &Ui, rect: Rect, id_salt: &str, frameless: bool) {
     }
 }
 
-/// Renders sleek custom minimize / maximize-restore / close buttons in a subtle
-/// top-right curved notch over the foreground layer.
+/// Renders sleek custom minimize / maximize-restore / close buttons seamlessly
+/// in the top-right corner over the foreground layer.
 pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Language) {
     if !frameless {
         return;
@@ -83,16 +85,6 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
         .show(ctx, |ui| {
             ui.set_clip_rect(screen);
             let p = ui.painter();
-            p.rect_filled(
-                notch_rect,
-                CornerRadius {
-                    nw: 0,
-                    ne: 20,
-                    sw: 14,
-                    se: 0,
-                },
-                glass(0.05),
-            );
 
             let start_x = notch_rect.right() - 6.0 - (3.0 * BTN_W + 2.0 * BTN_GAP);
             let top_y = notch_rect.top() + 4.0;
@@ -111,11 +103,11 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
                     pos2(start_x + idx as f32 * (BTN_W + BTN_GAP), top_y),
                     vec2(BTN_W, BTN_H),
                 );
-                let hit = r;
                 let resp = ui
-                    .interact(hit, Id::new(("motly_win_btn", idx)), Sense::click())
+                    .interact(r, Id::new(("motly_win_btn", idx)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(tip);
-                let h = anim_bool(ctx, resp.id.with("h"), resp.hovered(), 0.10);
+                let h = ease_out_cubic(anim_bool(ctx, resp.id.with("h"), resp.hovered(), 0.12));
                 let down = resp.is_pointer_button_down_on();
 
                 let fg = if kind == BtnKind::Close {
@@ -125,15 +117,15 @@ pub fn render_window_controls(ctx: &egui::Context, frameless: bool, lang: Langua
                         Color32::from_rgb(0xE8, 0x11, 0x23)
                     };
                     if h > 0.01 {
-                        p.rect_filled(r, CornerRadius::same(7), red.gamma_multiply(h));
+                        p.rect_filled(r, CornerRadius::same(8), red.gamma_multiply(h));
                     }
                     lerp_color(TEXT_SECONDARY, Color32::WHITE, h)
                 } else {
                     if h > 0.01 {
                         p.rect_filled(
                             r,
-                            CornerRadius::same(7),
-                            glass(if down { 0.18 } else { 0.12 } * h),
+                            CornerRadius::same(8),
+                            glass(if down { 0.15 } else { 0.09 } * h),
                         );
                     }
                     lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h)

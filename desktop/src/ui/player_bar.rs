@@ -256,7 +256,7 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
         .show_separator_line(false)
         .show(ctx, |ui| {
             let dock = ui.max_rect();
-            paint_liquid_glass_panel(ui.painter(), dock, 22, 152, props.dominant_tint, true);
+            paint_liquid_glass_panel(ui.painter(), dock, 20, 214, props.dominant_tint, true);
 
             let duration = props.snap.duration_secs.max(0.0);
             let display_pos = props
@@ -397,6 +397,12 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
             } else {
                 play_resp
             };
+            let play_h = ease_out_cubic(anim_bool(
+                ctx,
+                Id::new("motly_play_h"),
+                play_resp.hovered(),
+                0.14,
+            ));
             let play_sc = spring_scale(
                 ctx,
                 Id::new("motly_play_spring"),
@@ -404,33 +410,38 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                 play_resp.is_pointer_button_down_on(),
             );
             let disc_r = 20.0 * play_sc;
-            if props.snap.is_playing {
-                ui.painter()
-                    .circle_filled(play_center, disc_r + 4.0, with_alpha(props.accent, 0.22));
-            }
-            ui.painter()
-                .circle_filled(play_center, disc_r, Color32::WHITE);
-            ui.painter().circle_stroke(
-                play_center,
-                disc_r,
-                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 0.45)),
-            );
-            if props.buffering {
-                paint_spinner(
-                    ui.painter(),
+            let halo_a = if props.snap.is_playing {
+                0.18 + 0.12 * play_h
+            } else {
+                0.22 * play_h
+            };
+            if halo_a > 0.01 {
+                ui.painter().circle_filled(
                     play_center,
-                    9.0,
-                    props.time,
-                    Color32::from_rgb(16, 16, 20),
+                    disc_r + 4.5 + 1.5 * play_h,
+                    with_alpha(props.accent, halo_a),
                 );
+            }
+            soft_shadow(
+                ui.painter(),
+                Rect::from_center_size(play_center, Vec2::splat(disc_r * 2.0)),
+                disc_r,
+                14.0,
+                0.38,
+            );
+            let disc_fill = lerp_color(Color32::WHITE, props.accent, 0.12 * play_h);
+            ui.painter().circle_filled(play_center, disc_r, disc_fill);
+            let glyph_col = Color32::from_rgb(9, 11, 16);
+            if props.buffering {
+                paint_spinner(ui.painter(), play_center, 9.0, props.time, glyph_col);
             } else if props.snap.is_playing {
-                paint_pause(ui.painter(), play_center, 8.0, Color32::from_rgb(14, 14, 18));
+                paint_pause(ui.painter(), play_center, 8.0, glyph_col);
             } else {
                 paint_play(
                     ui.painter(),
                     play_center + vec2(1.2, 0.0),
                     8.4,
-                    Color32::from_rgb(14, 14, 18),
+                    glyph_col,
                 );
             }
             if play_resp.clicked() {
@@ -520,10 +531,10 @@ pub fn render_player_bar(ctx: &egui::Context, props: PlayerBarProps<'_>) -> Play
                     art_resp.hovered(),
                     0.14,
                 ));
-                paint_artwork(ui, props.artwork, track.artwork_url.as_deref(), art_rect, 11.0);
+                paint_artwork(ui, props.artwork, track.artwork_url.as_deref(), art_rect, 10.0);
                 if ah > 0.02 {
                     ui.painter()
-                        .rect_filled(art_rect, CornerRadius::same(11), shade(0.45 * ah));
+                        .rect_filled(art_rect, CornerRadius::same(10), shade(0.45 * ah));
                     paint_lucide(
                         ctx,
                         ui.painter(),

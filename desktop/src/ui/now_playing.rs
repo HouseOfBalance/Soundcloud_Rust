@@ -634,7 +634,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
     };
 
     if let Some((panel_rect, active_pane, show_pane_chips)) = side_card_mode {
-        paint_liquid_glass_card(ui.painter(), panel_rect, 18, 0.25, None);
+        paint_liquid_glass_card(ui.painter(), panel_rect, 16, 0.15, None);
 
         let inner = panel_rect.shrink2(vec2(
             if panel_rect.width() < 420.0 { 12.0 } else { 16.0 },
@@ -673,7 +673,7 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                 };
                 ui.label(
                     egui::RichText::new(heading)
-                        .font(semibold(13.0))
+                        .font(semibold(13.5))
                         .color(TEXT_PRIMARY),
                 );
             }
@@ -681,11 +681,17 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if active_pane == NowPlayingPane::Lyrics {
                     if let Some(badge) = props.lyrics.badge_kind(props.lang) {
-                        ui.label(
-                            egui::RichText::new(badge)
-                                .font(bold(10.0))
-                                .color(props.accent),
-                        );
+                        egui::Frame::NONE
+                            .fill(with_alpha(props.accent, 0.15))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(badge)
+                                        .font(semibold(10.0))
+                                        .color(props.accent),
+                                );
+                            });
                     }
                     return;
                 }
@@ -738,6 +744,10 @@ pub fn render_now_playing(ui: &mut Ui, props: NowPlayingProps<'_>) -> NowPlaying
                 );
             });
         });
+        rui.add_space(6.0);
+        let (hdr_div, _) =
+            rui.allocate_exact_size(vec2(rui.available_width(), 1.0), Sense::hover());
+        rui.painter().rect_filled(hdr_div, 0.0, glass(0.065));
 
         if active_pane == NowPlayingPane::Lyrics {
             rui.add_space(8.0);

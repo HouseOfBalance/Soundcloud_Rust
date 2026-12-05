@@ -1,9 +1,9 @@
-//! Floating rounded Liquid Glass sidebar (`CornerRadius::same(20)`) with animated
-//! icon-rail collapse, smooth sliding active-tab glass pill, Lucide icons, and playlists.
+//! Floating rounded studio sidebar (`CornerRadius::same(18)`) with animated
+//! icon-rail collapse, smooth sliding tonal active capsule, Lucide icons, and playlists.
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Rect, ScrollArea, Sense, Ui,
+    Vec2,
 };
 
 use crate::artwork::ArtworkCache;
@@ -139,11 +139,11 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
         .show(ctx, |ui| {
             let glass_rect = ui.max_rect();
             let clip_glass = glass_rect.shrink(1.5);
-            let base_a = (124.0 * panel_alpha).round() as u8;
+            let base_a = (188.0 * panel_alpha).round() as u8;
             paint_liquid_glass_panel(
                 ui.painter(),
                 glass_rect,
-                20,
+                18,
                 base_a,
                 props.dominant_tint,
                 panel_alpha > 0.25,
@@ -315,14 +315,8 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                             );
                             nav_ui.painter().rect_filled(
                                 pill_rect,
-                                CornerRadius::same(12),
-                                with_alpha(Color32::WHITE, 0.11 * panel_alpha),
-                            );
-                            nav_ui.painter().rect_stroke(
-                                pill_rect,
-                                CornerRadius::same(12),
-                                Stroke::new(1.0_f32, glass(0.16 * panel_alpha)),
-                                StrokeKind::Inside,
+                                CornerRadius::same(10),
+                                with_alpha(props.accent, 0.15 * panel_alpha),
                             );
                             let bar = Rect::from_center_size(
                                 pos2(pill_rect.left() + 3.0, pill_rect.center().y),
@@ -475,23 +469,23 @@ pub fn render_sidebar(ctx: &egui::Context, props: SidebarProps<'_>) -> SidebarAc
                                 if selected {
                                     ui.painter().rect_filled(
                                         rect,
-                                        CornerRadius::same(11),
-                                        with_alpha(props.accent, 0.18 * panel_alpha),
+                                        CornerRadius::same(10),
+                                        with_alpha(props.accent, (0.14 + 0.03 * h) * panel_alpha),
                                     );
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        CornerRadius::same(11),
-                                        Stroke::new(
-                                            1.0_f32,
-                                            with_alpha(props.accent, 0.34 * panel_alpha),
-                                        ),
-                                        StrokeKind::Inside,
+                                    let bar = Rect::from_center_size(
+                                        pos2(rect.left() + 3.0, rect.center().y),
+                                        vec2(3.0, 18.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        CornerRadius::same(2),
+                                        with_alpha(props.accent, panel_alpha),
                                     );
                                 } else if h > 0.01 {
                                     ui.painter().rect_filled(
                                         rect,
-                                        CornerRadius::same(11),
-                                        glass(0.07 * h * panel_alpha),
+                                        CornerRadius::same(10),
+                                        glass(0.055 * h * panel_alpha),
                                     );
                                 }
 
@@ -599,17 +593,13 @@ fn render_nav_row(
     let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.18));
 
     if draw_self_pill && s > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(12),
-            glass((0.08 * h + 0.11 * s) * panel_alpha),
+        let pill_col = lerp_color(
+            glass(0.055 * h * panel_alpha),
+            with_alpha(accent, (0.15 + 0.03 * h) * panel_alpha),
+            s,
         );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, glass(0.16 * s * panel_alpha)),
-            StrokeKind::Inside,
-        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), pill_col);
         let bar = Rect::from_center_size(
             pos2(rect.left() + 3.0, rect.center().y),
             vec2(3.0, 18.0 * s),
@@ -619,8 +609,8 @@ fn render_nav_row(
     } else if !selected && h > 0.01 {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(12),
-            glass(0.065 * h * panel_alpha),
+            CornerRadius::same(10),
+            glass(0.055 * h * panel_alpha),
         );
     }
 
@@ -677,7 +667,11 @@ fn render_nav_row(
     }
 
     if label_alpha > 0.02 {
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, (h + s).min(1.0));
+        let fg = lerp_color(
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h),
+            Color32::WHITE,
+            s,
+        );
         ui.painter().text(
             pos2(rect.left() + 48.0, rect.center().y),
             Align2::LEFT_CENTER,

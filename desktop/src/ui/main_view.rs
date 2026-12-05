@@ -158,11 +158,11 @@ pub fn render_main_view(ctx: &egui::Context, props: MainViewProps<'_>) -> MainVi
         .frame(frame)
         .show(ctx, |ui| {
             let stage = ui.max_rect();
-            let base_alpha = if props.now_playing_open { 126 } else { 108 };
+            let base_alpha = if props.now_playing_open { 196 } else { 178 };
             paint_liquid_glass_panel(
                 ui.painter(),
                 stage,
-                20,
+                18,
                 base_alpha,
                 props.dominant_tint,
                 true,
@@ -488,14 +488,19 @@ fn render_top_bar(
     let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
     let fh = anim_bool(ui.ctx(), Id::new("motly_search_focus"), focused, 0.16);
 
+    let well_fill = lerp_color(
+        Color32::from_rgba_unmultiplied(8, 10, 16, 200),
+        Color32::from_rgba_unmultiplied(12, 15, 24, 228),
+        fh,
+    );
     ui.painter()
-        .rect_filled(pill_rect, CornerRadius::same(pill_r as u8), glass(0.075 + 0.045 * fh));
+        .rect_filled(pill_rect, CornerRadius::same(pill_r as u8), well_fill);
     ui.painter().rect_stroke(
         pill_rect,
         CornerRadius::same(pill_r as u8),
         Stroke::new(
             1.0_f32,
-            lerp_color(glass(0.09), with_alpha(accent, 0.72), fh),
+            lerp_color(glass(0.085), with_alpha(accent, 0.72), fh),
         ),
         StrokeKind::Inside,
     );
@@ -510,7 +515,14 @@ fn render_top_bar(
     );
 
     let clearable = !search_query.is_empty();
-    let right_pad = if clearable || search_busy { 34.0 } else { 14.0 };
+    let show_kbd_hint = !clearable && !focused && !search_busy && pill_rect.width() >= 280.0;
+    let right_pad = if clearable || search_busy {
+        34.0
+    } else if show_kbd_hint {
+        62.0
+    } else {
+        14.0
+    };
     let text_rect = Rect::from_min_max(
         pos2(pill_rect.left() + 36.0, pill_rect.top() + 5.0),
         pos2(pill_rect.right() - right_pad, pill_rect.bottom() - 5.0),
@@ -534,7 +546,9 @@ fn render_top_bar(
     );
 
     if field_resp.clicked()
-        || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+        || ui.input(|i| {
+            i.modifiers.ctrl && (i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::K))
+        })
     {
         edit.request_focus();
     }
@@ -577,6 +591,31 @@ fn render_top_bar(
             search_query.clear();
             edit.request_focus();
         }
+    } else if search_query.is_empty() && !edit.has_focus() && pill_rect.width() >= 280.0 {
+        let kbd_galley = ui
+            .painter()
+            .layout_no_wrap("Ctrl F".to_owned(), semibold(10.5), TEXT_MUTED);
+        let kbd_size = kbd_galley.size() + vec2(12.0, 6.0);
+        let kbd_rect = Rect::from_center_size(
+            pos2(
+                pill_rect.right() - 10.0 - kbd_size.x * 0.5,
+                pill_rect.center().y,
+            ),
+            kbd_size,
+        );
+        ui.painter()
+            .rect_filled(kbd_rect, CornerRadius::same(6), glass(0.05));
+        ui.painter().rect_stroke(
+            kbd_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, glass(0.085)),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            kbd_rect.center() - kbd_galley.size() * 0.5,
+            kbd_galley,
+            TEXT_MUTED,
+        );
     }
 
     // Single compact Account avatar circle on the right (identical to ytm-rs!)
@@ -657,17 +696,21 @@ fn source_chip_toggle(
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let h = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12));
     let s = ease_out_cubic(anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.16));
-    let sc = if resp.is_pointer_button_down_on() { 0.96 } else { 1.0 };
+    let sc = if resp.is_pointer_button_down_on() { 0.97 } else { 1.0 };
     let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * sc);
     let r = (rect.height() * 0.5).round() as u8;
 
-    let fill = lerp_color(glass(0.06 + 0.06 * h), with_alpha(accent, 0.24), s);
-    let border = lerp_color(glass(0.11 + 0.06 * h), with_alpha(accent, 0.78), s);
+    let fill = lerp_color(
+        glass(0.045 + 0.04 * h),
+        with_alpha(accent, 0.18 + 0.04 * h),
+        s,
+    );
+    let border = lerp_color(glass(0.075 + 0.04 * h), with_alpha(accent, 0.58), s);
     ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
     ui.painter()
         .rect_stroke(rect, CornerRadius::same(r), Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
-    let text_col = lerp_color(TEXT_SECONDARY, Color32::WHITE, (h + s).min(1.0));
+    let text_col = lerp_color(lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h), Color32::WHITE, s);
     let icon_col = lerp_color(TEXT_SECONDARY, accent, s * 0.85 + h * 0.15);
     let start_x = rect.center().x - content_w * 0.5;
     paint_lucide(
@@ -1092,17 +1135,24 @@ fn render_likes_tab(
     let fclick = fclick.on_hover_cursor(CursorIcon::Text);
     let fid = Id::new("motly_likes_filter_input");
     let f_focused = ui.ctx().memory(|m| m.has_focus(fid));
-    ui.painter()
-        .rect_filled(fr, CornerRadius::same(16), glass(if f_focused { 0.11 } else { 0.065 }));
+    ui.painter().rect_filled(
+        fr,
+        CornerRadius::same(16),
+        if f_focused {
+            Color32::from_rgba_unmultiplied(12, 15, 24, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(8, 10, 16, 196)
+        },
+    );
     ui.painter().rect_stroke(
         fr,
         CornerRadius::same(16),
         Stroke::new(
             1.0_f32,
             if f_focused {
-                with_alpha(accent, 0.65)
+                with_alpha(accent, 0.68)
             } else {
-                glass(0.09)
+                glass(0.085)
             },
         ),
         StrokeKind::Inside,
