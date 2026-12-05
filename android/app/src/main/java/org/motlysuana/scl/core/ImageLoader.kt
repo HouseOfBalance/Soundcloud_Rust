@@ -3,6 +3,7 @@ package org.motlysuana.scl.core
 import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.util.LruCache
 import android.widget.ImageView
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object ImageLoader {
+    private const val DEFAULT_ACCENT_COLOR = 0xFFFF5A1F.toInt()
+
     @Volatile
     var lowSpecMode: Boolean = false
 
@@ -30,6 +33,8 @@ object ImageLoader {
         }
     }
 
+    private val colorCache = LruCache<String, Int>(64)
+
     fun getCached(url: String?, targetPx: Int): Bitmap? {
         if (url.isNullOrBlank()) return null
         val key = cacheKey(url, targetPx)
@@ -38,28 +43,63 @@ object ImageLoader {
         }
     }
 
-    fun loadInto(imageView: ImageView, url: String?, targetPx: Int = 160, placeholderRes: Int = 0) {
+    fun getCachedColor(url: String?): Int {
+        val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+            ?: return DEFAULT_ACCENT_COLOR
+        synchronized(colorCache) {
+            return colorCache.get(clean) ?: DEFAULT_ACCENT_COLOR
+        }
+    }
+
+    fun loadInto(
+        imageView: ImageView,
+        url: String?,
+        targetPx: Int = 160,
+        placeholderRes: Int = 0,
+        onColor: ((Int) -> Unit)? = null
+    ) {
         val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
         imageView.tag = clean
         if (clean == null) {
             if (placeholderRes != 0) imageView.setImageResource(placeholderRes)
             else imageView.setImageDrawable(null)
+            onColor?.invoke(DEFAULT_ACCENT_COLOR)
             return
         }
         val key = cacheKey(clean, targetPx)
         val hit = synchronized(cache) { cache.get(key) }
         if (hit != null && !hit.isRecycled) {
             imageView.setImageBitmap(hit)
+            if (onColor != null) {
+                val cachedCol = synchronized(colorCache) { colorCache.get(clean) }
+                if (cachedCol != null) {
+                    onColor.invoke(cachedCol)
+                } else {
+                    val computed = extractDominantColor(hit)
+                    synchronized(colorCache) { colorCache.put(clean, computed) }
+                    onColor.invoke(computed)
+                }
+            }
             return
         }
         if (placeholderRes != 0) imageView.setImageResource(placeholderRes)
         else imageView.setImageDrawable(null)
 
         scope.launch {
-            val bmp = fetchBitmap(clean, targetPx) ?: return@launch
+            val bmp = fetchBitmap(clean, targetPx)
+            if (bmp == null) {
+                if (onColor != null) {
+                    withContext(Dispatchers.Main) {
+                        if (imageView.tag == clean) onColor.invoke(DEFAULT_ACCENT_COLOR)
+                    }
+                }
+                return@launch
+            }
+            val col = getCachedColor(clean)
             withContext(Dispatchers.Main) {
                 if (imageView.tag == clean) {
                     imageView.setImageBitmap(bmp)
+                    onColor?.invoke(col)
                 }
             }
         }
@@ -69,7 +109,13 @@ object ImageLoader {
         val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
             ?: return@withContext null
         val key = cacheKey(clean, targetPx)
-        synchronized(cache) { cache.get(key) }?.takeIf { !it.isRecycled }?.let { return@withContext it }
+        synchronized(cache) { cache.get(key) }?.takeIf { !it.isRecycled }?.let { bmp ->
+            if (synchronized(colorCache) { colorCache.get(clean) } == null) {
+                val extracted = extractDominantColor(bmp)
+                synchronized(colorCache) { colorCache.put(clean, extracted) }
+            }
+            return@withContext bmp
+        }
 
         var conn: HttpURLConnection? = null
         try {
@@ -113,6 +159,10 @@ object ImageLoader {
             }
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
                 ?: return@withContext null
+            val extractedColor = extractDominantColor(decoded)
+            synchronized(colorCache) {
+                colorCache.put(clean, extractedColor)
+            }
             synchronized(cache) {
                 cache.put(key, decoded)
             }
@@ -121,6 +171,58 @@ object ImageLoader {
             null
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    private fun extractDominantColor(bmp: Bitmap): Int {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return DEFAULT_ACCENT_COLOR
+        return try {
+            val w = bmp.width
+            val h = bmp.height
+            val steps = 6
+            val hsv = FloatArray(3)
+            var rSum = 0f
+            var gSum = 0f
+            var bSum = 0f
+            var wSum = 0f
+
+            for (gy in 0 until steps) {
+                val y = ((h * (0.12f + 0.76f * (gy / (steps - 1f)))).toInt()).coerceIn(0, h - 1)
+                for (gx in 0 until steps) {
+                    val x = ((w * (0.12f + 0.76f * (gx / (steps - 1f)))).toInt()).coerceIn(0, w - 1)
+                    val px = bmp.getPixel(x, y)
+                    if (Color.alpha(px) < 128) continue
+                    Color.colorToHSV(px, hsv)
+                    val sat = hsv[1]
+                    val bri = hsv[2]
+                    if (bri < 0.12f) continue
+                    val weight = if (sat >= 0.22f && bri in 0.18f..0.94f) {
+                        1.2f + sat * 3.5f
+                    } else {
+                        0.25f
+                    }
+                    rSum += Color.red(px) * weight
+                    gSum += Color.green(px) * weight
+                    bSum += Color.blue(px) * weight
+                    wSum += weight
+                }
+            }
+            if (wSum <= 0.05f) return DEFAULT_ACCENT_COLOR
+            val avgRgb = Color.rgb(
+                (rSum / wSum).toInt().coerceIn(0, 255),
+                (gSum / wSum).toInt().coerceIn(0, 255),
+                (bSum / wSum).toInt().coerceIn(0, 255)
+            )
+            Color.colorToHSV(avgRgb, hsv)
+            hsv[1] = if (hsv[1] < 0.18f) {
+                (hsv[1] * 1.15f).coerceIn(0.08f, 0.35f)
+            } else {
+                (hsv[1] * 1.28f).coerceIn(0.38f, 0.86f)
+            }
+            hsv[2] = hsv[2].coerceIn(0.50f, 0.82f)
+            Color.HSVToColor(hsv)
+        } catch (_: Throwable) {
+            DEFAULT_ACCENT_COLOR
         }
     }
 

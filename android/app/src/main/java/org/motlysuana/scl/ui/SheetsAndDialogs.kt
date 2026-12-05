@@ -1,23 +1,29 @@
 package org.motlysuana.scl.ui
 
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Switch
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -35,6 +41,137 @@ import org.motlysuana.scl.playback.BuiltInEqPresets
 
 object SheetsAndDialogs {
 
+    private fun topRoundedSheetDrawable(context: Context): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            val r = context.dpF(24f)
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setColor(UiColors.BG_ELEVATED)
+            setStroke(1, UiColors.STROKE_STRONG)
+        }
+
+    private fun createStudioBottomSheet(
+        context: Context,
+        expandImmediately: Boolean = false
+    ): Pair<BottomSheetDialog, LinearLayout> {
+        val sheet = BottomSheetDialog(context, R.style.Theme_MotlySCL_BottomSheet)
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = topRoundedSheetDrawable(context)
+            setPadding(context.dp(18), context.dp(10), context.dp(18), context.dp(20))
+        }
+
+        val handle = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(context.dp(36), context.dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = context.dp(14)
+            }
+            background = glassCardBackground(context, 0x33FFFFFF, 0, cornerDp = 99, strokePx = 0)
+        }
+        container.addView(handle)
+
+        val baseBottom = container.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
+            val nav = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, baseBottom + nav.bottom)
+            insets
+        }
+
+        sheet.setOnShowListener {
+            val rawSheet = sheet.findViewById<FrameLayout>(com.google.android.material.R.id.design_bottom_sheet)
+            rawSheet?.setBackgroundColor(Color.TRANSPARENT)
+            if (expandImmediately && rawSheet != null) {
+                BottomSheetBehavior.from(rawSheet).apply {
+                    state = BottomSheetBehavior.STATE_EXPANDED
+                    skipCollapsed = true
+                }
+            }
+        }
+        return sheet to container
+    }
+
+    private fun makeSheetOptionRow(
+        context: Context,
+        icon: IconId,
+        label: String,
+        subtitle: String? = null,
+        tint: Int = UiColors.TEXT_PRIMARY,
+        iconTint: Int = tint,
+        trailingIcon: IconId? = null,
+        onClick: () -> Unit
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = context.dp(50)
+        setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = context.dp(4) }
+        background = borderlessRipple(context, cornerDp = 14, rippleColor = 0x22FFFFFF)
+        contentDescription = label
+        isClickable = true
+        isFocusable = true
+
+        val iconBadge = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(context.dp(36), context.dp(36)).apply {
+                marginEnd = context.dp(14)
+            }
+            background = glassCardBackground(context, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 10)
+            addView(ImageView(context).apply {
+                layoutParams = FrameLayout.LayoutParams(context.dp(19), context.dp(19), Gravity.CENTER)
+                setImageDrawable(context.iconDrawable(icon, 19, iconTint))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+        }
+        addView(iconBadge)
+
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(context).apply {
+            text = label
+            typeface = UiFonts.medium
+            setTextColor(tint)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        if (!subtitle.isNullOrBlank()) {
+            textCol.addView(TextView(context).apply {
+                text = subtitle
+                typeface = UiFonts.regular
+                tabularNums()
+                setTextColor(UiColors.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
+        addView(textCol)
+
+        if (trailingIcon != null) {
+            addView(ImageView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(context.dp(18), context.dp(18)).apply {
+                    marginStart = context.dp(8)
+                }
+                setImageDrawable(context.iconDrawable(trailingIcon, 18, UiColors.TEXT_MUTED))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+        }
+
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeHairlineDivider(context: Context): View = View(context).apply {
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
+            topMargin = context.dp(6)
+            bottomMargin = context.dp(8)
+        }
+        setBackgroundColor(UiColors.STROKE_SUBTLE)
+    }
+
     fun showTrackOptionsSheet(
         context: Context,
         track: TrackModel,
@@ -50,90 +187,104 @@ object SheetsAndDialogs {
         onRemove: (() -> Unit)? = null
     ) {
         val str = StringsI18n.of(isVietnamese)
-        val sheet = BottomSheetDialog(context)
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiColors.BG_SURFACE)
-            setPadding(context.dp(18), context.dp(16), context.dp(18), context.dp(24))
-        }
+        val (sheet, root) = createStudioBottomSheet(context)
 
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, context.dp(14))
+            setPadding(context.dp(4), 0, context.dp(4), context.dp(10))
         }
         val cover = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(context.dp(50), context.dp(50))
+            layoutParams = LinearLayout.LayoutParams(context.dp(52), context.dp(52))
             scaleType = ImageView.ScaleType.CENTER_CROP
-            clipRoundedCorners(10)
+            setBackgroundColor(UiColors.BG_CARD_ELEVATED)
+            clipRoundedCorners(12)
+            foreground = glassCardBackground(context, Color.TRANSPARENT, 0x1AFFFFFF, 12, 1)
         }
         ImageLoader.loadInto(cover, track.artworkUrl, 160, R.drawable.app_logo)
 
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = context.dp(12)
+                marginStart = context.dp(14)
             }
         }
         titleCol.addView(TextView(context).apply {
             text = track.title
+            typeface = UiFonts.bold
             setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            paint.isFakeBoldText = true
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
         titleCol.addView(TextView(context).apply {
-            text = track.artist
+            text = "${track.artist} · ${StringsI18n.formatDuration(track.durationMs)}"
+            typeface = UiFonts.regular
+            tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dp(2), 0, 0)
         })
         header.addView(cover)
         header.addView(titleCol)
         root.addView(header)
+        root.addView(makeHairlineDivider(context))
 
-        fun addOption(icon: String, label: String, tint: Int = UiColors.TEXT_PRIMARY, action: () -> Unit) {
-            val row = TextView(context).apply {
-                text = "$icon   $label"
-                setTextColor(tint)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                setPadding(context.dp(14), context.dp(13), context.dp(14), context.dp(13))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = context.dp(6) }
-                background = glassCardBackground(context, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 12)
-                setOnClickListener {
-                    sheet.dismiss()
-                    action()
-                }
+        root.addView(makeSheetOptionRow(context, IconId.PLAY_NEXT, str.playNextAction, iconTint = UiColors.ACCENT_ORANGE) {
+            sheet.dismiss()
+            onPlayNext()
+        })
+        root.addView(makeSheetOptionRow(context, IconId.QUEUE_LIST, str.addToQueueAction) {
+            sheet.dismiss()
+            onAddToQueue()
+        })
+        root.addView(
+            makeSheetOptionRow(
+                context = context,
+                icon = if (track.liked) IconId.HEART_FILLED else IconId.HEART_OUTLINE,
+                label = if (track.liked) {
+                    if (isVietnamese) "Bỏ thích" else "Remove from Likes"
+                } else {
+                    if (isVietnamese) "Thích bài hát" else "Save to Likes"
+                },
+                tint = if (track.liked) UiColors.ACCENT_ORANGE else UiColors.TEXT_PRIMARY,
+                iconTint = if (track.liked) UiColors.ACCENT_ORANGE else UiColors.TEXT_PRIMARY
+            ) {
+                sheet.dismiss()
+                onToggleLike()
             }
-            root.addView(row)
-        }
-
-        addOption("⏭", str.playNextAction, action = onPlayNext)
-        addOption("＋", str.addToQueueAction, action = onAddToQueue)
-        addOption(
-            if (track.liked) "♥" else "♡",
-            if (track.liked) (if (isVietnamese) "Bỏ thích" else "Unlike") else (if (isVietnamese) "Thích bài hát" else "Like Track"),
-            if (track.liked) UiColors.ACCENT_ORANGE else UiColors.TEXT_PRIMARY,
-            action = onToggleLike
         )
-        addOption(
-            "⬇",
-            if (isPinned) str.unpinOfflineAction else str.pinOfflineAction,
-            if (isPinned) UiColors.ACCENT_EMERALD else UiColors.TEXT_PRIMARY,
-            action = onTogglePin
+        root.addView(
+            makeSheetOptionRow(
+                context = context,
+                icon = if (isPinned) IconId.CHECK else IconId.DOWNLOAD,
+                label = if (isPinned) str.unpinOfflineAction else str.pinOfflineAction,
+                tint = if (isPinned) UiColors.ACCENT_EMERALD else UiColors.TEXT_PRIMARY,
+                iconTint = if (isPinned) UiColors.ACCENT_EMERALD else UiColors.TEXT_PRIMARY
+            ) {
+                sheet.dismiss()
+                onTogglePin()
+            }
         )
-        addOption("♪", str.addToPlaylistAction, action = onAddToPlaylist)
+        root.addView(makeSheetOptionRow(context, IconId.PLUS, str.addToPlaylistAction) {
+            sheet.dismiss()
+            onAddToPlaylist()
+        })
         val aid = track.artistId
         if (aid != null && aid > 0L && onOpenArtist != null) {
-            addOption("👤", str.viewArtistAction) { onOpenArtist(aid) }
+            root.addView(makeSheetOptionRow(context, IconId.USER, str.viewArtistAction, trailingIcon = IconId.CHEVRON_RIGHT) {
+                sheet.dismiss()
+                onOpenArtist(aid)
+            })
         }
         if (removableLabel != null && onRemove != null) {
-            addOption("✕", removableLabel, UiColors.DANGER, action = onRemove)
+            root.addView(makeHairlineDivider(context))
+            root.addView(makeSheetOptionRow(context, IconId.TRASH, removableLabel, tint = UiColors.DANGER, iconTint = UiColors.DANGER) {
+                sheet.dismiss()
+                onRemove()
+            })
         }
 
         sheet.setContentView(root)
@@ -146,27 +297,125 @@ object SheetsAndDialogs {
         onSelect: (minutes: Int?, endOfTrack: Boolean) -> Unit
     ) {
         val str = StringsI18n.of(isVietnamese)
-        val labels = arrayOf(
-            str.sleepOff,
-            "15 min",
-            "30 min",
-            "45 min",
-            "60 min",
-            str.sleepEndOfTrack
-        )
-        AlertDialog.Builder(context)
-            .setTitle(str.sleepTimerTitle)
-            .setItems(labels) { _, which ->
-                when (which) {
-                    0 -> onSelect(null, false)
-                    1 -> onSelect(15, false)
-                    2 -> onSelect(30, false)
-                    3 -> onSelect(45, false)
-                    4 -> onSelect(60, false)
-                    5 -> onSelect(null, true)
-                }
+        val (sheet, root) = createStudioBottomSheet(context)
+
+        val titleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(4), 0, context.dp(4), context.dp(8))
+        }
+        titleRow.addView(ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(context.dp(22), context.dp(22)).apply {
+                marginEnd = context.dp(10)
             }
-            .show()
+            setImageDrawable(context.iconDrawable(IconId.MOON, 22, UiColors.ACCENT_SKY))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        titleRow.addView(TextView(context).apply {
+            text = str.sleepTimerTitle
+            typeface = UiFonts.bold
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+        })
+        root.addView(titleRow)
+        root.addView(makeHairlineDivider(context))
+
+        val options = listOf<Triple<String, Int?, Boolean>>(
+            Triple(str.sleepOff, null, false),
+            Triple(if (isVietnamese) "15 phút" else "15 minutes", 15, false),
+            Triple(if (isVietnamese) "30 phút" else "30 minutes", 30, false),
+            Triple(if (isVietnamese) "45 phút" else "45 minutes", 45, false),
+            Triple(if (isVietnamese) "60 phút" else "60 minutes", 60, false),
+            Triple(str.sleepEndOfTrack, null, true)
+        )
+        for ((lbl, mins, eot) in options) {
+            val isOff = mins == null && !eot
+            root.addView(
+                makeSheetOptionRow(
+                    context = context,
+                    icon = if (isOff) IconId.CLOSE else IconId.MOON,
+                    label = lbl,
+                    iconTint = if (isOff) UiColors.TEXT_SECONDARY else UiColors.ACCENT_SKY
+                ) {
+                    sheet.dismiss()
+                    onSelect(mins, eot)
+                }
+            )
+        }
+
+        sheet.setContentView(root)
+        sheet.show()
+    }
+
+    private fun showDarkModalDialog(
+        context: Context,
+        title: String,
+        bodyContent: View,
+        confirmLabel: String,
+        cancelLabel: String,
+        onConfirm: () -> Unit
+    ): Dialog {
+        val dlg = Dialog(context, R.style.Theme_MotlySCL_ModalDialog)
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(context.dp(22), context.dp(20), context.dp(22), context.dp(18))
+            background = glassCardBackground(context, UiColors.BG_ELEVATED, UiColors.STROKE_STRONG, cornerDp = 22)
+        }
+        card.addView(TextView(context).apply {
+            text = title
+            typeface = UiFonts.bold
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setPadding(0, 0, 0, context.dp(14))
+        })
+        card.addView(bodyContent)
+
+        val actionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, context.dp(16), 0, 0)
+        }
+        val cancelBtn = makeChipTextView(context, cancelLabel, false) {
+            dlg.dismiss()
+        }.apply {
+            minimumHeight = context.dp(44)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = context.dp(10) }
+        }
+        val okBtn = makePrimaryButton(context, confirmLabel) {
+            onConfirm()
+            dlg.dismiss()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        actionsRow.addView(cancelBtn)
+        actionsRow.addView(okBtn)
+        card.addView(actionsRow)
+
+        val outerWrap = FrameLayout(context).apply {
+            setPadding(context.dp(24), context.dp(24), context.dp(24), context.dp(24))
+            addView(
+                card,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
+        }
+
+        dlg.setContentView(outerWrap)
+        dlg.window?.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT
+        )
+        dlg.show()
+        return dlg
     }
 
     fun showCreateOrRenamePlaylistDialog(
@@ -177,31 +426,54 @@ object SheetsAndDialogs {
         onConfirm: (title: String, isPrivate: Boolean) -> Unit
     ) {
         val str = StringsI18n.of(isVietnamese)
+        var isPrivate = false
+
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(20), context.dp(14), context.dp(20), context.dp(8))
         }
         val input = EditText(context).apply {
             setText(initialTitle)
+            setSelection(initialTitle.length)
             hint = if (isVietnamese) "Tên playlist…" else "Playlist title…"
+            typeface = UiFonts.regular
+            setHintTextColor(UiColors.TEXT_MUTED)
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setSingleLine(true)
+            minimumHeight = context.dp(48)
+            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            background = glassCardBackground(context, UiColors.BG_SURFACE, UiColors.STROKE_STRONG, cornerDp = 14)
         }
         box.addView(input)
-        val privSwitch = Switch(context).apply {
-            text = if (isVietnamese) "Playlist riêng tư" else "Private playlist"
-            visibility = if (isRename) View.GONE else View.VISIBLE
-        }
-        box.addView(privSwitch)
 
-        AlertDialog.Builder(context)
-            .setTitle(if (isRename) str.rename else str.newPlaylist)
-            .setView(box)
-            .setPositiveButton(if (isRename) str.rename else str.create) { _, _ ->
-                val t = input.text?.toString()?.trim().orEmpty()
-                if (t.isNotEmpty()) onConfirm(t, privSwitch.isChecked)
-            }
-            .setNegativeButton(str.cancel, null)
-            .show()
+        if (!isRename) {
+            box.addView(
+                makeStyledSwitch(
+                    context = context,
+                    label = if (isVietnamese) "Playlist riêng tư" else "Private playlist",
+                    subtitle = if (isVietnamese) "Chỉ mình bạn nhìn thấy trên SoundCloud" else "Only visible to you on SoundCloud",
+                    checked = false
+                ) { checked ->
+                    isPrivate = checked
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = context.dp(10) }
+                }
+            )
+        }
+
+        showDarkModalDialog(
+            context = context,
+            title = if (isRename) str.rename else str.newPlaylist,
+            bodyContent = box,
+            confirmLabel = if (isRename) str.rename else str.create,
+            cancelLabel = str.cancel
+        ) {
+            val t = input.text?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) onConfirm(t, isPrivate)
+        }
     }
 
     fun showAddToPlaylistDialog(
@@ -213,20 +485,60 @@ object SheetsAndDialogs {
     ) {
         val str = StringsI18n.of(isVietnamese)
         val ownPlaylists = playlists.filter { !it.isImported }
-        val items = ArrayList<String>()
-        items.add(str.newPlaylist)
-        ownPlaylists.forEach { items.add("${it.title} (${it.trackCount})") }
+        val (sheet, root) = createStudioBottomSheet(context)
 
-        AlertDialog.Builder(context)
-            .setTitle(str.addToPlaylistAction)
-            .setItems(items.toTypedArray()) { _, idx ->
-                if (idx == 0) {
-                    onCreateNewWithTrack()
-                } else {
-                    ownPlaylists.getOrNull(idx - 1)?.let(onPickExisting)
-                }
+        root.addView(TextView(context).apply {
+            text = str.addToPlaylistAction
+            typeface = UiFonts.bold
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
+            setPadding(context.dp(4), 0, context.dp(4), context.dp(8))
+        })
+        root.addView(makeHairlineDivider(context))
+
+        val listCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        listCol.addView(
+            makeSheetOptionRow(
+                context = context,
+                icon = IconId.PLUS,
+                label = str.newPlaylist,
+                tint = UiColors.ACCENT_ORANGE,
+                iconTint = UiColors.ACCENT_ORANGE
+            ) {
+                sheet.dismiss()
+                onCreateNewWithTrack()
             }
-            .show()
+        )
+
+        for (pl in ownPlaylists) {
+            listCol.addView(
+                makeSheetOptionRow(
+                    context = context,
+                    icon = IconId.MUSIC_NOTE,
+                    label = pl.title,
+                    subtitle = "${pl.trackCount} tracks",
+                    trailingIcon = IconId.PLUS
+                ) {
+                    sheet.dismiss()
+                    onPickExisting(pl)
+                }
+            )
+        }
+
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(listCol)
+        }
+        root.addView(scroll)
+
+        sheet.setContentView(root)
+        sheet.show()
     }
 
     fun showPlaylistDetailSheet(
@@ -244,43 +556,42 @@ object SheetsAndDialogs {
         onDeletePlaylist: ((PlaylistModel) -> Unit)?
     ) {
         val str = StringsI18n.of(isVietnamese)
-        val sheet = BottomSheetDialog(context)
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiColors.BG_DEEP)
-            setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
-            minimumHeight = (context.resources.displayMetrics.heightPixels * 0.78f).toInt()
-        }
+        val (sheet, root) = createStudioBottomSheet(context, expandImmediately = true)
 
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val art = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(context.dp(68), context.dp(68))
+            layoutParams = LinearLayout.LayoutParams(context.dp(72), context.dp(72))
             scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(UiColors.BG_CARD_ELEVATED)
             clipRoundedCorners(14)
+            foreground = glassCardBackground(context, Color.TRANSPARENT, 0x1EFFFFFF, 14, 1)
         }
-        ImageLoader.loadInto(art, playlist.artworkUrl, 200, R.drawable.app_logo)
+        ImageLoader.loadInto(art, playlist.artworkUrl ?: playlist.tracks.firstOrNull()?.artworkUrl, 220, R.drawable.app_logo)
 
         val metaCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = context.dp(12)
+                marginStart = context.dp(14)
             }
         }
         val titleTv = TextView(context).apply {
             text = playlist.title
+            typeface = UiFonts.bold
             setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            paint.isFakeBoldText = true
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         val subTv = TextView(context).apply {
             text = "${playlist.creator.ifEmpty { "MotlySCL" }} · ${playlist.trackCount} tracks"
+            typeface = UiFonts.regular
+            tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, context.dp(3), 0, 0)
         }
         metaCol.addView(titleTv)
         metaCol.addView(subTv)
@@ -292,62 +603,94 @@ object SheetsAndDialogs {
 
         val actionsScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
-            setPadding(0, context.dp(12), 0, context.dp(10))
+            setPadding(0, context.dp(14), 0, context.dp(10))
         }
-        val actionsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-
-        fun addActionBtn(label: String, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
-            val btn = TextView(context).apply {
-                text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                paint.isFakeBoldText = true
-                setTextColor(if (danger) UiColors.DANGER else Color.WHITE)
-                setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
-                background = when {
-                    primary -> solidAccentButtonBg(context, UiColors.ACCENT_ORANGE, 12)
-                    danger -> glassCardBackground(context, UiColors.BG_CARD, UiColors.DANGER, 12)
-                    else -> glassCardBackground(context, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 12)
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = context.dp(8) }
-                setOnClickListener { onClick() }
-            }
-            actionsRow.addView(btn)
+        val actionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        addActionBtn("▶ ${str.playAll}", primary = true) {
+        actionsRow.addView(makePrimaryButton(context, str.playAll, leadingIcon = IconId.PLAY) {
             if (loadedTracks.isNotEmpty()) {
                 sheet.dismiss()
                 onPlayTracks(loadedTracks, 0, false)
             }
-        }
-        addActionBtn("⇄ ${str.shuffle}") {
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = context.dp(8) }
+        })
+
+        actionsRow.addView(makeChipTextView(context, str.shuffle, false, leadingIcon = IconId.SHUFFLE) {
             if (loadedTracks.isNotEmpty()) {
                 sheet.dismiss()
                 onPlayTracks(loadedTracks.shuffled(), 0, false)
             }
-        }
-        addActionBtn("⬇ ${str.downloadAllOffline}") {
+        }.apply {
+            minimumHeight = context.dp(44)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = context.dp(8) }
+        })
+
+        actionsRow.addView(makeChipTextView(context, str.downloadAllOffline, false, leadingIcon = IconId.DOWNLOAD) {
             if (loadedTracks.isNotEmpty()) onPinTracks(loadedTracks)
-        }
+        }.apply {
+            minimumHeight = context.dp(44)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = context.dp(8) }
+        })
+
         if (playlist.isImported && onSaveImported != null) {
-            addActionBtn("★ Save") {
+            actionsRow.addView(makeChipTextView(context, if (isVietnamese) "Lưu" else "Save", false, leadingIcon = IconId.STAR) {
                 onSaveImported(playlist.copy(tracks = loadedTracks, trackCount = loadedTracks.size))
-            }
+            }.apply {
+                minimumHeight = context.dp(44)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = context.dp(8) }
+            })
         }
         if (onRenamePlaylist != null) {
-            addActionBtn(str.rename) {
+            actionsRow.addView(makeChipTextView(context, str.rename, false, leadingIcon = IconId.EDIT) {
                 sheet.dismiss()
                 onRenamePlaylist(playlist)
-            }
+            }.apply {
+                minimumHeight = context.dp(44)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = context.dp(8) }
+            })
         }
         if (onDeletePlaylist != null) {
-            addActionBtn(str.delete, danger = true) {
-                sheet.dismiss()
-                onDeletePlaylist(playlist)
+            val delChip = TextView(context).apply {
+                text = str.delete
+                typeface = UiFonts.medium
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(UiColors.DANGER)
+                gravity = Gravity.CENTER
+                minimumHeight = context.dp(44)
+                setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
+                setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    context.iconDrawable(IconId.TRASH, 15, UiColors.DANGER),
+                    null,
+                    null,
+                    null
+                )
+                compoundDrawablePadding = context.dp(6)
+                background = rippleBackground(context, UiColors.DANGER_SOFT, UiColors.DANGER, 999, 1)
+                setOnClickListener {
+                    sheet.dismiss()
+                    onDeletePlaylist(playlist)
+                }
             }
+            actionsRow.addView(delChip)
         }
 
         actionsScroll.addView(actionsRow)
@@ -356,6 +699,7 @@ object SheetsAndDialogs {
         val statusTv = TextView(context).apply {
             text = if (loadedTracks.isEmpty()) str.loading else ""
             visibility = if (loadedTracks.isEmpty()) View.VISIBLE else View.GONE
+            typeface = UiFonts.medium
             setTextColor(UiColors.TEXT_SECONDARY)
             setPadding(context.dp(4), context.dp(8), context.dp(4), context.dp(8))
         }
@@ -377,10 +721,12 @@ object SheetsAndDialogs {
         val rv = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
             this.adapter = adapter
+            clipToPadding = false
+            setPadding(0, 0, 0, context.dp(16))
             if (ImageLoader.lowSpecMode) itemAnimator = null
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (context.resources.displayMetrics.heightPixels * 0.54f).toInt()
+                (context.resources.displayMetrics.heightPixels * 0.56f).toInt()
             )
         }
         root.addView(rv)
@@ -418,49 +764,67 @@ object SheetsAndDialogs {
         onToast: (String) -> Unit
     ) {
         val str = StringsI18n.of(isVietnamese)
-        val sheet = BottomSheetDialog(context)
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(UiColors.BG_DEEP)
-            setPadding(context.dp(16), context.dp(16), context.dp(16), context.dp(16))
-            minimumHeight = (context.resources.displayMetrics.heightPixels * 0.78f).toInt()
-        }
+        val (sheet, root) = createStudioBottomSheet(context, expandImmediately = true)
 
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val avatar = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(context.dp(64), context.dp(64))
+            layoutParams = LinearLayout.LayoutParams(context.dp(68), context.dp(68))
             scaleType = ImageView.ScaleType.CENTER_CROP
-            clipRoundedCorners(32)
+            clipRoundedCorners(34)
             setBackgroundColor(UiColors.BG_CARD_ELEVATED)
+            foreground = glassCardBackground(context, Color.TRANSPARENT, 0x20FFFFFF, 34, 1)
         }
         val infoCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = context.dp(12)
+                marginStart = context.dp(14)
+                marginEnd = context.dp(8)
             }
+        }
+        val nameRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         val nameTv = TextView(context).apply {
             text = str.loading
+            typeface = UiFonts.bold
             setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
-            paint.isFakeBoldText = true
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
+        val verifiedIcon = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(context.dp(16), context.dp(16)).apply {
+                marginStart = context.dp(5)
+            }
+            setImageDrawable(context.iconDrawable(IconId.VERIFIED, 16, UiColors.ACCENT_SKY))
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        nameRow.addView(nameTv)
+        nameRow.addView(verifiedIcon)
+
         val statsTv = TextView(context).apply {
+            typeface = UiFonts.regular
+            tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, context.dp(2), 0, 0)
         }
-        infoCol.addView(nameTv)
+        infoCol.addView(nameRow)
         infoCol.addView(statsTv)
 
         val followBtn = TextView(context).apply {
             text = str.followBtn
+            typeface = UiFonts.bold
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            paint.isFakeBoldText = true
-            setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            minimumHeight = context.dp(42)
+            setPadding(context.dp(16), context.dp(8), context.dp(16), context.dp(8))
             background = solidAccentButtonBg(context, UiColors.ACCENT_ORANGE, 999)
             visibility = View.GONE
         }
@@ -472,16 +836,18 @@ object SheetsAndDialogs {
 
         val tabsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, context.dp(12), 0, context.dp(10))
+            setPadding(0, context.dp(14), 0, context.dp(10))
         }
         root.addView(tabsRow)
 
         val rv = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
+            clipToPadding = false
+            setPadding(0, 0, 0, context.dp(16))
             if (ImageLoader.lowSpecMode) itemAnimator = null
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (context.resources.displayMetrics.heightPixels * 0.55f).toInt()
+                (context.resources.displayMetrics.heightPixels * 0.56f).toInt()
             )
         }
         root.addView(rv)
@@ -546,7 +912,8 @@ object SheetsAndDialogs {
             try {
                 val data = MotlyCore.fetchArtist(userId)
                 val p = data.profile
-                nameTv.text = if (p.verified) "${p.username} ✓" else p.username
+                nameTv.text = p.username
+                verifiedIcon.visibility = if (p.verified) View.VISIBLE else View.GONE
                 statsTv.text = "${p.followersCount} followers · ${p.trackCount} tracks"
                 ImageLoader.loadInto(avatar, p.avatarUrl, 200, R.drawable.app_logo)
 
@@ -555,7 +922,7 @@ object SheetsAndDialogs {
                     followBtn.visibility = View.VISIBLE
                     followBtn.text = if (following) str.followingBtn else str.followBtn
                     followBtn.background = if (following) {
-                        glassCardBackground(context, UiColors.BG_CARD, UiColors.STROKE_ACTIVE, 999)
+                        rippleBackground(context, UiColors.BG_CARD, UiColors.STROKE_ACTIVE, 999)
                     } else {
                         solidAccentButtonBg(context, UiColors.ACCENT_ORANGE, 999)
                     }
@@ -593,15 +960,20 @@ object SheetsAndDialogs {
         onPatchConfig: (JSONObject) -> Unit
     ) {
         val str = StringsI18n.of(isVietnamese)
-        val sheet = BottomSheetDialog(context)
+        val (sheet, outerRoot) = createStudioBottomSheet(context, expandImmediately = true)
+
         val scroll = ScrollView(context).apply {
-            setBackgroundColor(UiColors.BG_DEEP)
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(18), context.dp(16), context.dp(18), context.dp(24))
         }
         scroll.addView(root)
+        outerRoot.addView(scroll)
 
         var eqEnabled = config.eqEnabled
         val gains = config.eqGains.copyOf()
@@ -626,21 +998,23 @@ object SheetsAndDialogs {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, context.dp(12))
         }
+        header.addView(ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(context.dp(22), context.dp(22)).apply {
+                marginEnd = context.dp(10)
+            }
+            setImageDrawable(context.iconDrawable(IconId.EQUALIZER, 22, UiColors.ACCENT_ORANGE))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
         header.addView(TextView(context).apply {
             text = str.eqTitle
+            typeface = UiFonts.bold
             setTextColor(UiColors.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            paint.isFakeBoldText = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        val enableSwitch = Switch(context).apply {
-            text = str.eqEnable
-            setTextColor(UiColors.TEXT_SECONDARY)
-            isChecked = eqEnabled
-            setOnCheckedChangeListener { _, checked ->
-                eqEnabled = checked
-                pushLivePatch()
-            }
+        val enableSwitch = makeSwitchCompat(context, eqEnabled) { checked ->
+            eqEnabled = checked
+            pushLivePatch()
         }
         header.addView(enableSwitch)
         root.addView(header)
@@ -679,7 +1053,7 @@ object SheetsAndDialogs {
                 presetsRow.addView(chip)
             }
             for (custom in customPresets) {
-                val chip = makeChipTextView(context, "★ ${custom.name}", true) {
+                val chip = makeChipTextView(context, custom.name, true, leadingIcon = IconId.STAR) {
                     applyGainsToSliders(custom.gains)
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(
@@ -698,21 +1072,34 @@ object SheetsAndDialogs {
         }
         rebuildPresetChips()
 
+        val bandsCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(context.dp(12), context.dp(10), context.dp(12), context.dp(10))
+            background = glassCardBackground(context, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 16)
+        }
         val freqLabels = arrayOf("31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz")
+        val orangeTint = ColorStateList.valueOf(UiColors.ACCENT_ORANGE)
+        val trackTint = ColorStateList.valueOf(0x30FFFFFF)
+        val thumbTint = ColorStateList.valueOf(Color.WHITE)
+
         for (band in 0 until 10) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, context.dp(4), 0, context.dp(4))
+                minimumHeight = context.dp(40)
             }
             val fTv = TextView(context).apply {
                 text = freqLabels[band]
+                typeface = UiFonts.medium
+                tabularNums()
                 setTextColor(UiColors.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 layoutParams = LinearLayout.LayoutParams(context.dp(48), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             val valTv = TextView(context).apply {
                 text = String.format("%+.1f dB", gains[band])
+                typeface = UiFonts.medium
+                tabularNums()
                 setTextColor(UiColors.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 gravity = Gravity.END
@@ -721,6 +1108,9 @@ object SheetsAndDialogs {
             val sb = SeekBar(context).apply {
                 max = 240
                 progress = ((gains[band] + 12f) * 10f).toInt().coerceIn(0, 240)
+                progressTintList = orangeTint
+                progressBackgroundTintList = trackTint
+                thumbTintList = thumbTint
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
@@ -740,28 +1130,37 @@ object SheetsAndDialogs {
             row.addView(fTv)
             row.addView(sb)
             row.addView(valTv)
-            root.addView(row)
+            bandsCard.addView(row)
         }
+        root.addView(bandsCard)
 
-        val saveBtn = makePrimaryButton(context, str.savePreset) {
-            val input = EditText(context).apply {
-                hint = "My Bass Preset"
+        val saveBtn = makePrimaryButton(context, str.savePreset, leadingIcon = IconId.STAR) {
+            val presetInput = EditText(context).apply {
+                hint = if (isVietnamese) "Ví dụ: Bass Căng" else "My Studio Preset"
+                typeface = UiFonts.regular
+                setHintTextColor(UiColors.TEXT_MUTED)
+                setTextColor(UiColors.TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setSingleLine(true)
+                minimumHeight = context.dp(48)
+                setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+                background = glassCardBackground(context, UiColors.BG_SURFACE, UiColors.STROKE_STRONG, cornerDp = 14)
             }
-            AlertDialog.Builder(context)
-                .setTitle(str.savePreset)
-                .setView(input)
-                .setPositiveButton(str.create) { _, _ ->
-                    val name = input.text?.toString()?.trim().orEmpty()
-                    if (name.isNotEmpty()) {
-                        customPresets.removeAll { it.name.equals(name, ignoreCase = true) }
-                        customPresets.add(CustomEqPresetModel(name, gains.copyOf()))
-                        rebuildPresetChips()
-                        pushLivePatch()
-                    }
+            showDarkModalDialog(
+                context = context,
+                title = str.savePreset,
+                bodyContent = presetInput,
+                confirmLabel = str.create,
+                cancelLabel = str.cancel
+            ) {
+                val name = presetInput.text?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty()) {
+                    customPresets.removeAll { it.name.equals(name, ignoreCase = true) }
+                    customPresets.add(CustomEqPresetModel(name, gains.copyOf()))
+                    rebuildPresetChips()
+                    pushLivePatch()
                 }
-                .setNegativeButton(str.cancel, null)
-                .show()
+            }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -770,7 +1169,7 @@ object SheetsAndDialogs {
         }
         root.addView(saveBtn)
 
-        sheet.setContentView(scroll)
+        sheet.setContentView(outerRoot)
         sheet.show()
     }
 }

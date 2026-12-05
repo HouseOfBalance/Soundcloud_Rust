@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
+import org.motlysuana.scl.core.ImageLoader
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -20,7 +21,19 @@ class WaveformSeekView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
     private val unplayedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x38FFFFFF
+        color = 0x36FFFFFF
+        style = Paint.Style.FILL
+    }
+    private val playedReflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x44FF5A1F
+        style = Paint.Style.FILL
+    }
+    private val unplayedReflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x16FFFFFF
+        style = Paint.Style.FILL
+    }
+    private val scrubGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x38FF5A1F
         style = Paint.Style.FILL
     }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -34,6 +47,11 @@ class WaveformSeekView(context: Context) : View(context) {
     private var scrubProgress: Float = 0f
 
     val isScrubbing: Boolean get() = scrubbing
+
+    init {
+        contentDescription = "Audio waveform seek bar"
+        isFocusable = true
+    }
 
     fun setWaveformBars(rawBars: FloatArray?) {
         bars = if (rawBars == null || rawBars.isEmpty()) {
@@ -59,30 +77,85 @@ class WaveformSeekView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f || bars.isEmpty()) return
 
+        val lowSpec = ImageLoader.lowSpecMode
         val padX = context.dpF(6f)
         val usableW = (w - padX * 2f).coerceAtLeast(1f)
         val count = bars.size
         val step = usableW / count
-        val barWidth = (step * 0.58f).coerceAtLeast(context.dpF(1.8f))
-        val radius = barWidth / 2f
-        val centerY = h * 0.5f
-        val maxHalfH = (h * 0.44f).coerceAtLeast(context.dpF(4f))
-        val minHalfH = context.dpF(2.5f)
+        val barWidth = (step * 0.58f).coerceAtLeast(context.dpF(1.9f))
+        val radius = barWidth * 0.5f
         val activeFrac = if (scrubbing) scrubProgress else progress
 
-        for (i in 0 until count) {
-            val amp = bars[i].coerceIn(0.08f, 1f)
-            val halfH = minHalfH + (maxHalfH - minHalfH) * amp
-            val left = padX + i * step + (step - barWidth) * 0.5f
-            barRect.set(left, centerY - halfH, left + barWidth, centerY + halfH)
-            val barFrac = (i + 0.5f) / count.toFloat()
-            val paint = if (barFrac <= activeFrac) playedPaint else unplayedPaint
-            canvas.drawRoundRect(barRect, radius, radius, paint)
+        if (lowSpec) {
+            val centerY = h * 0.5f
+            val maxHalfH = (h * 0.42f).coerceAtLeast(context.dpF(4f))
+            val minHalfH = context.dpF(2.5f)
+            for (i in 0 until count) {
+                val amp = bars[i].coerceIn(0.08f, 1f)
+                val halfH = minHalfH + (maxHalfH - minHalfH) * amp
+                val left = padX + i * step + (step - barWidth) * 0.5f
+                barRect.set(left, centerY - halfH, left + barWidth, centerY + halfH)
+                val barFrac = (i + 0.5f) / count.toFloat()
+                canvas.drawRoundRect(
+                    barRect,
+                    radius,
+                    radius,
+                    if (barFrac <= activeFrac) playedPaint else unplayedPaint
+                )
+            }
+        } else {
+            val baselineY = h * 0.64f
+            val maxUpH = (h * 0.54f).coerceAtLeast(context.dpF(6f))
+            val minUpH = context.dpF(3.5f)
+            val gapPx = context.dpF(2f)
+
+            for (i in 0 until count) {
+                val amp = bars[i].coerceIn(0.08f, 1f)
+                val upH = minUpH + (maxUpH - minUpH) * amp
+                val downH = (upH * 0.36f).coerceAtLeast(context.dpF(2f))
+                val left = padX + i * step + (step - barWidth) * 0.5f
+                val played = ((i + 0.5f) / count.toFloat()) <= activeFrac
+
+                barRect.set(left, baselineY - upH, left + barWidth, baselineY)
+                canvas.drawRoundRect(
+                    barRect,
+                    radius,
+                    radius,
+                    if (played) playedPaint else unplayedPaint
+                )
+
+                val reflTop = baselineY + gapPx
+                val reflBot = (reflTop + downH).coerceAtMost(h - context.dpF(2f))
+                if (reflBot > reflTop) {
+                    barRect.set(left, reflTop, left + barWidth, reflBot)
+                    canvas.drawRoundRect(
+                        barRect,
+                        radius,
+                        radius,
+                        if (played) playedReflectPaint else unplayedReflectPaint
+                    )
+                }
+            }
         }
 
         val playheadX = padX + usableW * activeFrac
-        val dotR = if (scrubbing) context.dpF(6.5f) else context.dpF(4.5f)
-        canvas.drawCircle(playheadX, centerY, dotR, thumbPaint)
+        val headHalfH = (h * (if (scrubbing) 0.42f else 0.36f)).coerceAtLeast(context.dpF(8f))
+        val midY = h * 0.5f
+
+        if (scrubbing && !lowSpec) {
+            val glowHalfW = context.dpF(5.5f)
+            barRect.set(
+                playheadX - glowHalfW,
+                midY - headHalfH - context.dpF(2f),
+                playheadX + glowHalfW,
+                midY + headHalfH + context.dpF(2f)
+            )
+            canvas.drawRoundRect(barRect, glowHalfW, glowHalfW, scrubGlowPaint)
+        }
+
+        val pillHalfW = context.dpF(if (scrubbing) 1.9f else 1.5f)
+        barRect.set(playheadX - pillHalfW, midY - headHalfH, playheadX + pillHalfW, midY + headHalfH)
+        canvas.drawRoundRect(barRect, pillHalfW, pillHalfW, thumbPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
