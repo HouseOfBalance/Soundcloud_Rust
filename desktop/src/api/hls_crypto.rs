@@ -1,5 +1,5 @@
 //! Pure-Rust HLS AES-128 CBC segment decryption, master M3U8 variant selection,
-//! and 188-byte MPEG-TS PES audio payload unwrapping.
+//! 188-byte MPEG-TS PES audio payload unwrapping, and fMP4/MP3 segment sanitization.
 
 use url::Url;
 
@@ -505,6 +505,444 @@ pub fn unwrap_mpeg_ts_audio(data: &[u8]) -> Option<Vec<u8>> {
     (buf.len() < orig_len).then_some(buf)
 }
 
+#[inline]
+pub(crate) fn parse_bmff_box_header(buf: &[u8], pos: usize) -> Option<(usize, usize, [u8; 4])> {
+    if pos.checked_add(8)? > buf.len() {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+    let typ = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+    let (box_len, hdr_len) = match raw_size {
+        0 => (buf.len() - pos, 8usize),
+        1 => {
+            if pos.checked_add(16)? > buf.len() {
+                return None;
+            }
+            let large = u64::from_be_bytes([
+                buf[pos + 8],
+                buf[pos + 9],
+                buf[pos + 10],
+                buf[pos + 11],
+                buf[pos + 12],
+                buf[pos + 13],
+                buf[pos + 14],
+                buf[pos + 15],
+            ]);
+            let len = usize::try_from(large).ok()?;
+            if len < 16 {
+                return None;
+            }
+            (len, 16usize)
+        }
+        n => {
+            let len = n as usize;
+            if len < 8 {
+                return None;
+            }
+            (len, 8usize)
+        }
+    };
+    if pos.checked_add(box_len)? > buf.len() {
+        return None;
+    }
+    Some((box_len, hdr_len, typ))
+}
+
+fn moof_uses_explicit_base_data_offset(moof_body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < moof_body.len() {
+        let Some((box_len, hdr_len, typ)) = parse_bmff_box_header(moof_body, pos) else {
+            return true;
+        };
+        if &typ == b"traf" {
+            let traf_body = &moof_body[pos + hdr_len..pos + box_len];
+            let mut tpos = 0usize;
+            while tpos < traf_body.len() {
+                let Some((tlen, thdr, ttyp)) = parse_bmff_box_header(traf_body, tpos) else {
+                    return true;
+                };
+                if &ttyp == b"tfhd" && tlen >= thdr + 4 {
+                    let flags = u32::from_be_bytes([
+                        0,
+                        traf_body[tpos + thdr + 1],
+                        traf_body[tpos + thdr + 2],
+                        traf_body[tpos + thdr + 3],
+                    ]);
+                    if flags & 0x000001 != 0 {
+                        return true;
+                    }
+                }
+                tpos += tlen;
+            }
+        }
+        pos += box_len;
+    }
+    false
+}
+
+#[inline]
+fn is_fmp4_segment_index_box(typ: &[u8; 4]) -> bool {
+    matches!(typ, b"styp" | b"sidx" | b"ssix" | b"emsg" | b"prft")
+}
+
+// Per-segment styp/sidx boxes declare 1 subsegment (~8–10s), making Stagefright stop after seg 0.
+pub fn sanitize_fmp4_media_segment_in_place(buf: &mut Vec<u8>) {
+    let Some((_, _, first_typ)) = parse_bmff_box_header(buf, 0) else {
+        return;
+    };
+    if !is_fmp4_segment_index_box(&first_typ) && !matches!(&first_typ, b"moof" | b"free" | b"skip")
+    {
+        return;
+    }
+
+    let mut pos = 0usize;
+    let mut saw_moof = false;
+    let mut saw_strip = false;
+    while pos < buf.len() {
+        let Some((box_len, hdr_len, typ)) = parse_bmff_box_header(buf, pos) else {
+            return;
+        };
+        if matches!(&typ, b"ftyp" | b"moov") {
+            return;
+        }
+        if &typ == b"moof" {
+            if moof_uses_explicit_base_data_offset(&buf[pos + hdr_len..pos + box_len]) {
+                return;
+            }
+            saw_moof = true;
+        } else if is_fmp4_segment_index_box(&typ) {
+            saw_strip = true;
+        }
+        pos += box_len;
+    }
+
+    if !saw_moof || !saw_strip {
+        return;
+    }
+
+    let mut read_pos = 0usize;
+    let mut write_pos = 0usize;
+    while read_pos < buf.len() {
+        let Some((box_len, _, typ)) = parse_bmff_box_header(buf, read_pos) else {
+            break;
+        };
+        if !is_fmp4_segment_index_box(&typ) {
+            if write_pos != read_pos {
+                buf.copy_within(read_pos..read_pos + box_len, write_pos);
+            }
+            write_pos += box_len;
+        }
+        read_pos += box_len;
+    }
+    if write_pos > 0 {
+        buf.truncate(write_pos);
+    }
+}
+
+#[inline]
+fn scaled_ticks_u64(duration_secs: f64, timescale: u32) -> u64 {
+    ((duration_secs * f64::from(timescale)).round() as u64).max(1)
+}
+
+#[inline]
+fn scaled_ticks_u32(duration_secs: f64, timescale: u32) -> u32 {
+    scaled_ticks_u64(duration_secs, timescale).min(u64::from(u32::MAX - 1)) as u32
+}
+
+#[inline]
+fn read_be_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_be_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_be_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn patch_u32_if_zero(buf: &mut [u8], off: usize, val: u32) {
+    if read_be_u32(buf, off) == 0 {
+        buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[inline]
+fn patch_u64_if_zero(buf: &mut [u8], off: usize, val: u64) {
+    if read_be_u64(buf, off) == 0 {
+        buf[off..off + 8].copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+// SoundCloud init.mp4 sets mvhd/tkhd/elst/mdhd duration=0; patching enables full duration & seeking.
+pub fn patch_fmp4_init_duration_in_place(buf: &mut [u8], duration_secs: f64) {
+    if !duration_secs.is_finite() || duration_secs <= 1.0 {
+        return;
+    }
+
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let Some((box_len, hdr_len, typ)) = parse_bmff_box_header(buf, pos) else {
+            return;
+        };
+        if &typ == b"moov" {
+            let moov_start = pos + hdr_len;
+            let moov_end = pos + box_len;
+            let mut movie_ts = 0u32;
+
+            let mut mpos = moov_start;
+            while mpos < moov_end {
+                let Some((mlen, mhdr, mtyp)) = parse_bmff_box_header(&buf[..moov_end], mpos) else {
+                    break;
+                };
+                if &mtyp == b"mvhd" && mlen >= mhdr + 20 {
+                    let ver = buf[mpos + mhdr];
+                    if ver == 0 {
+                        movie_ts = read_be_u32(buf, mpos + mhdr + 12);
+                        if movie_ts > 0 {
+                            patch_u32_if_zero(
+                                buf,
+                                mpos + mhdr + 16,
+                                scaled_ticks_u32(duration_secs, movie_ts),
+                            );
+                        }
+                    } else if ver == 1 && mlen >= mhdr + 32 {
+                        movie_ts = read_be_u32(buf, mpos + mhdr + 20);
+                        if movie_ts > 0 {
+                            patch_u64_if_zero(
+                                buf,
+                                mpos + mhdr + 24,
+                                scaled_ticks_u64(duration_secs, movie_ts),
+                            );
+                        }
+                    }
+                    break;
+                }
+                mpos += mlen;
+            }
+
+            let movie_dur_u32 = (movie_ts > 0).then(|| scaled_ticks_u32(duration_secs, movie_ts));
+            let movie_dur_u64 = (movie_ts > 0).then(|| scaled_ticks_u64(duration_secs, movie_ts));
+
+            let mut cpos = moov_start;
+            while cpos < moov_end {
+                let Some((clen, chdr, ctyp)) = parse_bmff_box_header(&buf[..moov_end], cpos) else {
+                    break;
+                };
+                if &ctyp == b"mvex" && movie_ts > 0 {
+                    let mvex_end = cpos + clen;
+                    let mut xpos = cpos + chdr;
+                    while xpos < mvex_end {
+                        let Some((xlen, xhdr, xtyp)) =
+                            parse_bmff_box_header(&buf[..mvex_end], xpos)
+                        else {
+                            break;
+                        };
+                        if &xtyp == b"mehd" && xlen >= xhdr + 8 {
+                            let ver = buf[xpos + xhdr];
+                            if ver == 0 {
+                                patch_u32_if_zero(buf, xpos + xhdr + 4, movie_dur_u32.unwrap());
+                            } else if ver == 1 && xlen >= xhdr + 12 {
+                                patch_u64_if_zero(buf, xpos + xhdr + 4, movie_dur_u64.unwrap());
+                            }
+                        }
+                        xpos += xlen;
+                    }
+                } else if &ctyp == b"trak" {
+                    let trak_end = cpos + clen;
+                    let mut kpos = cpos + chdr;
+                    while kpos < trak_end {
+                        let Some((klen, khdr, ktyp)) =
+                            parse_bmff_box_header(&buf[..trak_end], kpos)
+                        else {
+                            break;
+                        };
+                        if &ktyp == b"tkhd" && movie_ts > 0 && klen >= khdr + 24 {
+                            let ver = buf[kpos + khdr];
+                            if ver == 0 {
+                                patch_u32_if_zero(buf, kpos + khdr + 20, movie_dur_u32.unwrap());
+                            } else if ver == 1 && klen >= khdr + 36 {
+                                patch_u64_if_zero(buf, kpos + khdr + 28, movie_dur_u64.unwrap());
+                            }
+                        } else if &ktyp == b"edts" && movie_ts > 0 {
+                            let edts_end = kpos + klen;
+                            let mut epos = kpos + khdr;
+                            while epos < edts_end {
+                                let Some((elen, ehdr, etyp)) =
+                                    parse_bmff_box_header(&buf[..edts_end], epos)
+                                else {
+                                    break;
+                                };
+                                if &etyp == b"elst" && elen >= ehdr + 20 {
+                                    let ver = buf[epos + ehdr];
+                                    let cnt = read_be_u32(buf, epos + ehdr + 4);
+                                    if cnt == 1 && ver == 0 {
+                                        let mtime = read_be_u32(buf, epos + ehdr + 12) as i32;
+                                        if mtime >= 0 {
+                                            patch_u32_if_zero(
+                                                buf,
+                                                epos + ehdr + 8,
+                                                movie_dur_u32.unwrap(),
+                                            );
+                                        }
+                                    } else if cnt == 1 && ver == 1 && elen >= ehdr + 28 {
+                                        let mtime = read_be_u64(buf, epos + ehdr + 16) as i64;
+                                        if mtime >= 0 {
+                                            patch_u64_if_zero(
+                                                buf,
+                                                epos + ehdr + 8,
+                                                movie_dur_u64.unwrap(),
+                                            );
+                                        }
+                                    }
+                                }
+                                epos += elen;
+                            }
+                        } else if &ktyp == b"mdia" {
+                            let mdia_end = kpos + klen;
+                            let mut dpos = kpos + khdr;
+                            while dpos < mdia_end {
+                                let Some((dlen, dhdr, dtyp)) =
+                                    parse_bmff_box_header(&buf[..mdia_end], dpos)
+                                else {
+                                    break;
+                                };
+                                if &dtyp == b"mdhd" && dlen >= dhdr + 20 {
+                                    let ver = buf[dpos + dhdr];
+                                    if ver == 0 {
+                                        let ts = read_be_u32(buf, dpos + dhdr + 12);
+                                        if ts > 0 {
+                                            patch_u32_if_zero(
+                                                buf,
+                                                dpos + dhdr + 16,
+                                                scaled_ticks_u32(duration_secs, ts),
+                                            );
+                                        }
+                                    } else if ver == 1 && dlen >= dhdr + 32 {
+                                        let ts = read_be_u32(buf, dpos + dhdr + 20);
+                                        if ts > 0 {
+                                            patch_u64_if_zero(
+                                                buf,
+                                                dpos + dhdr + 24,
+                                                scaled_ticks_u64(duration_secs, ts),
+                                            );
+                                        }
+                                    }
+                                }
+                                dpos += dlen;
+                            }
+                        }
+                        kpos += klen;
+                    }
+                }
+                cpos += clen;
+            }
+            return;
+        }
+        pos += box_len;
+    }
+}
+
+fn mp3_layer3_frame_len(hdr: [u8; 4]) -> Option<usize> {
+    if hdr[0] != 0xFF || (hdr[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let ver_bits = (hdr[1] >> 3) & 0x03;
+    let layer_bits = (hdr[1] >> 1) & 0x03;
+    if ver_bits == 0x01 || layer_bits != 0x01 {
+        return None;
+    }
+    let br_idx = (hdr[2] >> 4) as usize;
+    let sr_idx = ((hdr[2] >> 2) & 0x03) as usize;
+    if br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    let pad = ((hdr[2] >> 1) & 0x01) as usize;
+    let sr = match ver_bits {
+        3 => [44_100usize, 48_000, 32_000][sr_idx],
+        2 => [22_050usize, 24_000, 16_000][sr_idx],
+        _ => [11_025usize, 12_000, 8_000][sr_idx],
+    };
+    let br_kbps = if ver_bits == 3 {
+        [0usize, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320][br_idx]
+    } else {
+        [0usize, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160][br_idx]
+    };
+    let coeff = if ver_bits == 3 { 144_000 } else { 72_000 };
+    Some((coeff * br_kbps) / sr + pad)
+}
+
+// Strips per-segment Xing/Info/VBRI VBR headers and trailing-segment ID3v2 tags on MP3 HLS.
+pub fn sanitize_hls_mp3_segment_in_place(buf: &mut Vec<u8>, strip_id3: bool, strip_xing: bool) {
+    if !strip_id3 && !strip_xing {
+        return;
+    }
+    let mut id3_end = 0usize;
+    if buf.len() >= 10
+        && &buf[0..3] == b"ID3"
+        && ((buf[6] | buf[7] | buf[8] | buf[9]) & 0x80) == 0
+    {
+        let body = ((buf[6] as usize) << 21)
+            | ((buf[7] as usize) << 14)
+            | ((buf[8] as usize) << 7)
+            | (buf[9] as usize);
+        let footer = if buf[5] & 0x10 != 0 { 10 } else { 0 };
+        let candidate = 10 + body + footer;
+        if candidate < buf.len() {
+            id3_end = candidate;
+        }
+    }
+
+    let frame_start = id3_end;
+    let mut frame_end = frame_start;
+    if strip_xing && frame_start + 4 <= buf.len() {
+        let hdr = [
+            buf[frame_start],
+            buf[frame_start + 1],
+            buf[frame_start + 2],
+            buf[frame_start + 3],
+        ];
+        if let Some(flen) = mp3_layer3_frame_len(hdr) {
+            if frame_start + flen < buf.len() {
+                let frame_payload = &buf[frame_start + 4..frame_start + flen];
+                if frame_payload
+                    .windows(4)
+                    .any(|w| matches!(w, b"Xing" | b"Info" | b"VBRI"))
+                {
+                    frame_end = frame_start + flen;
+                }
+            }
+        }
+    }
+
+    let keep_id3 = !strip_id3 && id3_end > 0;
+    let drop_id3 = strip_id3 && id3_end > 0;
+    let drop_xing = frame_end > frame_start;
+    if !drop_id3 && !drop_xing {
+        return;
+    }
+
+    let mut write_pos = if keep_id3 { id3_end } else { 0 };
+    let tail_start = frame_end;
+    let tail_len = buf.len() - tail_start;
+    if tail_len == 0 {
+        return;
+    }
+    if tail_start != write_pos {
+        buf.copy_within(tail_start..buf.len(), write_pos);
+    }
+    write_pos += tail_len;
+    buf.truncate(write_pos);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +1248,183 @@ high/playlist.m3u8
         unwrap_mpeg_ts_audio_in_place(&mut fmp4);
         assert_eq!(fmp4, before);
         assert!(unwrap_mpeg_ts_audio(&fmp4).is_none());
+    }
+
+    fn bmff_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn sanitize_fmp4_media_segment_strips_styp_and_sidx_in_place() {
+        let styp = bmff_box(b"styp", b"msdh\x00\x00\x00\x00msdhmsix");
+        let sidx = bmff_box(b"sidx", &[0u8; 44]);
+        let mfhd = bmff_box(b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+        // tfhd flags = 0x020038 (default-base-is-moof, no explicit base-data-offset)
+        let tfhd = bmff_box(
+            b"tfhd",
+            &[0x00, 0x02, 0x00, 0x38, 0, 0, 0, 1, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        );
+        let traf = bmff_box(b"traf", &tfhd);
+        let mut moof_body = mfhd.clone();
+        moof_body.extend_from_slice(&traf);
+        let moof = bmff_box(b"moof", &moof_body);
+        let mdat = bmff_box(b"mdat", &[0xA5; 256]);
+
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&styp);
+        seg.extend_from_slice(&sidx);
+        seg.extend_from_slice(&moof);
+        seg.extend_from_slice(&mdat);
+
+        let mut expected = moof;
+        expected.extend_from_slice(&mdat);
+
+        let orig_ptr = seg.as_ptr();
+        sanitize_fmp4_media_segment_in_place(&mut seg);
+        assert_eq!(seg.as_ptr(), orig_ptr, "must compact fMP4 segment in place");
+        assert_eq!(seg, expected);
+
+        // Init segments (ftyp + moov) must never be modified.
+        let mut init = bmff_box(b"ftyp", b"iso5\x00\x00\x00\x00iso5mp41");
+        init.extend_from_slice(&bmff_box(b"moov", &[0u8; 24]));
+        let init_before = init.clone();
+        sanitize_fmp4_media_segment_in_place(&mut init);
+        assert_eq!(init, init_before);
+
+        // Segments with explicit base-data-offset (flag 0x000001) must remain untouched.
+        let tfhd_abs = bmff_box(
+            b"tfhd",
+            &[0x00, 0x00, 0x00, 0x01, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 76],
+        );
+        let traf_abs = bmff_box(b"traf", &tfhd_abs);
+        let mut moof_abs_body = mfhd;
+        moof_abs_body.extend_from_slice(&traf_abs);
+        let mut seg_abs = styp;
+        seg_abs.extend_from_slice(&bmff_box(b"moof", &moof_abs_body));
+        seg_abs.extend_from_slice(&bmff_box(b"mdat", &[1, 2, 3, 4]));
+        let seg_abs_before = seg_abs.clone();
+        sanitize_fmp4_media_segment_in_place(&mut seg_abs);
+        assert_eq!(seg_abs, seg_abs_before);
+    }
+
+    #[test]
+    fn patch_fmp4_init_duration_updates_zero_duration_headers() {
+        let ftyp = bmff_box(b"ftyp", b"iso5\x00\x00\x00\x00iso5mp41");
+
+        let mut mvhd_body = vec![0u8; 100];
+        mvhd_body[12..16].copy_from_slice(&1_000u32.to_be_bytes()); // timescale = 1000
+        let mvhd = bmff_box(b"mvhd", &mvhd_body);
+
+        let mut tkhd_body = vec![0u8; 84];
+        tkhd_body[0..4].copy_from_slice(&[0, 0, 0, 3]);
+        tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = bmff_box(b"tkhd", &tkhd_body);
+
+        let mut elst_body = vec![0u8; 20];
+        elst_body[4..8].copy_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        elst_body[16..20].copy_from_slice(&[0, 1, 0, 0]); // rate = 1.0
+        let elst = bmff_box(b"elst", &elst_body);
+        let edts = bmff_box(b"edts", &elst);
+
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&44_100u32.to_be_bytes()); // timescale = 44100
+        let mdhd = bmff_box(b"mdhd", &mdhd_body);
+        let mdia = bmff_box(b"mdia", &mdhd);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&edts);
+        trak_body.extend_from_slice(&mdia);
+        let trak = bmff_box(b"trak", &trak_body);
+
+        let mehd = bmff_box(b"mehd", &[0u8; 8]);
+        let mvex = bmff_box(b"mvex", &mehd);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        moov_body.extend_from_slice(&mvex);
+        let moov = bmff_box(b"moov", &moov_body);
+
+        let mut init = ftyp;
+        init.extend_from_slice(&moov);
+
+        patch_fmp4_init_duration_in_place(&mut init, 298.077);
+
+        let find_tag = |buf: &[u8], tag: &[u8; 4]| -> usize {
+            buf.windows(4).position(|w| w == tag).unwrap() - 4
+        };
+        let mvhd_off = find_tag(&init, b"mvhd");
+        let tkhd_off = find_tag(&init, b"tkhd");
+        let elst_off = find_tag(&init, b"elst");
+        let mdhd_off = find_tag(&init, b"mdhd");
+        let mehd_off = find_tag(&init, b"mehd");
+
+        assert_eq!(
+            u32::from_be_bytes(init[mvhd_off + 24..mvhd_off + 28].try_into().unwrap()),
+            298_077
+        );
+        assert_eq!(
+            u32::from_be_bytes(init[tkhd_off + 28..tkhd_off + 32].try_into().unwrap()),
+            298_077
+        );
+        assert_eq!(
+            u32::from_be_bytes(init[elst_off + 16..elst_off + 20].try_into().unwrap()),
+            298_077
+        );
+        assert_eq!(
+            u32::from_be_bytes(init[mdhd_off + 24..mdhd_off + 28].try_into().unwrap()),
+            13_145_196
+        );
+        assert_eq!(
+            u32::from_be_bytes(init[mehd_off + 12..mehd_off + 16].try_into().unwrap()),
+            298_077
+        );
+
+        // Existing non-zero durations must not be clobbered on a subsequent call.
+        patch_fmp4_init_duration_in_place(&mut init, 42.0);
+        assert_eq!(
+            u32::from_be_bytes(init[mvhd_off + 24..mvhd_off + 28].try_into().unwrap()),
+            298_077
+        );
+    }
+
+    #[test]
+    fn sanitize_hls_mp3_segment_strips_xing_and_trailing_id3() {
+        let mut id3 = b"ID3\x04\x00\x00\x00\x00\x00\x0A".to_vec();
+        id3.extend_from_slice(&[0u8; 10]); // 20-byte ID3v2 tag
+
+        // MPEG-1 Layer III, 128 kbps, 44.1 kHz, pad=0 => 417 bytes/frame
+        let mut xing_frame = vec![0u8; 417];
+        xing_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+        xing_frame[36..40].copy_from_slice(b"Xing");
+
+        let mut audio_frame = vec![0x55u8; 417];
+        audio_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+
+        let mut seg0 = id3.clone();
+        seg0.extend_from_slice(&xing_frame);
+        seg0.extend_from_slice(&audio_frame);
+        sanitize_hls_mp3_segment_in_place(&mut seg0, false, true);
+        let mut expected_seg0 = id3.clone();
+        expected_seg0.extend_from_slice(&audio_frame);
+        assert_eq!(seg0, expected_seg0);
+
+        let mut seg1 = id3;
+        seg1.extend_from_slice(&xing_frame);
+        seg1.extend_from_slice(&audio_frame);
+        sanitize_hls_mp3_segment_in_place(&mut seg1, true, true);
+        assert_eq!(seg1, audio_frame);
+
+        // ADTS AAC frame (layer bits == 00) must not be touched.
+        let mut adts = vec![0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x11, 0x22, 0x33];
+        let adts_before = adts.clone();
+        sanitize_hls_mp3_segment_in_place(&mut adts, true, true);
+        assert_eq!(adts, adts_before);
     }
 }

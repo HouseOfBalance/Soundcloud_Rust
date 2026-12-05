@@ -8,8 +8,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::api::hls_crypto::{
-    decrypt_aes128_cbc_pkcs7_in_place, parse_ext_x_key, resolve_master_m3u8_variant, segment_iv,
-    unwrap_mpeg_ts_audio_in_place, ExpandedAes128Key, HlsKeyDirective,
+    decrypt_aes128_cbc_pkcs7_in_place, parse_ext_x_key, patch_fmp4_init_duration_in_place,
+    resolve_master_m3u8_variant, sanitize_fmp4_media_segment_in_place,
+    sanitize_hls_mp3_segment_in_place, segment_iv, unwrap_mpeg_ts_audio_in_place,
+    ExpandedAes128Key, HlsKeyDirective,
 };
 use crate::api::oauth_stream::try_stream_oauth_endpoint;
 use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
@@ -861,6 +863,7 @@ async fn stream_hls_from_offset_inner(
     sink.on_stream_origin(actual_start_secs, is_complete);
     sink.on_start(0);
 
+    let has_init_map = playlist.init_url.is_some();
     let mut emitted_audio_header = false;
     if let Some(ref init) = playlist.init_url {
         let mut init_data = fetch_segment_with_retry(&sc.media_http, init).await?;
@@ -875,6 +878,9 @@ async fn stream_hls_from_offset_inner(
         }
         if !is_streamable_audio_prefix(&init_data) {
             return Err("HLS init segment is encrypted or invalid".to_string());
+        }
+        if is_complete && total_dur > 1.0 {
+            patch_fmp4_init_duration_in_place(&mut init_data, total_dur);
         }
         emitted_audio_header = true;
         sink.on_chunk(&init_data)?;
@@ -947,7 +953,7 @@ async fn stream_hls_from_offset_inner(
                     }
                     _ => None,
                 };
-                let segment = match decrypt_and_unwrap_segment(segment, aes_params, true).await {
+                let mut segment = match decrypt_and_unwrap_segment(segment, aes_params, true).await {
                     Ok(seg) => seg,
                     Err(e) => {
                         for (_, pending) in inflight {
@@ -956,6 +962,15 @@ async fn stream_hls_from_offset_inner(
                         return Err(e);
                     }
                 };
+                if has_init_map {
+                    sanitize_fmp4_media_segment_in_place(&mut segment);
+                } else {
+                    sanitize_hls_mp3_segment_in_place(
+                        &mut segment,
+                        orig_idx > start_idx,
+                        total_segs > 1,
+                    );
+                }
                 if !emitted_audio_header {
                     if !is_streamable_audio_prefix(&segment) {
                         for (_, pending) in inflight {

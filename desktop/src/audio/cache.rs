@@ -123,6 +123,82 @@ fn modified_ns(meta: &Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+// Rejects legacy v2.2.0/v2.3.0 fMP4 cache files that still retain per-segment styp/sidx boxes.
+fn has_poisoned_fmp4_segment_index(file: &mut File, file_len: u64, head: &[u8]) -> bool {
+    if head.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let mut pos = 0u64;
+    for _ in 0..8 {
+        if pos.saturating_add(8) > file_len {
+            break;
+        }
+        let mut hdr = [0u8; 16];
+        let avail = if let Some(rest) = usize::try_from(pos).ok().and_then(|p| head.get(p..)) {
+            let copy_len = rest.len().min(16);
+            hdr[..copy_len].copy_from_slice(&rest[..copy_len]);
+            copy_len
+        } else {
+            if file.seek(SeekFrom::Start(pos)).is_err() {
+                return false;
+            }
+            file.read(&mut hdr).unwrap_or(0)
+        };
+        if avail < 8 {
+            break;
+        }
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if matches!(&typ, b"styp" | b"sidx") {
+            return true;
+        }
+        if matches!(&typ, b"moof" | b"mdat") {
+            return false;
+        }
+        let box_len = match raw_size {
+            0 => return false,
+            1 => {
+                let full_hdr = if avail >= 16 {
+                    hdr
+                } else {
+                    if file.seek(SeekFrom::Start(pos)).is_err() {
+                        return false;
+                    }
+                    let mut b16 = [0u8; 16];
+                    if file.read_exact(&mut b16).is_err() {
+                        return false;
+                    }
+                    b16
+                };
+                let large = u64::from_be_bytes([
+                    full_hdr[8],
+                    full_hdr[9],
+                    full_hdr[10],
+                    full_hdr[11],
+                    full_hdr[12],
+                    full_hdr[13],
+                    full_hdr[14],
+                    full_hdr[15],
+                ]);
+                if large < 16 {
+                    return false;
+                }
+                large
+            }
+            n if n >= 8 => u64::from(n),
+            _ => return false,
+        };
+        let Some(next_pos) = pos.checked_add(box_len) else {
+            return false;
+        };
+        if next_pos > file_len {
+            return false;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
 pub fn is_valid_cached_file(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -133,9 +209,10 @@ pub fn is_valid_cached_file(path: &Path) -> bool {
     if !meta.is_file() || meta.len() < MIN_AUDIO_SIZE {
         return false;
     }
-    let mut sniff = [0u8; AUDIO_SNIFF_LEN];
+    let mut sniff = [0u8; 2048];
     let n = file.read(&mut sniff).unwrap_or(0);
-    is_valid_audio(&sniff[..n], meta.len())
+    is_valid_audio(&sniff[..n.min(AUDIO_SNIFF_LEN)], meta.len())
+        && !has_poisoned_fmp4_segment_index(&mut file, meta.len(), &sniff[..n])
 }
 
 struct SinkWriterState {
@@ -1014,6 +1091,10 @@ impl AudioCache {
         if is_valid_cached_file(&pinned) {
             return Some(pinned);
         }
+        if fs::metadata(&pinned).is_ok_and(|m| m.is_file()) {
+            let _ = fs::remove_file(&pinned);
+            let _ = fs::remove_file(self.pinned_dir.join(quality_filename(track_id)));
+        }
         let path = self.track_path(track_id);
         if is_valid_cached_file(&path) {
             self.inner.touch_last_used(track_id);
@@ -1546,6 +1627,55 @@ mod tests {
         assert!(final_path.exists());
 
         let _ = fs::remove_file(&final_path);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_and_purges_legacy_fmp4_cache_with_styp_sidx_while_keeping_clean_fmp4() {
+        let root = temp_dir("fmp4_sidx_purge");
+        let cache = AudioCache::new(root.join("audio"));
+        fs::create_dir_all(&cache.pinned_dir).unwrap();
+
+        let mk_box = |typ: &[u8; 4], body_len: usize| -> Vec<u8> {
+            let total = (8 + body_len) as u32;
+            let mut b = Vec::with_capacity(total as usize);
+            b.extend_from_slice(&total.to_be_bytes());
+            b.extend_from_slice(typ);
+            b.resize(total as usize, 0);
+            b
+        };
+
+        let mut poisoned = Vec::new();
+        poisoned.extend_from_slice(&mk_box(b"ftyp", 20));
+        poisoned.extend_from_slice(&mk_box(b"moov", 256));
+        poisoned.extend_from_slice(&mk_box(b"styp", 16));
+        poisoned.extend_from_slice(&mk_box(b"sidx", 44));
+        poisoned.extend_from_slice(&mk_box(b"moof", 128));
+        poisoned.extend_from_slice(&mk_box(b"mdat", 12 * 1024));
+
+        let bad_lru = cache.track_path(777);
+        let bad_pin = cache.pinned_track_path(888);
+        fs::write(&bad_lru, &poisoned).unwrap();
+        cache.write_quality(777, StreamQuality::Hq160);
+        fs::write(&bad_pin, &poisoned).unwrap();
+
+        assert!(!is_valid_cached_file(&bad_lru));
+        assert_eq!(cache.resolve_valid_cached(777), None);
+        assert!(!bad_lru.exists(), "poisoned LRU fMP4 cache must be deleted");
+        assert_eq!(cache.resolve_valid_cached(888), None);
+        assert!(!bad_pin.exists(), "poisoned pinned fMP4 cache must be deleted");
+
+        let mut clean = Vec::new();
+        clean.extend_from_slice(&mk_box(b"ftyp", 20));
+        clean.extend_from_slice(&mk_box(b"moov", 256));
+        clean.extend_from_slice(&mk_box(b"moof", 128));
+        clean.extend_from_slice(&mk_box(b"mdat", 12 * 1024));
+
+        let good_lru = cache.track_path(999);
+        fs::write(&good_lru, &clean).unwrap();
+        assert!(is_valid_cached_file(&good_lru));
+        assert_eq!(cache.resolve_valid_cached(999), Some(good_lru));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

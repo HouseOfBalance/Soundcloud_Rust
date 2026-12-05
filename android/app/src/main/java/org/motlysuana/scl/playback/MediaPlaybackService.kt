@@ -597,9 +597,12 @@ class MediaPlaybackService : Service() {
                     return@launch
                 }
 
-                val actualDur = mp.duration.toLong().takeIf { it > 0L }
-                    ?: prepared.resolvedDurationMs
-                    ?: track.durationMs
+                val actualDur = resolveReliableDurationMs(
+                    playerDurationMs = mp.duration,
+                    resolvedDurationMs = prepared.resolvedDurationMs,
+                    fallbackDurationMs = track.durationMs,
+                    isPreview = prepared.isPreview
+                )
 
                 primaryPlayer = mp
                 bindOrUpdateEqualizer(mp, reuseExisting = false)
@@ -723,7 +726,12 @@ class MediaPlaybackService : Service() {
         applyVolumes()
         trackStartedElapsedMs = SystemClock.elapsedRealtime()
 
-        val actualDur = slot.player.duration.toLong().takeIf { it > 0L } ?: slot.durationMs
+        val actualDur = resolveReliableDurationMs(
+            playerDurationMs = slot.player.duration,
+            resolvedDurationMs = slot.durationMs,
+            fallbackDurationMs = slot.track.durationMs,
+            isPreview = slot.isPreview
+        )
         _state.value = _state.value.copy(
             queueIndex = slot.queueIdx,
             currentTrack = slot.track,
@@ -826,13 +834,34 @@ class MediaPlaybackService : Service() {
                     localPath = prep.localPath,
                     quality = prep.quality,
                     isPreview = prep.isPreview,
-                    durationMs = prep.resolvedDurationMs ?: nextTrack.durationMs,
+                    durationMs = resolveReliableDurationMs(
+                        playerDurationMs = mp.duration,
+                        resolvedDurationMs = prep.resolvedDurationMs,
+                        fallbackDurationMs = nextTrack.durationMs,
+                        isPreview = prep.isPreview
+                    ),
                     player = mp,
                     equalizer = eq
                 )
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun resolveReliableDurationMs(
+        playerDurationMs: Int,
+        resolvedDurationMs: Long?,
+        fallbackDurationMs: Long,
+        isPreview: Boolean
+    ): Long {
+        val mpDur = playerDurationMs.toLong().takeIf { it > 0L }
+        val expected = resolvedDurationMs?.takeIf { it > 0L } ?: fallbackDurationMs.takeIf { it > 0L }
+        if (!isPreview && expected != null && expected >= 45_000L) {
+            if (mpDur == null || mpDur < (expected * 2L) / 5L) {
+                return expected
+            }
+        }
+        return mpDur ?: expected ?: 0L
     }
 
     private fun effectiveCrossfadeSecs(): Float {

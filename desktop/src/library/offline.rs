@@ -85,8 +85,9 @@ pub fn reconcile(manifest: &mut OfflineManifest, dir: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     manifest.entries.retain(|e| seen.insert(e.track.id));
     manifest.entries.retain_mut(|e| {
-        match std::fs::metadata(dir.join(track_filename(e.track.id))) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+        let path = dir.join(track_filename(e.track.id));
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 && is_valid_cached_file(&path) => {
                 e.bytes = meta.len();
                 true
             }
