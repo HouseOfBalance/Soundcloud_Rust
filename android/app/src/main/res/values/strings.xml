@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MotlySCL</string>
+    <string name="playback_channel_name">Music Playback</string>
+    <string name="playback_channel_desc">Background audio playback and lock-screen controls</string>
+</resources>

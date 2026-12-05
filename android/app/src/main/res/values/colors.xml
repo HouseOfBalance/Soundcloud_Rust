@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0B0D13</color>
+    <color name="bg_deep">#0B0D13</color>
+    <color name="bg_surface">#141824</color>
+    <color name="bg_card">#1B2030</color>
+    <color name="bg_glass">#CC161B28</color>
+    <color name="stroke_glass">#29FFFFFF</color>
+    <color name="accent_orange">#FF5500</color>
+    <color name="accent_orange_soft">#33FF5500</color>
+    <color name="accent_emerald">#34D399</color>
+    <color name="accent_sky">#38BDF8</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="text_muted">#64748B</color>
+    <color name="danger_red">#EF4444</color>
+</resources>

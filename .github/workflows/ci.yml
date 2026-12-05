@@ -40,3 +40,94 @@ jobs:
 
       - name: Check Windows target compilation
         run: cargo check --locked --target x86_64-pc-windows-gnu
+
+  android:
+    name: Android Pure-Rust Core & Signed Release APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust stable with Android targets & Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+          components: clippy
+
+      - name: Cache Android Rust Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/rust-core -> target
+
+      - name: Test & Clippy shared Rust core (motly_core)
+        working-directory: android/rust-core
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build libmotly_core.so for arm64-v8a & armeabi-v7a
+        working-directory: android/rust-core
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+            if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+              export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+            else
+              NDK_DIR=$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+              if [ -z "$NDK_DIR" ]; then
+                yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264"
+                NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+              fi
+              export ANDROID_NDK_HOME="$NDK_DIR"
+            fi
+          fi
+          echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          ls -lh ../app/src/main/jniLibs/*/libmotly_core.so
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Assemble & Verify Signed Release APKs
+        working-directory: android
+        env:
+          MOTLY_KEYSTORE_PATH: release-keystore.jks
+          MOTLY_KEYSTORE_PASS: motlyscl
+          MOTLY_KEY_ALIAS: motly
+          MOTLY_KEY_PASS: motlyscl
+        run: |
+          keytool -genkeypair -v \
+            -keystore app/release-keystore.jks \
+            -storetype PKCS12 \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias motly \
+            -storepass motlyscl \
+            -keypass motlyscl \
+            -dname "CN=MotlySCL, OU=Mobile, O=MotlySuana, L=Hanoi, S=HN, C=VN"
+
+          gradle assembleRelease --no-daemon
+
+          APK_DIR="app/build/outputs/apk/release"
+          ls -lh "$APK_DIR"
+
+          APKSIGNER=$(ls "${ANDROID_HOME}/build-tools/"*/apksigner | sort -V | tail -n 1)
+          echo "Verifying signed APKs with: $APKSIGNER"
+
+          for variant in universal arm64-v8a armeabi-v7a; do
+            APK_FILE=$(ls "$APK_DIR"/*"$variant"*release.apk)
+            test -f "$APK_FILE"
+            "$APKSIGNER" verify --verbose "$APK_FILE"
+          done
