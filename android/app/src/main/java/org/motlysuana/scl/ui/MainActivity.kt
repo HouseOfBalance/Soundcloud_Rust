@@ -7,7 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,7 +35,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -69,6 +74,14 @@ import org.motlysuana.scl.playback.MediaPlaybackService
 import org.motlysuana.scl.playback.PlaybackSnapshot
 
 class MainActivity : AppCompatActivity() {
+
+    private data class NavTabHolder(
+        val root: LinearLayout,
+        val pill: FrameLayout,
+        val iconView: ImageView,
+        val labelView: TextView,
+        val iconId: IconId
+    )
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -124,18 +137,27 @@ class MainActivity : AppCompatActivity() {
     private var pendingOAuth: OAuthStartData? = null
     private var oauthPollJob: Job? = null
 
-    // Top-level Views
-    private lateinit var headerShieldBadge: TextView
-    private lateinit var headerUserPill: TextView
+    // Top-level Shell Views
+    private lateinit var headerShieldPill: LinearLayout
+    private lateinit var headerShieldCountTv: TextView
+    private lateinit var headerAccountPill: LinearLayout
+    private lateinit var headerAccountAvatar: ImageView
+    private lateinit var headerAccountIcon: ImageView
+    private lateinit var headerAccountNameTv: TextView
+    private var lastLoadedAvatarUrl: String? = null
+
     private lateinit var tabContainer: FrameLayout
     private lateinit var miniPlayerCard: LinearLayout
     private lateinit var miniCover: ImageView
     private lateinit var miniTitle: TextView
     private lateinit var miniSub: TextView
-    private lateinit var miniPlayBtn: TextView
-    private lateinit var miniNextBtn: TextView
+    private lateinit var miniPlayBtn: ImageView
+    private lateinit var miniNextBtn: ImageView
     private lateinit var miniProgress: ProgressBar
-    private val navTabViews = ArrayList<TextView>(5)
+    private var lastMiniTrackId: Long = 0L
+    private var lastMiniPlayingState: Boolean? = null
+
+    private val navTabs = ArrayList<NavTabHolder>(5)
 
     // Tab root containers
     private lateinit var homeRoot: LinearLayout
@@ -206,7 +228,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Immediately check OAuth completion when user returns from browser!
         if (pendingOAuth != null) {
             checkPendingOAuthOnce(showPendingToast = false)
         }
@@ -260,7 +281,6 @@ class MainActivity : AppCompatActivity() {
 
         searchTrackAdapter = TrackListAdapter(
             onTrackClick = { tr, _ ->
-                // Search track click plays ONLY that 1 song + prefills Anti-Cover Smart Radio!
                 playTrackBatch(listOf(tr), 0, singleSmartRadio = true)
             },
             onMoreClick = { tr, _ -> openTrackMenu(tr) }
@@ -300,6 +320,53 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun makeMiniPlayCircleRipple(): RippleDrawable {
+        val circle = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        val insetContent = InsetDrawable(circle, dp(5))
+        val mask = InsetDrawable(
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+            },
+            dp(3)
+        )
+        return RippleDrawable(ColorStateList.valueOf(0x36FF5A1F), insetContent, mask)
+    }
+
+    private fun makeSleekMiniProgressDrawable(accentColor: Int = UiColors.ACCENT_ORANGE): LayerDrawable {
+        val track = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(4f)
+            setColor(0x22FFFFFF)
+        }
+        val fill = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(4f)
+            setColor(accentColor)
+        }
+        val clip = ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf(track, clip)).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+        }
+    }
+
+    private fun applyMiniPlayerTint(accentColor: Int) {
+        val fill = blendColors(UiColors.BG_CARD_ELEVATED, accentColor, 0.16f)
+        val stroke = blendColors(0x24FFFFFF, withAlpha(accentColor, 0x99), 0.32f)
+        miniPlayerCard.background = rippleBackground(
+            context = this,
+            fillColor = fill,
+            strokeColor = stroke,
+            cornerDp = 16,
+            strokePx = 1,
+            rippleColor = 0x26FFFFFF
+        )
+    }
+
     private fun buildRootHierarchy() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -310,62 +377,120 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Top App Header
+        // 1. Flagship Top App Header
         val topHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(10))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             setBackgroundColor(UiColors.BG_DEEP)
         }
         val logo = ImageView(this).apply {
             setImageResource(R.drawable.app_logo)
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
             scaleType = ImageView.ScaleType.FIT_CENTER
             clipRoundedCorners(8)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val brandTv = TextView(this).apply {
             text = "MotlySCL"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
+            typeface = UiFonts.bold
+            letterSpacing = -0.02f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTextColor(UiColors.TEXT_PRIMARY)
-            paint.isFakeBoldText = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(10)
             }
         }
-        headerShieldBadge = TextView(this).apply {
-            text = "🛡 0"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            paint.isFakeBoldText = true
-            setTextColor(UiColors.ACCENT_EMERALD)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
-            background = glassCardBackground(this@MainActivity, UiColors.ACCENT_EMERALD_SOFT, 0, 999, 0)
+
+        headerShieldPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(34)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = rippleBackground(this@MainActivity, UiColors.ACCENT_EMERALD_SOFT, 0x3810B981, 999, 1)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8) }
+            isClickable = true
+            isFocusable = true
             setOnClickListener { switchTab(4) }
         }
-        headerUserPill = TextView(this).apply {
-            text = "Sign In"
+        headerShieldPill.addView(ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                marginEnd = dp(5)
+            }
+            setImageDrawable(iconDrawable(IconId.SHIELD, 14, UiColors.ACCENT_EMERALD))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        headerShieldCountTv = TextView(this).apply {
+            text = "0"
+            typeface = UiFonts.bold
+            tabularNums()
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            paint.isFakeBoldText = true
-            setTextColor(UiColors.TEXT_PRIMARY)
-            setPadding(dp(11), dp(5), dp(11), dp(5))
-            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 999)
+            setTextColor(UiColors.ACCENT_EMERALD)
+        }
+        headerShieldPill.addView(headerShieldCountTv)
+
+        headerAccountPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(34)
+            setPadding(dp(8), dp(4), dp(12), dp(4))
+            background = rippleBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 999, 1)
+            isClickable = true
+            isFocusable = true
             setOnClickListener { switchTab(4) }
         }
+        headerAccountAvatar = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                marginEnd = dp(7)
+            }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            clipRoundedCorners(11)
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        headerAccountIcon = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply {
+                marginStart = dp(2)
+                marginEnd = dp(6)
+            }
+            setImageDrawable(iconDrawable(IconId.USER, 15, UiColors.ACCENT_ORANGE))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        headerAccountNameTv = TextView(this).apply {
+            text = "Sign In"
+            typeface = UiFonts.medium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(UiColors.TEXT_PRIMARY)
+            maxWidth = dp(112)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        headerAccountPill.addView(headerAccountAvatar)
+        headerAccountPill.addView(headerAccountIcon)
+        headerAccountPill.addView(headerAccountNameTv)
+
         topHeader.addView(logo)
         topHeader.addView(brandTv)
-        topHeader.addView(headerShieldBadge)
-        topHeader.addView(headerUserPill)
+        topHeader.addView(headerShieldPill)
+        topHeader.addView(headerAccountPill)
         root.addView(topHeader)
 
-        // Center Tab Host
-        tabContainer = FrameLayout(this).apply {
+        // 2. Center Stage FrameLayout (Tab Pages + Floating Glass Mini-Player Dock)
+        val centerStage = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
+            )
+        }
+
+        tabContainer = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
         homeRoot = LinearLayout(this).apply {
@@ -401,10 +526,12 @@ class MainActivity : AppCompatActivity() {
         }
         settingsRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(6), dp(14), dp(24))
+            setPadding(dp(14), dp(6), dp(14), dp(96))
         }
         settingsScroll = ScrollView(this).apply {
             visibility = View.GONE
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -417,73 +544,87 @@ class MainActivity : AppCompatActivity() {
         tabContainer.addView(libraryRoot)
         tabContainer.addView(offlineRoot)
         tabContainer.addView(settingsScroll)
-        root.addView(tabContainer)
+        centerStage.addView(tabContainer)
 
-        // Floating Mini-Player Bar
+        // 3. Floating Glass Mini-Player Dock
         miniPlayerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
+            elevation = dpF(10f)
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
             ).apply {
                 marginStart = dp(10)
                 marginEnd = dp(10)
-                bottomMargin = dp(6)
+                bottomMargin = dp(8)
             }
-            background = glassCardBackground(this@MainActivity, UiColors.BG_GLASS, UiColors.STROKE_ACTIVE, 16)
+            isClickable = true
+            isFocusable = true
             setOnClickListener { openNowPlayingDialog() }
         }
+        applyMiniPlayerTint(UiColors.ACCENT_ORANGE)
+
         val miniRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(8), dp(6))
+            setPadding(dp(10), dp(6), dp(4), dp(4))
         }
         miniCover = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(UiColors.BG_CARD_ELEVATED)
+            setBackgroundColor(UiColors.BG_CARD)
             clipRoundedCorners(10)
+            foreground = glassCardBackground(this@MainActivity, Color.TRANSPARENT, 0x20FFFFFF, 10, 1)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val miniTextCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(10)
-                marginEnd = dp(6)
+                marginStart = dp(11)
+                marginEnd = dp(4)
             }
         }
         miniTitle = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = UiFonts.medium
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(UiColors.TEXT_PRIMARY)
-            paint.isFakeBoldText = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         miniSub = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = UiFonts.regular
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(UiColors.TEXT_SECONDARY)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(1), 0, 0)
         }
         miniTextCol.addView(miniTitle)
         miniTextCol.addView(miniSub)
 
-        miniPlayBtn = TextView(this).apply {
-            text = "▶"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(4) }
-            background = solidAccentButtonBg(this@MainActivity, UiColors.ACCENT_ORANGE, 999)
+        val miniPlayPad = dp(15)
+        miniPlayBtn = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(miniPlayPad, miniPlayPad, miniPlayPad, miniPlayPad)
+            setImageDrawable(iconDrawable(IconId.PLAY, 18, UiColors.BG_DEEP))
+            background = makeMiniPlayCircleRipple()
+            contentDescription = "Play or pause"
+            isClickable = true
+            isFocusable = true
             setOnClickListener { playbackService?.togglePlayPause() }
         }
-        miniNextBtn = TextView(this).apply {
-            text = "⏭"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(UiColors.TEXT_PRIMARY)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
-            setOnClickListener { playbackService?.skipToNext(userInitiated = true) }
+        miniNextBtn = makeIconButton(
+            context = this,
+            icon = IconId.SKIP_NEXT,
+            sizeDp = 48,
+            iconDp = 20,
+            tint = UiColors.TEXT_PRIMARY,
+            contentDesc = "Next track"
+        ) {
+            playbackService?.skipToNext(userInitiated = true)
         }
 
         miniRow.addView(miniCover)
@@ -494,39 +635,152 @@ class MainActivity : AppCompatActivity() {
         miniProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             progress = 0
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+            progressDrawable = makeSleekMiniProgressDrawable(UiColors.ACCENT_ORANGE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (dpF(2.5f) + 0.5f).toInt().coerceAtLeast(2)
+            ).apply {
                 marginStart = dp(12)
                 marginEnd = dp(12)
-                bottomMargin = dp(2)
+                bottomMargin = dp(4)
             }
         }
         miniPlayerCard.addView(miniRow)
         miniPlayerCard.addView(miniProgress)
-        root.addView(miniPlayerCard)
+        centerStage.addView(miniPlayerCard)
+        root.addView(centerStage)
 
-        // Bottom 5-Tab Navigation Bar
+        // 4. Material-3 Pill Bottom Navigation Bar
+        root.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+            setBackgroundColor(UiColors.STROKE_SUBTLE)
+        })
+
         val bottomNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(0xFF0E111A.toInt())
-            setPadding(dp(4), dp(6), dp(4), dp(8))
+            setBackgroundColor(UiColors.BG_ELEVATED)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        val icons = listOf("⌂", "⌕", "♫", "⬇", "⚙")
+        val tabIcons = listOf(
+            IconId.HOME,
+            IconId.SEARCH,
+            IconId.LIBRARY,
+            IconId.OFFLINE,
+            IconId.SETTINGS
+        )
+        navTabs.clear()
         for (i in 0 until 5) {
-            val itemTv = TextView(this).apply {
+            val pill = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(28))
+            }
+            val iv = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
+                setImageDrawable(iconDrawable(tabIcons[i], 20, UiColors.TEXT_SECONDARY))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            pill.addView(iv)
+
+            val lbl = TextView(this).apply {
+                typeface = UiFonts.medium
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(UiColors.TEXT_MUTED)
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(2) }
+            }
+
+            val tabRoot = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                minimumHeight = dp(58)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+                background = borderlessRipple(this@MainActivity, cornerDp = 16)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setPadding(dp(4), dp(4), dp(4), dp(4))
-                text = icons[i]
+                isClickable = true
+                isFocusable = true
+                addView(pill)
+                addView(lbl)
                 setOnClickListener { switchTab(i) }
             }
-            navTabViews.add(itemTv)
-            bottomNav.addView(itemTv)
+            navTabs.add(NavTabHolder(tabRoot, pill, iv, lbl, tabIcons[i]))
+            bottomNav.addView(tabRoot)
         }
         root.addView(bottomNav)
 
         setContentView(root)
+        enableDarkEdgeToEdge(topHeader, bottomNav)
         renderAllTabs()
+    }
+
+    private fun attachPaginationScrollListener(rv: RecyclerView, onNearEnd: () -> Unit) {
+        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy <= 0) return
+                val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+                val total = lm.itemCount
+                val lastVisible = lm.findLastVisibleItemPosition()
+                if (total > 0 && lastVisible >= total - 4) {
+                    onNearEnd()
+                }
+            }
+        })
+    }
+
+    private fun buildEmptyStateView(
+        icon: IconId,
+        title: String,
+        subtitle: String? = null,
+        ctaLabel: String? = null,
+        ctaIcon: IconId? = null,
+        onCta: (() -> Unit)? = null
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(dp(28), dp(36), dp(28), dp(96))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+
+        val circle = FrameLayout(this@MainActivity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+                bottomMargin = dp(16)
+            }
+            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 999)
+            addView(ImageView(this@MainActivity).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+                setImageDrawable(iconDrawable(icon, 28, UiColors.ACCENT_ORANGE))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+        }
+        addView(circle)
+
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            typeface = UiFonts.bold
+            setTextColor(UiColors.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            gravity = Gravity.CENTER
+        })
+
+        if (!subtitle.isNullOrBlank()) {
+            addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                typeface = UiFonts.regular
+                setTextColor(UiColors.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                setLineSpacing(0f, 1.15f)
+                setPadding(0, dp(6), 0, if (ctaLabel != null) dp(16) else 0)
+            })
+        }
+
+        if (ctaLabel != null && onCta != null) {
+            addView(makePrimaryButton(this@MainActivity, ctaLabel, leadingIcon = ctaIcon) {
+                onCta()
+            })
+        }
     }
 
     private fun switchTab(idx: Int) {
@@ -548,27 +802,50 @@ class MainActivity : AppCompatActivity() {
     private fun updateNavVisuals() {
         val str = StringsI18n.of(isVi)
         val labels = listOf(str.tabHome, str.tabSearch, str.tabLibrary, str.tabOffline, str.tabSettings)
-        val icons = listOf("⌂", "⌕", "♫", "⬇", "⚙")
-        for (i in 0 until navTabViews.size) {
+        for (i in navTabs.indices) {
             val active = i == currentTab
-            navTabViews[i].apply {
-                text = "${icons[i]}\n${labels[i]}"
-                setTextColor(if (active) UiColors.ACCENT_ORANGE else UiColors.TEXT_SECONDARY)
-                paint.isFakeBoldText = active
+            val holder = navTabs[i]
+            holder.pill.background = if (active) {
+                glassCardBackground(this, UiColors.ACCENT_ORANGE_SOFT, 0, cornerDp = 999, strokePx = 0)
+            } else {
+                null
             }
+            holder.iconView.setImageDrawable(
+                iconDrawable(
+                    holder.iconId,
+                    20,
+                    if (active) UiColors.ACCENT_ORANGE else UiColors.TEXT_SECONDARY
+                )
+            )
+            holder.labelView.text = labels[i]
+            holder.labelView.typeface = if (active) UiFonts.bold else UiFonts.medium
+            holder.labelView.setTextColor(if (active) UiColors.TEXT_PRIMARY else UiColors.TEXT_MUTED)
+            holder.root.contentDescription = labels[i]
+            holder.root.isSelected = active
         }
     }
 
     private fun updateHeaderBadges() {
-        headerShieldBadge.text = "🛡 $adblockBlocked"
-        headerShieldBadge.visibility = if (config.adblockEnabled) View.VISIBLE else View.GONE
+        headerShieldCountTv.text = adblockBlocked.toString()
+        headerShieldPill.visibility = if (config.adblockEnabled) View.VISIBLE else View.GONE
+        headerShieldPill.contentDescription = "Blocked ads: $adblockBlocked"
+
         val u = user
         if (u != null) {
-            headerUserPill.text = if (u.isGoPlus) "★ ${u.username}" else u.username
-            headerUserPill.setTextColor(UiColors.ACCENT_ORANGE)
+            headerAccountAvatar.visibility = View.VISIBLE
+            headerAccountIcon.visibility = View.GONE
+            headerAccountNameTv.text = u.username
+            headerAccountNameTv.setTextColor(if (u.isGoPlus) UiColors.ACCENT_ORANGE else UiColors.TEXT_PRIMARY)
+            if (lastLoadedAvatarUrl != u.avatarUrl) {
+                lastLoadedAvatarUrl = u.avatarUrl
+                ImageLoader.loadInto(headerAccountAvatar, u.avatarUrl, 96, R.drawable.app_logo)
+            }
         } else {
-            headerUserPill.text = if (isVi) "Đăng nhập" else "Sign In"
-            headerUserPill.setTextColor(UiColors.TEXT_PRIMARY)
+            lastLoadedAvatarUrl = null
+            headerAccountAvatar.visibility = View.GONE
+            headerAccountIcon.visibility = View.VISIBLE
+            headerAccountNameTv.text = if (isVi) "Đăng nhập" else "Sign In"
+            headerAccountNameTv.setTextColor(UiColors.TEXT_PRIMARY)
         }
     }
 
@@ -645,28 +922,56 @@ class MainActivity : AppCompatActivity() {
 
         val padBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(4), dp(14), dp(6))
+            setPadding(dp(14), dp(4), dp(14), dp(4))
         }
 
-        // Smart Radio For You Hero Card
+        // Flagship Bento Hero Card ("Smart Radio For You")
         val heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = heroGradientBackground(this@MainActivity, 18)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = heroGradientBackground(this@MainActivity, 20)
         }
+        val microPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = glassCardBackground(this@MainActivity, UiColors.ACCENT_ORANGE_SOFT, UiColors.STROKE_ACTIVE, 999)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        microPill.addView(ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(12), dp(12)).apply {
+                marginEnd = dp(5)
+            }
+            setImageDrawable(iconDrawable(IconId.SPARKLES, 12, UiColors.ACCENT_ORANGE))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+        microPill.addView(TextView(this).apply {
+            text = "SMART RADIO"
+            typeface = UiFonts.bold
+            letterSpacing = 0.06f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextColor(UiColors.ACCENT_ORANGE)
+        })
+        heroCard.addView(microPill)
+
         heroCard.addView(TextView(this).apply {
-            text = "✦ ${str.smartRadioTitle}"
+            text = str.smartRadioTitle
+            typeface = UiFonts.bold
             setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
-            paint.isFakeBoldText = true
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
         })
         heroCard.addView(TextView(this).apply {
             text = tasteSummary.heroSubtitle.ifEmpty { str.smartRadioSubDefault }
+            typeface = UiFonts.regular
             setTextColor(UiColors.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, dp(4), 0, dp(10))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setLineSpacing(0f, 1.15f)
+            setPadding(0, dp(4), 0, dp(12))
         })
-        heroCard.addView(makePrimaryButton(this, str.startSmartMix) {
+        heroCard.addView(makePrimaryButton(this, str.startSmartMix, leadingIcon = IconId.PLAY) {
             launchSmartMix()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -682,8 +987,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(6))
         }
         val secRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(str.homeCharts, str.homeStream, str.homeImport).forEachIndexed { idx, label ->
-            secRow.addView(makeChipTextView(this, label, homeSection == idx) {
+        val secSpecs = listOf(
+            str.homeCharts to IconId.SPARKLES,
+            str.homeStream to IconId.RADIO,
+            str.homeImport to IconId.LINK
+        )
+        secSpecs.forEachIndexed { idx, (label, icon) ->
+            secRow.addView(makeChipTextView(this, label, homeSection == idx, leadingIcon = icon) {
                 homeSection = idx
                 renderHomeTab()
                 if (idx == 0 || idx == 1) loadHomeFeed(reset = true)
@@ -698,7 +1008,6 @@ class MainActivity : AppCompatActivity() {
         padBox.addView(secScroll)
 
         if (homeSection == 0) {
-            // Trending | Newest + Genre selector
             val filterScroll = HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
                 setPadding(0, 0, 0, dp(6))
@@ -743,10 +1052,10 @@ class MainActivity : AppCompatActivity() {
         homeRoot.addView(padBox)
 
         if (homeSection == 2) {
-            // Spotify & YouTube Importer View
+            // Keyless Spotify & YouTube Importer View
             val impBox = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(2), dp(14), dp(10))
+                setPadding(dp(14), dp(2), dp(14), 0)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     0,
@@ -755,32 +1064,62 @@ class MainActivity : AppCompatActivity() {
             }
             val impCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 16)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 18)
             }
-            impCard.addView(TextView(this).apply {
-                text = str.importCardTitle
-                setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                paint.isFakeBoldText = true
+            val impHeader = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            impHeader.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+                setImageDrawable(iconDrawable(IconId.LINK, 18, UiColors.ACCENT_EMERALD))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
+            impHeader.addView(TextView(this).apply {
+                text = str.importCardTitle
+                typeface = UiFonts.bold
+                setTextColor(UiColors.TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            })
+            impCard.addView(impHeader)
+
             impCard.addView(TextView(this).apply {
                 text = str.importCardSub
+                typeface = UiFonts.regular
                 setTextColor(UiColors.TEXT_SECONDARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(4), 0, dp(8))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setLineSpacing(0f, 1.15f)
+                setPadding(0, dp(6), 0, dp(10))
+            })
+
+            val urlWell = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(12), 0, dp(12), 0)
+                background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_STRONG, 14)
+            }
+            urlWell.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) }
+                setImageDrawable(iconDrawable(IconId.LINK, 18, UiColors.TEXT_MUTED))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
             val urlInput = EditText(this).apply {
                 hint = str.importHint
+                typeface = UiFonts.regular
                 setHintTextColor(UiColors.TEXT_MUTED)
                 setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setSingleLine(true)
-                background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 12)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = null
+                minimumHeight = dp(48)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            impCard.addView(urlInput)
-            impCard.addView(makePrimaryButton(this, str.pasteAndImport) {
+            urlWell.addView(urlInput)
+            impCard.addView(urlWell)
+
+            impCard.addView(makePrimaryButton(this, str.pasteAndImport, leadingIcon = IconId.CLIPBOARD) {
                 var text = urlInput.text?.toString()?.trim().orEmpty()
                 if (text.isEmpty()) {
                     text = readClipboardText()
@@ -796,30 +1135,33 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
+                ).apply { topMargin = dp(10) }
             })
             impBox.addView(impCard)
 
             impBox.addView(TextView(this).apply {
                 text = str.savedImportsTitle
+                typeface = UiFonts.bold
                 setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                paint.isFakeBoldText = true
-                setPadding(dp(2), dp(12), dp(2), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(dp(2), dp(14), dp(2), dp(8))
             })
 
             if (importedPlaylists.isEmpty()) {
                 impBox.addView(TextView(this).apply {
                     text = str.noSavedImports
+                    typeface = UiFonts.regular
                     setTextColor(UiColors.TEXT_SECONDARY)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    setPadding(dp(4), dp(8), dp(4), dp(88))
                 })
             } else {
                 homeImportedAdapter.submit(importedPlaylists)
                 val rv = RecyclerView(this).apply {
                     layoutManager = LinearLayoutManager(this@MainActivity)
                     adapter = homeImportedAdapter
+                    clipToPadding = false
+                    setPadding(0, 0, 0, dp(88))
                     if (ImageLoader.lowSpecMode) itemAnimator = null
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -833,7 +1175,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Charts / Stream Track List
+        if (homeTracks.isEmpty() && homeLoading) {
+            homeRoot.addView(buildEmptyStateView(IconId.SPARKLES, str.loading))
+            return
+        }
+
         homeTrackAdapter.submit(
             homeTracks,
             playbackService?.state?.value?.currentTrack?.id ?: 0L,
@@ -843,30 +1189,16 @@ class MainActivity : AppCompatActivity() {
             layoutManager = LinearLayoutManager(this@MainActivity)
             adapter = homeTrackAdapter
             if (ImageLoader.lowSpecMode) itemAnimator = null
-            setPadding(dp(14), 0, dp(14), dp(6))
+            setPadding(dp(12), 0, dp(12), dp(88))
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        homeRoot.addView(rv)
-
-        if (homeLoading || homeNextHref != null) {
-            val moreBtn = makeChipTextView(
-                this,
-                if (homeLoading) str.loading else str.loadMore,
-                false
-            ) {
-                if (!homeLoading && homeNextHref != null) loadHomeFeed(reset = false)
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(6)
-                }
+        attachPaginationScrollListener(rv) {
+            if (!homeLoading && homeNextHref != null) {
+                loadHomeFeed(reset = false)
             }
-            homeRoot.addView(moreBtn)
         }
+        homeRoot.addView(rv)
     }
 
     private fun loadHomeFeed(reset: Boolean) {
@@ -929,23 +1261,33 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(4), dp(14), dp(6))
         }
 
-        // Vietnamese IME Search Input + Paste Link
+        // Recessed 48dp Search Bar (`SEARCH` icon + Vietnamese IME EditText + live `CLOSE` + `CLIPBOARD` paste)
         val barRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 14)
-            setPadding(dp(12), dp(4), dp(6), dp(4))
+            minimumHeight = dp(48)
+            background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_STRONG, 14)
+            setPadding(dp(14), 0, dp(2), 0)
         }
+        barRow.addView(ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(10) }
+            setImageDrawable(iconDrawable(IconId.SEARCH, 20, UiColors.TEXT_SECONDARY))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
+
+        var clearBtn: ImageView? = null
         val searchInput = EditText(this).apply {
             setText(searchQuery)
             setSelection(searchQuery.length)
             hint = str.searchHint
+            typeface = UiFonts.regular
             setHintTextColor(UiColors.TEXT_MUTED)
             setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             background = null
+            minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { v, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
@@ -955,37 +1297,56 @@ class MainActivity : AppCompatActivity() {
                     true
                 } else false
             }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    clearBtn?.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                }
+            })
         }
-        val pasteBtn = makeChipTextView(this, str.pasteLink, false) {
+
+        val clearBtnView = makeIconButton(
+            context = this,
+            icon = IconId.CLOSE,
+            sizeDp = 48,
+            iconDp = 18,
+            tint = UiColors.TEXT_SECONDARY,
+            contentDesc = if (isVi) "Xóa từ khóa" else "Clear search"
+        ) {
+            searchQuery = ""
+            searchTracksList = emptyList()
+            searchPlaylistsList = emptyList()
+            searchUsersList = emptyList()
+            searchHasMore = false
+            renderSearchTab()
+        }.apply {
+            visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
+        }
+        clearBtn = clearBtnView
+
+        val pasteBtn = makeIconButton(
+            context = this,
+            icon = IconId.CLIPBOARD,
+            sizeDp = 48,
+            iconDp = 19,
+            tint = UiColors.ACCENT_ORANGE,
+            contentDesc = str.pasteLink
+        ) {
             val clip = readClipboardText()
             if (clip.isNotEmpty()) {
                 searchQuery = clip
                 searchInput.setText(clip)
                 hideKeyboard(searchInput)
                 triggerSearchOrLink(reset = true)
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(4) }
-        }
-        val goBtn = TextView(this).apply {
-            text = "⌕"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-            background = solidAccentButtonBg(this@MainActivity, UiColors.ACCENT_ORANGE, 10)
-            setOnClickListener {
-                searchQuery = searchInput.text?.toString()?.trim().orEmpty()
-                hideKeyboard(searchInput)
-                triggerSearchOrLink(reset = true)
+            } else {
+                toast(str.searchHint)
             }
         }
+
         barRow.addView(searchInput)
+        barRow.addView(clearBtnView)
         barRow.addView(pasteBtn)
-        barRow.addView(goBtn)
         topBox.addView(barRow)
 
         // Source & Mode Chips
@@ -1020,8 +1381,13 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        listOf(str.modeTracks, str.modePlaylists, str.modeArtists).forEachIndexed { idx, lbl ->
-            chipsRow.addView(makeChipTextView(this, lbl, searchMode == idx) {
+        val modeSpecs = listOf(
+            str.modeTracks to IconId.MUSIC_NOTE,
+            str.modePlaylists to IconId.QUEUE_LIST,
+            str.modeArtists to IconId.USER
+        )
+        modeSpecs.forEachIndexed { idx, (lbl, ic) ->
+            chipsRow.addView(makeChipTextView(this, lbl, searchMode == idx, leadingIcon = ic) {
                 searchMode = idx
                 renderSearchTab()
                 if (searchQuery.isNotEmpty()) triggerSearchOrLink(reset = true)
@@ -1043,36 +1409,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (isEmptyResult) {
-            val emptyCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(28), dp(40), dp(28), dp(40))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            }
-            emptyCol.addView(TextView(this).apply {
-                text = if (searchLoading) str.loading else str.searchEmptyTitle
-                setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
-                paint.isFakeBoldText = true
-                gravity = Gravity.CENTER
-            })
-            if (!searchLoading) {
-                emptyCol.addView(TextView(this).apply {
-                    text = str.searchEmptySub
-                    setTextColor(UiColors.TEXT_SECONDARY)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(6), 0, 0)
-                })
-            }
-            searchRoot.addView(emptyCol)
+            searchRoot.addView(
+                buildEmptyStateView(
+                    icon = if (searchLoading) IconId.SPARKLES else IconId.SEARCH,
+                    title = if (searchLoading) str.loading else str.searchEmptyTitle,
+                    subtitle = if (searchLoading) null else str.searchEmptySub
+                )
+            )
             return
         }
 
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
             if (ImageLoader.lowSpecMode) itemAnimator = null
-            setPadding(dp(14), 0, dp(14), dp(6))
+            setPadding(dp(12), 0, dp(12), dp(88))
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -1094,25 +1444,12 @@ class MainActivity : AppCompatActivity() {
                 rv.adapter = searchArtistAdapter
             }
         }
-        searchRoot.addView(rv)
-
-        if (searchLoading || searchHasMore) {
-            searchRoot.addView(makeChipTextView(
-                this,
-                if (searchLoading) str.loading else str.loadMore,
-                false
-            ) {
-                if (!searchLoading && searchHasMore) triggerSearchOrLink(reset = false)
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(6)
-                }
-            })
+        attachPaginationScrollListener(rv) {
+            if (!searchLoading && searchHasMore) {
+                triggerSearchOrLink(reset = false)
+            }
         }
+        searchRoot.addView(rv)
     }
 
     private fun triggerSearchOrLink(reset: Boolean) {
@@ -1206,65 +1543,113 @@ class MainActivity : AppCompatActivity() {
 
         val headerBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(4), dp(14), dp(8))
+            setPadding(dp(14), dp(4), dp(14), dp(6))
         }
 
         val subRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        subRow.addView(makeChipTextView(this, "${str.libLikes} (${likesList.size})", librarySubTab == 0) {
-            librarySubTab = 0
-            renderLibraryTab()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-        })
-        subRow.addView(makeChipTextView(
-            this,
-            "${str.libPlaylists} (${playlistsList.size + importedPlaylists.size})",
-            librarySubTab == 1
-        ) {
-            librarySubTab = 1
-            renderLibraryTab()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-        })
-        val spacer = View(this).apply {
+        subRow.addView(
+            makeChipTextView(
+                this,
+                "${str.libLikes} (${likesList.size})",
+                librarySubTab == 0,
+                leadingIcon = IconId.HEART_FILLED
+            ) {
+                librarySubTab = 0
+                renderLibraryTab()
+            }.apply {
+                tabularNums()
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+            }
+        )
+        subRow.addView(
+            makeChipTextView(
+                this,
+                "${str.libPlaylists} (${playlistsList.size + importedPlaylists.size})",
+                librarySubTab == 1,
+                leadingIcon = IconId.LIBRARY
+            ) {
+                librarySubTab = 1
+                renderLibraryTab()
+            }.apply {
+                tabularNums()
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+            }
+        )
+        subRow.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-        subRow.addView(spacer)
-        subRow.addView(makeChipTextView(this, "↻", false) {
-            syncLibraryFromCloud(quiet = false)
         })
+        subRow.addView(
+            makeIconButton(
+                context = this,
+                icon = IconId.REFRESH,
+                sizeDp = 48,
+                iconDp = 19,
+                tint = UiColors.TEXT_SECONDARY,
+                bgFill = UiColors.BG_SURFACE,
+                strokeColor = UiColors.STROKE_SUBTLE,
+                strokePx = 1,
+                contentDesc = str.syncLibraryBtn
+            ) {
+                syncLibraryFromCloud(quiet = false)
+            }
+        )
         headerBox.addView(subRow)
 
         if (librarySubTab == 0) {
             if (user == null && likesList.isEmpty()) {
                 libraryRoot.addView(headerBox)
-                libraryRoot.addView(buildSignInBanner(str.signInPromptTitle, str.signInPromptSub))
+                libraryRoot.addView(
+                    buildEmptyStateView(
+                        icon = IconId.USER,
+                        title = str.signInPromptTitle,
+                        subtitle = str.signInPromptSub,
+                        ctaLabel = str.signInBrowserBtn,
+                        ctaIcon = IconId.USER
+                    ) {
+                        switchTab(4)
+                        beginBrowserOAuthLogin(fallbackOnly = false)
+                    }
+                )
                 return
             }
 
-            val filterInput = EditText(this).apply {
-                setText(likesFilter)
-                setSelection(likesFilter.length)
-                hint = str.filterLikesHint
-                setHintTextColor(UiColors.TEXT_MUTED)
-                setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setSingleLine(true)
-                background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 12)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+            val filterWell = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(14), 0, dp(12), 0)
+                background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 14)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(8) }
+            }
+            filterWell.addView(ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) }
+                setImageDrawable(iconDrawable(IconId.SEARCH, 18, UiColors.TEXT_MUTED))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            val filterInput = EditText(this).apply {
+                setText(likesFilter)
+                setSelection(likesFilter.length)
+                hint = str.filterLikesHint
+                typeface = UiFonts.regular
+                setHintTextColor(UiColors.TEXT_MUTED)
+                setTextColor(UiColors.TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setSingleLine(true)
+                background = null
+                minimumHeight = dp(48)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -1278,13 +1663,15 @@ class MainActivity : AppCompatActivity() {
                     override fun afterTextChanged(s: Editable?) {}
                 })
             }
-            headerBox.addView(filterInput)
+            filterWell.addView(filterInput)
+            headerBox.addView(filterWell)
 
-            val actionsRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
+            val actionsScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
                 setPadding(0, dp(8), 0, 0)
             }
-            actionsRow.addView(makeChipTextView(this, "▶ ${str.playAll}", true) {
+            val actionsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            actionsRow.addView(makeChipTextView(this, str.playAll, true, leadingIcon = IconId.PLAY) {
                 val list = filteredLikes()
                 if (list.isNotEmpty()) playTrackBatch(list, 0, false)
             }.apply {
@@ -1293,7 +1680,7 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
             })
-            actionsRow.addView(makeChipTextView(this, "⇄ ${str.shuffle}", false) {
+            actionsRow.addView(makeChipTextView(this, str.shuffle, false, leadingIcon = IconId.SHUFFLE) {
                 val list = filteredLikes()
                 if (list.isNotEmpty()) playTrackBatch(list.shuffled(), 0, false)
             }.apply {
@@ -1302,11 +1689,12 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
             })
-            actionsRow.addView(makeChipTextView(this, "⬇ ${str.downloadAllOffline}", false) {
+            actionsRow.addView(makeChipTextView(this, str.downloadAllOffline, false, leadingIcon = IconId.DOWNLOAD) {
                 val list = filteredLikes()
                 if (list.isNotEmpty()) pinTracksOffline(list)
             })
-            headerBox.addView(actionsRow)
+            actionsScroll.addView(actionsRow)
+            headerBox.addView(actionsScroll)
             libraryRoot.addView(headerBox)
 
             likesAdapter.submit(
@@ -1318,32 +1706,22 @@ class MainActivity : AppCompatActivity() {
                 layoutManager = LinearLayoutManager(this@MainActivity)
                 adapter = likesAdapter
                 if (ImageLoader.lowSpecMode) itemAnimator = null
-                setPadding(dp(14), 0, dp(14), dp(8))
+                setPadding(dp(12), 0, dp(12), dp(88))
                 clipToPadding = false
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             }
-            libraryRoot.addView(rv)
-
-            if (likesNextHref != null) {
-                libraryRoot.addView(makeChipTextView(this, str.loadMore, false) {
+            attachPaginationScrollListener(rv) {
+                if (likesNextHref != null) {
                     loadMoreLikes()
-                }.apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        gravity = Gravity.CENTER_HORIZONTAL
-                        bottomMargin = dp(6)
-                    }
-                })
+                }
             }
+            libraryRoot.addView(rv)
         } else {
-            // Playlists sub-tab
             val btnRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(8), 0, 0)
             }
-            btnRow.addView(makeChipTextView(this, str.newPlaylist, true) {
+            btnRow.addView(makeChipTextView(this, str.newPlaylist, true, leadingIcon = IconId.PLUS) {
                 if (user == null) {
                     toast(str.signInPromptTitle)
                     switchTab(4)
@@ -1366,7 +1744,18 @@ class MainActivity : AppCompatActivity() {
 
             val combined = importedPlaylists + playlistsList
             if (combined.isEmpty() && user == null) {
-                libraryRoot.addView(buildSignInBanner(str.signInPromptTitle, str.signInPromptSub))
+                libraryRoot.addView(
+                    buildEmptyStateView(
+                        icon = IconId.USER,
+                        title = str.signInPromptTitle,
+                        subtitle = str.signInPromptSub,
+                        ctaLabel = str.signInBrowserBtn,
+                        ctaIcon = IconId.USER
+                    ) {
+                        switchTab(4)
+                        beginBrowserOAuthLogin(fallbackOnly = false)
+                    }
+                )
                 return
             }
 
@@ -1375,36 +1764,12 @@ class MainActivity : AppCompatActivity() {
                 layoutManager = LinearLayoutManager(this@MainActivity)
                 adapter = playlistsAdapter
                 if (ImageLoader.lowSpecMode) itemAnimator = null
-                setPadding(dp(14), 0, dp(14), dp(8))
+                setPadding(dp(14), 0, dp(14), dp(88))
                 clipToPadding = false
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             }
             libraryRoot.addView(rv)
         }
-    }
-
-    private fun buildSignInBanner(title: String, sub: String): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER
-        setPadding(dp(28), dp(36), dp(28), dp(36))
-        addView(TextView(this@MainActivity).apply {
-            text = title
-            setTextColor(UiColors.TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            paint.isFakeBoldText = true
-            gravity = Gravity.CENTER
-        })
-        addView(TextView(this@MainActivity).apply {
-            text = sub
-            setTextColor(UiColors.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, dp(14))
-        })
-        addView(makePrimaryButton(this@MainActivity, StringsI18n.of(isVi).signInBrowserBtn) {
-            switchTab(4)
-            beginBrowserOAuthLogin(fallbackOnly = false)
-        })
     }
 
     private fun syncLibraryFromCloud(quiet: Boolean) {
@@ -1428,8 +1793,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var loadingMoreLikes = false
     private fun loadMoreLikes() {
+        if (loadingMoreLikes) return
         val next = likesNextHref ?: return
+        loadingMoreLikes = true
         uiScope.launch {
             try {
                 val (more, nextHref) = MotlyCore.fetchLikes(next)
@@ -1438,6 +1806,8 @@ class MainActivity : AppCompatActivity() {
                 if (currentTab == 2) renderLibraryTab()
             } catch (e: Throwable) {
                 toast(e.message ?: "Failed to load more likes")
+            } finally {
+                loadingMoreLikes = false
             }
         }
     }
@@ -1450,60 +1820,70 @@ class MainActivity : AppCompatActivity() {
 
         val topBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(4), dp(14), dp(8))
+            setPadding(dp(14), dp(4), dp(14), dp(6))
         }
 
         val tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        tabsRow.addView(makeChipTextView(
-            this,
-            "${str.offlinePinnedTab} (${offlineEntries.size})",
-            offlineSubTab == 0
-        ) {
-            offlineSubTab = 0
-            renderOfflineTab()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-        })
-        tabsRow.addView(makeChipTextView(
-            this,
-            "${str.historyRecentTab} (${historyEntries.size})",
-            offlineSubTab == 1
-        ) {
-            offlineSubTab = 1
-            renderOfflineTab()
-        })
+        tabsRow.addView(
+            makeChipTextView(
+                this,
+                "${str.offlinePinnedTab} (${offlineEntries.size})",
+                offlineSubTab == 0,
+                leadingIcon = IconId.OFFLINE
+            ) {
+                offlineSubTab = 0
+                renderOfflineTab()
+            }.apply {
+                tabularNums()
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+            }
+        )
+        tabsRow.addView(
+            makeChipTextView(
+                this,
+                "${str.historyRecentTab} (${historyEntries.size})",
+                offlineSubTab == 1,
+                leadingIcon = IconId.MUSIC_NOTE
+            ) {
+                offlineSubTab = 1
+                renderOfflineTab()
+            }.apply {
+                tabularNums()
+            }
+        )
         topBox.addView(tabsRow)
 
         val statsBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(14), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
-            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 14)
+            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 16)
         }
         val st = storageStats
         val dlText = if (st?.offlineRunning == true) {
-            " · Downloading (${st.offlineWaiting} queued)…"
+            " · Downloading (${st.offlineWaiting})…"
         } else ""
         statsBanner.addView(TextView(this).apply {
             text = "${offlineEntries.size} tracks · ${StringsI18n.formatMb(offlineBytes)}$dlText"
+            typeface = UiFonts.bold
+            tabularNums()
             setTextColor(UiColors.ACCENT_EMERALD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            paint.isFakeBoldText = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
 
         if (offlineSubTab == 0 && offlineEntries.isNotEmpty()) {
-            statsBanner.addView(makeChipTextView(this, "▶ ${str.playAll}", true) {
+            statsBanner.addView(makeChipTextView(this, str.playAll, true, leadingIcon = IconId.PLAY) {
                 playTrackBatch(offlineEntries.map { it.track }, 0, false)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1511,7 +1891,7 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
             })
-            statsBanner.addView(makeChipTextView(this, str.removeAllOffline, false) {
+            statsBanner.addView(makeChipTextView(this, str.removeAllOffline, false, leadingIcon = IconId.TRASH) {
                 uiScope.launch {
                     MotlyCore.unpinAllOffline()
                     offlineEntries = emptyList()
@@ -1521,7 +1901,7 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         } else if (offlineSubTab == 1 && historyEntries.isNotEmpty()) {
-            statsBanner.addView(makeChipTextView(this, str.clearHistory, false) {
+            statsBanner.addView(makeChipTextView(this, str.clearHistory, false, leadingIcon = IconId.TRASH) {
                 uiScope.launch {
                     MotlyCore.clearHistory()
                     historyEntries = emptyList()
@@ -1534,26 +1914,13 @@ class MainActivity : AppCompatActivity() {
 
         if (offlineSubTab == 0) {
             if (offlineEntries.isEmpty()) {
-                val empty = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    setPadding(dp(28), dp(40), dp(28), dp(40))
-                }
-                empty.addView(TextView(this).apply {
-                    text = str.offlineEmptyTitle
-                    setTextColor(UiColors.TEXT_PRIMARY)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    paint.isFakeBoldText = true
-                    gravity = Gravity.CENTER
-                })
-                empty.addView(TextView(this).apply {
-                    text = str.offlineEmptySub
-                    setTextColor(UiColors.TEXT_SECONDARY)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(6), 0, 0)
-                })
-                offlineRoot.addView(empty)
+                offlineRoot.addView(
+                    buildEmptyStateView(
+                        icon = IconId.OFFLINE,
+                        title = str.offlineEmptyTitle,
+                        subtitle = str.offlineEmptySub
+                    )
+                )
                 return
             }
             offlineTrackAdapter.submit(
@@ -1565,20 +1932,19 @@ class MainActivity : AppCompatActivity() {
                 layoutManager = LinearLayoutManager(this@MainActivity)
                 adapter = offlineTrackAdapter
                 if (ImageLoader.lowSpecMode) itemAnimator = null
-                setPadding(dp(14), 0, dp(14), dp(8))
+                setPadding(dp(12), 0, dp(12), dp(88))
                 clipToPadding = false
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             }
             offlineRoot.addView(rv)
         } else {
             if (historyEntries.isEmpty()) {
-                offlineRoot.addView(TextView(this).apply {
-                    text = str.historyEmptyTitle
-                    setTextColor(UiColors.TEXT_SECONDARY)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(24), dp(40), dp(24), dp(40))
-                })
+                offlineRoot.addView(
+                    buildEmptyStateView(
+                        icon = IconId.MUSIC_NOTE,
+                        title = str.historyEmptyTitle
+                    )
+                )
                 return
             }
             historyTrackAdapter.submit(
@@ -1590,7 +1956,7 @@ class MainActivity : AppCompatActivity() {
                 layoutManager = LinearLayoutManager(this@MainActivity)
                 adapter = historyTrackAdapter
                 if (ImageLoader.lowSpecMode) itemAnimator = null
-                setPadding(dp(14), 0, dp(14), dp(8))
+                setPadding(dp(12), 0, dp(12), dp(88))
                 clipToPadding = false
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             }
@@ -1604,35 +1970,40 @@ class MainActivity : AppCompatActivity() {
         val str = StringsI18n.of(isVi)
         settingsRoot.removeAllViews()
 
-        fun makeCard(title: String): LinearLayout = LinearLayout(this).apply {
+        fun makeBentoSection(
+            title: String,
+            icon: IconId,
+            iconTint: Int = UiColors.ACCENT_ORANGE
+        ): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(16), dp(16), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 16)
-            addView(TextView(this@MainActivity).apply {
+            ).apply { bottomMargin = dp(12) }
+            background = glassCardBackground(this@MainActivity, UiColors.BG_CARD, UiColors.STROKE_SUBTLE, 18)
+
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(10))
+            }
+            head.addView(ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(9) }
+                setImageDrawable(iconDrawable(icon, 18, iconTint))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            head.addView(TextView(this@MainActivity).apply {
                 text = title
+                typeface = UiFonts.bold
                 setTextColor(UiColors.TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                paint.isFakeBoldText = true
-                setPadding(0, 0, 0, dp(8))
             })
+            addView(head)
         }
 
-        fun makeSwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit): Switch =
-            Switch(this).apply {
-                text = label
-                setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                isChecked = checked
-                setPadding(0, dp(6), 0, dp(6))
-                setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
-            }
-
         // 1. Language Card (Instant Bilingual Switch)
-        val langCard = makeCard(str.settingsLangTitle)
+        val langCard = makeBentoSection(str.settingsLangTitle, IconId.SPARKLES, UiColors.ACCENT_SKY)
         val langRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         langRow.addView(makeChipTextView(this, "English", !isVi) {
             applyAndPersistConfigPatch(JSONObject().put("language", "english"))
@@ -1649,20 +2020,21 @@ class MainActivity : AppCompatActivity() {
         settingsRoot.addView(langCard)
 
         // 2. SoundCloud Account Card
-        val accCard = makeCard(str.settingsAccountTitle)
+        val accCard = makeBentoSection(str.settingsAccountTitle, IconId.USER, UiColors.ACCENT_ORANGE)
         val u = user
         if (u != null) {
             val profRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, dp(10))
+                setPadding(0, dp(2), 0, dp(12))
             }
             val av = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                clipRoundedCorners(24)
+                clipRoundedCorners(26)
+                foreground = glassCardBackground(this@MainActivity, Color.TRANSPARENT, 0x20FFFFFF, 26, 1)
             }
-            ImageLoader.loadInto(av, u.avatarUrl, 144, R.drawable.app_logo)
+            ImageLoader.loadInto(av, u.avatarUrl, 160, R.drawable.app_logo)
             val col = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1671,23 +2043,25 @@ class MainActivity : AppCompatActivity() {
             }
             col.addView(TextView(this).apply {
                 text = u.username
+                typeface = UiFonts.bold
                 setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                paint.isFakeBoldText = true
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             })
             val planText = u.subscriptionPlan ?: if (u.isGoPlus) "SoundCloud Go+" else "Standard"
             val modeText = if (config.hasDirectToken) "Direct api-v2" else (config.oauthApiHost ?: "OAuth")
             col.addView(TextView(this).apply {
                 text = "$planText · $modeText"
+                typeface = UiFonts.medium
                 setTextColor(UiColors.ACCENT_EMERALD)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(2), 0, 0)
             })
             profRow.addView(av)
             profRow.addView(col)
             accCard.addView(profRow)
 
             val btnsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            btnsRow.addView(makeChipTextView(this, str.syncLibraryBtn, true) {
+            btnsRow.addView(makeChipTextView(this, str.syncLibraryBtn, true, leadingIcon = IconId.REFRESH) {
                 syncLibraryFromCloud(quiet = false)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1695,7 +2069,7 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(8) }
             })
-            btnsRow.addView(makeChipTextView(this, str.signOutBtn, false) {
+            btnsRow.addView(makeChipTextView(this, str.signOutBtn, false, leadingIcon = IconId.CLOSE) {
                 uiScope.launch {
                     MotlyCore.logout()
                     user = null
@@ -1709,7 +2083,7 @@ class MainActivity : AppCompatActivity() {
             })
             accCard.addView(btnsRow)
         } else {
-            accCard.addView(makePrimaryButton(this, str.signInBrowserBtn) {
+            accCard.addView(makePrimaryButton(this, str.signInBrowserBtn, leadingIcon = IconId.USER) {
                 beginBrowserOAuthLogin(fallbackOnly = false)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1718,43 +2092,46 @@ class MainActivity : AppCompatActivity() {
                 ).apply { bottomMargin = dp(8) }
             })
 
-            accCard.addView(makeChipTextView(this, str.signInBackupBtn, false) {
+            accCard.addView(makeChipTextView(this, str.signInBackupBtn, false, leadingIcon = IconId.LINK) {
                 beginBrowserOAuthLogin(fallbackOnly = true)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8) }
+                ).apply { bottomMargin = dp(10) }
             })
 
             if (pendingOAuth != null) {
                 accCard.addView(TextView(this).apply {
                     text = str.waitingBrowser
+                    typeface = UiFonts.medium
                     setTextColor(UiColors.ACCENT_SKY)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     setPadding(0, dp(2), 0, dp(6))
                 })
-                accCard.addView(makeChipTextView(this, str.checkLoginNow, true) {
+                accCard.addView(makeChipTextView(this, str.checkLoginNow, true, leadingIcon = IconId.REFRESH) {
                     checkPendingOAuthOnce(showPendingToast = true)
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = dp(8) }
+                    ).apply { bottomMargin = dp(10) }
                 })
             }
 
             val tokInput = EditText(this).apply {
                 hint = str.tokenPasteHint
+                typeface = UiFonts.regular
                 setHintTextColor(UiColors.TEXT_MUTED)
                 setTextColor(UiColors.TEXT_PRIMARY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setSingleLine(true)
-                background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_SUBTLE, 10)
-                setPadding(dp(12), dp(9), dp(12), dp(9))
+                minimumHeight = dp(48)
+                background = glassCardBackground(this@MainActivity, UiColors.BG_SURFACE, UiColors.STROKE_STRONG, 12)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
             }
             accCard.addView(tokInput)
-            accCard.addView(makeChipTextView(this, str.signInTokenBtn, false) {
+            accCard.addView(makeChipTextView(this, str.signInTokenBtn, false, leadingIcon = IconId.CHECK) {
                 val raw = tokInput.text?.toString()?.trim().orEmpty().ifEmpty { readClipboardText() }
                 if (raw.isEmpty()) {
                     toast(str.tokenPasteHint)
@@ -1778,14 +2155,14 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
+                ).apply { topMargin = dp(8) }
             })
         }
         settingsRoot.addView(accCard)
 
         // 3. Smart Crossfade, Speed/Pitch & Equalizer Card
-        val dspCard = makeCard(str.dspCardTitle)
-        dspCard.addView(makeSwitchRow(str.smartCrossfadeLabel, config.smartCrossfade) { on ->
+        val dspCard = makeBentoSection(str.dspCardTitle, IconId.EQUALIZER, UiColors.ACCENT_ORANGE)
+        dspCard.addView(makeStyledSwitch(this, str.smartCrossfadeLabel, checked = config.smartCrossfade) { on ->
             applyAndPersistConfigPatch(JSONObject().put("smart_crossfade", on))
         })
 
@@ -1806,6 +2183,7 @@ class MainActivity : AppCompatActivity() {
                 if (secs >= 4.5f) patch.put("smart_crossfade", true)
                 applyAndPersistConfigPatch(patch)
             }.apply {
+                tabularNums()
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1815,15 +2193,15 @@ class MainActivity : AppCompatActivity() {
         xfScroll.addView(xfRow)
         dspCard.addView(xfScroll)
 
-        // Speed & Pitch Presets
-        val spdRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val spdScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             setPadding(0, dp(2), 0, dp(6))
         }
+        val spdRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(
-            "Normal 1.0×" to (1.0f to false),
-            "Nightcore 1.25×" to (1.25f to false),
-            "Slowed 0.85×" to (0.85f to false)
+            "Normal 1.0x" to (1.0f to false),
+            "Nightcore 1.25x" to (1.25f to false),
+            "Slowed 0.85x" to (0.85f to false)
         ).forEach { (lbl, pair) ->
             val (spd, kp) = pair
             val active = kotlin.math.abs(config.playbackSpeed - spd) < 0.03f
@@ -1834,29 +2212,35 @@ class MainActivity : AppCompatActivity() {
                         .put("keep_pitch", kp)
                 )
             }.apply {
+                tabularNums()
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
             })
         }
-        dspCard.addView(spdRow)
+        spdScroll.addView(spdRow)
+        dspCard.addView(spdScroll)
 
-        dspCard.addView(makeSwitchRow(str.keepPitchLabel, config.keepPitch) { on ->
+        dspCard.addView(makeStyledSwitch(this, str.keepPitchLabel, checked = config.keepPitch) { on ->
             applyAndPersistConfigPatch(JSONObject().put("keep_pitch", on))
         })
-        dspCard.addView(makeSwitchRow(str.preferHqLabel, config.preferHq) { on ->
+        dspCard.addView(makeStyledSwitch(this, str.preferHqLabel, checked = config.preferHq) { on ->
             applyAndPersistConfigPatch(JSONObject().put("prefer_hq", on))
         })
-        dspCard.addView(makeSwitchRow(str.autoplayRadioLabel, config.autoplayRadio) { on ->
+        dspCard.addView(makeStyledSwitch(this, str.autoplayRadioLabel, checked = config.autoplayRadio) { on ->
             applyAndPersistConfigPatch(JSONObject().put("autoplay_radio", on))
         })
 
+        val eqBtnScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(10), 0, dp(4))
+        }
         val eqBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(4))
+            gravity = Gravity.CENTER_VERTICAL
         }
-        eqBtnRow.addView(makePrimaryButton(this, str.openEqBtn) {
+        eqBtnRow.addView(makePrimaryButton(this, str.openEqBtn, leadingIcon = IconId.EQUALIZER) {
             openEqualizerSheet()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1864,81 +2248,94 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(8) }
         })
-        eqBtnRow.addView(makeChipTextView(this, str.resetTasteBtn, false) {
+        eqBtnRow.addView(makeChipTextView(this, str.resetTasteBtn, false, leadingIcon = IconId.REFRESH) {
             uiScope.launch {
                 tasteSummary = MotlyCore.resetTaste()
                 renderSettingsTab()
                 toast("Taste profile reset")
             }
         })
-        dspCard.addView(eqBtnRow)
+        eqBtnScroll.addView(eqBtnRow)
+        dspCard.addView(eqBtnScroll)
 
         if (tasteSummary.settingsSubtitle.isNotEmpty()) {
             dspCard.addView(TextView(this).apply {
                 text = tasteSummary.settingsSubtitle
+                typeface = UiFonts.regular
+                tabularNums()
                 setTextColor(UiColors.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(4), 0, 0)
+                setPadding(0, dp(6), 0, 0)
             })
         }
         settingsRoot.addView(dspCard)
 
         // 4. Native Ad & Promo Shield Card
-        val adCard = makeCard(str.adblockCardTitle)
+        val adCard = makeBentoSection(str.adblockCardTitle, IconId.SHIELD, UiColors.ACCENT_EMERALD)
         adCard.addView(TextView(this).apply {
             text = "${str.blockedCountPrefix} $adblockBlocked"
+            typeface = UiFonts.bold
+            tabularNums()
             setTextColor(UiColors.ACCENT_EMERALD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            paint.isFakeBoldText = true
-            setPadding(0, 0, 0, dp(4))
+            setPadding(0, 0, 0, dp(6))
         })
-        adCard.addView(makeSwitchRow(str.adblockEnableLabel, config.adblockEnabled) { on ->
+        adCard.addView(makeStyledSwitch(this, str.adblockEnableLabel, checked = config.adblockEnabled) { on ->
             applyAndPersistConfigPatch(JSONObject().put("adblock_enabled", on))
         })
-        adCard.addView(makeSwitchRow(str.hidePreviewsLabel, config.hidePreviewTracks) { on ->
+        adCard.addView(makeStyledSwitch(this, str.hidePreviewsLabel, checked = config.hidePreviewTracks) { on ->
             applyAndPersistConfigPatch(JSONObject().put("hide_preview_tracks", on))
         })
         settingsRoot.addView(adCard)
 
         // 5. Low-Spec Budget Phone Card
-        val lowCard = makeCard(str.lowSpecTitle)
-        lowCard.addView(TextView(this).apply {
-            text = str.lowSpecSub
-            setTextColor(UiColors.TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
-        lowCard.addView(makeSwitchRow(str.lowSpecTitle, config.lowSpec) { on ->
-            applyAndPersistConfigPatch(JSONObject().put("low_spec", on))
-            if (on) ImageLoader.onTrimMemory(TRIM_MEMORY_RUNNING_LOW)
-        })
+        val lowCard = makeBentoSection(str.lowSpecTitle, IconId.SETTINGS, UiColors.ACCENT_SKY)
+        lowCard.addView(
+            makeStyledSwitch(
+                context = this,
+                label = str.lowSpecTitle,
+                subtitle = str.lowSpecSub,
+                checked = config.lowSpec
+            ) { on ->
+                applyAndPersistConfigPatch(JSONObject().put("low_spec", on))
+                if (on) ImageLoader.onTrimMemory(TRIM_MEMORY_RUNNING_LOW)
+            }
+        )
         settingsRoot.addView(lowCard)
 
         // 6. Cache & Storage Card
-        val stCard = makeCard(str.storageCardTitle)
+        val stCard = makeBentoSection(str.storageCardTitle, IconId.OFFLINE, UiColors.ACCENT_EMERALD)
         val cBytes = storageStats?.cacheBytes ?: 0L
         val cTracks = storageStats?.cacheTracks ?: 0
         stCard.addView(TextView(this).apply {
             text = "Streaming Cache: ${StringsI18n.formatMb(cBytes)} ($cTracks tracks) · Offline: ${StringsI18n.formatMb(offlineBytes)} (${offlineEntries.size} tracks)"
+            typeface = UiFonts.regular
+            tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, 0, 0, dp(8))
+            setLineSpacing(0f, 1.15f)
+            setPadding(0, 0, 0, dp(10))
         })
-        val limRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(8))
+        val limScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, dp(10))
         }
+        val limRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(100L, 250L, 500L, 1024L).forEach { mb ->
             limRow.addView(makeChipTextView(this, "$mb MB", config.audioCacheLimitMb == mb) {
                 applyAndPersistConfigPatch(JSONObject().put("audio_cache_limit_mb", mb))
             }.apply {
+                tabularNums()
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { marginEnd = dp(6) }
             })
         }
-        stCard.addView(limRow)
-        stCard.addView(makeChipTextView(this, str.clearCacheBtn, false) {
+        limScroll.addView(limRow)
+        stCard.addView(limScroll)
+
+        stCard.addView(makeChipTextView(this, str.clearCacheBtn, false, leadingIcon = IconId.TRASH) {
             uiScope.launch {
                 val curId = playbackService?.state?.value?.currentTrack?.id
                 MotlyCore.clearCache(curId)
@@ -2049,17 +2446,39 @@ class MainActivity : AppCompatActivity() {
         val cur = snap.currentTrack
         if (cur == null) {
             miniPlayerCard.visibility = View.GONE
+            lastMiniTrackId = 0L
+            lastMiniPlayingState = null
         } else {
             miniPlayerCard.visibility = View.VISIBLE
             miniTitle.text = cur.title
             val badge = snap.qualityBadge.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""
             miniSub.text = "${cur.artist}$badge"
-            miniPlayBtn.text = if (snap.isPlaying) "⏸" else "▶"
+
+            if (lastMiniPlayingState != snap.isPlaying) {
+                lastMiniPlayingState = snap.isPlaying
+                miniPlayBtn.setImageDrawable(
+                    iconDrawable(
+                        if (snap.isPlaying) IconId.PAUSE else IconId.PLAY,
+                        18,
+                        UiColors.BG_DEEP
+                    )
+                )
+                miniPlayBtn.contentDescription = if (snap.isPlaying) "Pause" else "Play"
+            }
+
             val prog = if (snap.durationMs > 0L) {
                 ((snap.positionMs * 1000L) / snap.durationMs).toInt().coerceIn(0, 1000)
             } else 0
             miniProgress.progress = prog
-            ImageLoader.loadInto(miniCover, cur.artworkUrl, 128, R.drawable.app_logo)
+
+            if (lastMiniTrackId != cur.id) {
+                lastMiniTrackId = cur.id
+                ImageLoader.loadInto(miniCover, cur.artworkUrl, 144, R.drawable.app_logo) { col ->
+                    if (lastMiniTrackId == cur.id) {
+                        applyMiniPlayerTint(col)
+                    }
+                }
+            }
         }
 
         val activeId = cur?.id ?: 0L

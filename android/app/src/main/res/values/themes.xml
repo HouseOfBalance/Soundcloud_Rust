@@ -4,19 +4,46 @@
         <item name="colorPrimary">@color/accent_orange</item>
         <item name="colorPrimaryVariant">@color/accent_orange</item>
         <item name="colorSecondary">@color/accent_orange</item>
+        <item name="colorSurface">@color/bg_elevated</item>
+        <item name="android:colorBackground">@color/bg_deep</item>
         <item name="android:windowBackground">@color/bg_deep</item>
-        <item name="android:statusBarColor">@color/bg_deep</item>
-        <item name="android:navigationBarColor">#0E111A</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/bg_elevated</item>
         <item name="android:textColorPrimary">@color/text_primary</item>
         <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="bottomSheetDialogTheme">@style/Theme.MotlySCL.BottomSheet</item>
     </style>
 
     <style name="Theme.MotlySCL.FullScreenDialog" parent="Theme.MaterialComponents.NoActionBar">
         <item name="colorPrimary">@color/accent_orange</item>
         <item name="colorSecondary">@color/accent_orange</item>
+        <item name="colorSurface">@color/bg_deep</item>
         <item name="android:windowBackground">@color/bg_deep</item>
-        <item name="android:statusBarColor">@color/bg_deep</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@color/bg_deep</item>
         <item name="android:windowIsFloating">false</item>
+    </style>
+
+    <style name="Theme.MotlySCL.BottomSheet" parent="Theme.MaterialComponents.BottomSheetDialog">
+        <item name="colorPrimary">@color/accent_orange</item>
+        <item name="colorSecondary">@color/accent_orange</item>
+        <item name="colorSurface">@color/bg_elevated</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/bg_elevated</item>
+        <item name="bottomSheetStyle">@style/Widget.MotlySCL.BottomSheet</item>
+    </style>
+
+    <style name="Widget.MotlySCL.BottomSheet" parent="Widget.MaterialComponents.BottomSheet.Modal">
+        <item name="android:background">@android:color/transparent</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.MotlySCL.ModalDialog" parent="Theme.MaterialComponents.Dialog">
+        <item name="colorPrimary">@color/accent_orange</item>
+        <item name="colorSecondary">@color/accent_orange</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.68</item>
     </style>
 </resources>
