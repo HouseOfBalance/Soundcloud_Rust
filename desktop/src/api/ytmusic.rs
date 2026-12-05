@@ -692,6 +692,38 @@ const DERIVATIVE_RULES: &[(u16, &[&str])] = &[
             "beat chuan",
             "instrumental",
             "backing track",
+            "off vocal",
+            "no vocal",
+            "no vocals",
+            "vocal off",
+            "minus one",
+            "accompaniment",
+            "inst",
+            "nhac nen",
+            "nhac khong loi",
+            "khong loi",
+            "tach loi",
+            "nhac dem",
+            "guitar dem",
+            "guitar cover",
+            "guitar solo",
+            "fingerstyle",
+            "piano",
+            "piano ver",
+            "piano version",
+            "piano cover",
+            "piano solo",
+            "sao truc",
+            "flute",
+            "kalimba",
+            "music box",
+            "violin",
+            "cello",
+            "saxophone",
+            "harmonica",
+            "dan tranh",
+            "guzheng",
+            "organ",
         ],
     ),
     (MASK_LIVE, &["live", "nhac song", "keo keo", "fancam"]),
@@ -877,13 +909,13 @@ fn score_soundcloud_candidate_prepared(
 
     let mut score = 0i32;
 
-    // 1. Heavy Cover / Karaoke / Spam Penalty (-75 pts) when unrequested
-    if has_unrequested_derivative {
+    // 1. Heavy Cover / Karaoke / No-Vocal Penalty when unrequested:
+    // Unrequested karaoke/instrumental/piano/off-vocal uploads must never masquerade as vocal songs.
+    if (unrequested_mask & MASK_KARAOKE) != 0 {
+        score -= 220;
+    } else if has_unrequested_derivative {
         score -= 75;
-        // Extra penalty when blatant ringtone / karaoke / nhac song spam stacks multiple flags
-        if (unrequested_mask & (MASK_KARAOKE | MASK_RINGTONE)) != 0
-            && unrequested_mask.count_ones() >= 2
-        {
+        if (unrequested_mask & MASK_RINGTONE) != 0 && unrequested_mask.count_ones() >= 2 {
             score -= 15;
         }
     } else if target.user_requested_mask != 0 && (cand_mask & target.user_requested_mask) != 0 {
@@ -891,20 +923,19 @@ fn score_soundcloud_candidate_prepared(
         score += 18;
     }
 
-    // 2. Duration Proximity Bonus / Go+ Stub & DJ-Mix Penalty
+    // 2. Duration Proximity Bonus / Go+ 29s Stub & DJ-Mix Penalty:
+    // Never award full-duration proximity points to a 29-30s Go+ `SNIP` stub whose `duration_ms`
+    // came from `full_duration`.
     let cand_ms = cand.track.duration_ms;
     let is_stub = cand_ms <= 32_000 || cand.track.is_go_plus;
-    if is_stub
-        && any_full_track_available
-        && (canonical_duration_ms == 0 || canonical_duration_ms > 40_000)
-    {
-        score -= 80;
+    if is_stub && (canonical_duration_ms == 0 || canonical_duration_ms > 40_000) {
+        score -= if any_full_track_available { 150 } else { 45 };
     }
 
-    if canonical_duration_ms > 0 && cand_ms > 0 {
+    if !is_stub && canonical_duration_ms > 0 && cand_ms > 0 {
         if (cand_ms as f64) > (canonical_duration_ms as f64) * 2.2 {
             score -= 80;
-        } else if cand_ms * 2 < canonical_duration_ms && !is_stub {
+        } else if cand_ms * 2 < canonical_duration_ms {
             score -= 45;
         } else {
             let diff_ms = cand_ms.abs_diff(canonical_duration_ms);
@@ -913,9 +944,11 @@ fn score_soundcloud_candidate_prepared(
             } else if diff_ms <= 12_000 {
                 score += 25;
             } else if diff_ms <= 25_000 {
-                score += 8;
+                score += 10;
+            } else if diff_ms > 110_000 {
+                score -= 35;
             } else if diff_ms > 60_000 {
-                score -= 30;
+                score -= 10;
             }
         }
     }
@@ -999,8 +1032,10 @@ fn score_soundcloud_candidate_prepared(
     }
 
     // Slight tie-breaker for established official uploads vs 0-play reuploads
-    if cand.playback_count >= 100_000 {
-        score += 6;
+    if cand.playback_count >= 500_000 {
+        score += 12;
+    } else if cand.playback_count >= 100_000 {
+        score += 8;
     } else if cand.playback_count >= 10_000 {
         score += 3;
     }
@@ -1042,10 +1077,16 @@ pub fn pick_best_soundcloud_match(
     if candidates.is_empty() {
         return None;
     }
-    let any_full_track = candidates
-        .iter()
-        .any(|c| !c.track.is_go_plus && c.track.duration_ms > 32_000);
     let prepared = PreparedCanonicalTarget::new(canonical, user_query);
+    let any_full_track = candidates.iter().any(|c| {
+        if c.track.is_go_plus || c.track.duration_ms <= 32_000 {
+            return false;
+        }
+        let cmask = derivative_mask_from_folded(&fold_search_text(&c.track.title))
+            | derivative_mask_from_folded(&fold_search_text(&c.track.artist))
+            | derivative_mask_from_folded(&fold_search_text(&c.uploader));
+        (cmask & !prepared.allowed_mask & MASK_KARAOKE) == 0
+    });
     let want_title_tokens = significant_tokens(&prepared.want_title_folded);
     let want_artist_tokens = significant_tokens(&prepared.want_artist_folded);
 
@@ -1091,6 +1132,43 @@ pub fn pick_best_soundcloud_match(
     Some((winner_track, best_score))
 }
 
+/// Picks a clean, full-length (`> 40s`), non-Go+, non-derivative vocal mirror candidate on SoundCloud
+/// to transparently upgrade a 29-30s `SNIP` Go+ track at playback time.
+pub(crate) fn pick_best_clean_vocal_mirror(
+    canonical: &CanonicalSong,
+    candidates: &[ScCandidate],
+    exclude_track_id: u64,
+) -> Option<Track> {
+    let prepared = PreparedCanonicalTarget::new(canonical, "");
+    let want_title_tokens = significant_tokens(&prepared.want_title_folded);
+    let want_artist_tokens = significant_tokens(&prepared.want_artist_folded);
+
+    let mut best: Option<(i32, &ScCandidate)> = None;
+    for cand in candidates {
+        if cand.track.id == exclude_track_id
+            || cand.track.is_go_plus
+            || cand.track.duration_ms <= 40_000
+        {
+            continue;
+        }
+        let (score, has_unrequested_deriv) = score_soundcloud_candidate_prepared(
+            &prepared,
+            &want_title_tokens,
+            &want_artist_tokens,
+            canonical.duration_ms,
+            cand,
+            true,
+        );
+        if has_unrequested_deriv || score < 35 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, cand));
+        }
+    }
+    best.map(|(_, c)| c.track.clone())
+}
+
 /// Re-ranks raw SoundCloud search results using the same anti-cover / anti-karaoke / anti-stub
 /// official scorer when `music.youtube.com` is unreachable.
 pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -> Vec<Track> {
@@ -1116,15 +1194,18 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
             let artist_folded = fold_search_text(&t.artist);
             let mask = derivative_mask_from_folded(&title_folded)
                 | derivative_mask_from_folded(&artist_folded);
-            if (mask & !allowed_mask) != 0 {
+            let unreq = mask & !allowed_mask;
+            if (unreq & MASK_KARAOKE) != 0 {
+                s -= 200;
+            } else if unreq != 0 {
                 s -= 75;
             } else if allowed_mask != 0 && (mask & allowed_mask) != 0 {
                 s += 18;
             }
 
             if (t.is_go_plus || t.duration_ms <= 32_000) && any_full {
-                s -= 80;
-            } else if (120_000..=420_000).contains(&t.duration_ms) {
+                s -= 140;
+            } else if !t.is_go_plus && (120_000..=420_000).contains(&t.duration_ms) {
                 s += 15;
             } else if t.duration_ms > 720_000 {
                 s -= 45;
@@ -2007,14 +2088,24 @@ impl SoundCloudClient {
         self.fetch_ytm_playlist_tracks(&entry.browse_id, hl).await
     }
 
-    async fn search_sc_candidates(&self, query: &str, limit: usize) -> Vec<ScCandidate> {
+    pub(crate) async fn search_sc_candidates_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        playable_only: bool,
+    ) -> Vec<ScCandidate> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Vec::new();
         }
         let encoded_q = urlencoding::encode(trimmed);
+        let access = if playable_only {
+            "playable"
+        } else {
+            "playable,preview"
+        };
         let url = format!(
-            "{SC_API_V2}/search/tracks?q={encoded_q}&limit={limit}&offset=0&access=playable,preview,blocked&linked_partitioning=1"
+            "{SC_API_V2}/search/tracks?q={encoded_q}&limit={limit}&offset=0&access={access}&linked_partitioning=1"
         );
         match self
             .api_request_json::<YtmScSearchPageDto>(Method::GET, &url)
@@ -2029,6 +2120,50 @@ impl SoundCloudClient {
         }
     }
 
+    /// Searches SoundCloud `access=playable` for a clean full-length vocal mirror when a Go+ `SNIP`
+    /// track only offers a 29-30s preview.
+    pub(crate) async fn find_full_playable_vocal_mirror(
+        &self,
+        exclude_track_id: u64,
+        title: &str,
+        artist: &str,
+        full_duration_ms: u64,
+    ) -> Option<Track> {
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return None;
+        }
+        let canonical = CanonicalSong {
+            video_id: String::new(),
+            title: trimmed_title.to_string(),
+            artist: artist.trim().to_string(),
+            duration_ms: full_duration_ms,
+            artwork_url: None,
+        };
+        let primary_artist = primary_artist_for_query(artist);
+        let primary_q = if primary_artist.is_empty() {
+            trimmed_title.to_string()
+        } else {
+            format!("{trimmed_title} {primary_artist}")
+        };
+
+        let mut pool = self
+            .search_sc_candidates_filtered(&primary_q, 20, true)
+            .await;
+        if let Some(mirror) = pick_best_clean_vocal_mirror(&canonical, &pool, exclude_track_id) {
+            return Some(mirror);
+        }
+        if !primary_artist.is_empty() {
+            let broad = self
+                .search_sc_candidates_filtered(trimmed_title, 20, true)
+                .await;
+            let mut seen: HashSet<u64> = pool.iter().map(|c| c.track.id).collect();
+            pool.extend(broad.into_iter().filter(|c| seen.insert(c.track.id)));
+            return pick_best_clean_vocal_mirror(&canonical, &pool, exclude_track_id);
+        }
+        None
+    }
+
     async fn resolve_one_canonical(&self, song: CanonicalSong, user_query: &str) -> Option<Track> {
         let primary_artist = primary_artist_for_query(&song.artist);
         let primary_q = if primary_artist.is_empty() {
@@ -2037,19 +2172,43 @@ impl SoundCloudClient {
             format!("{} {}", song.title, primary_artist)
         };
 
-        let mut pool = self.search_sc_candidates(&primary_q, 12).await;
+        // 1. Query `access=playable` first so SoundCloud excludes 29s `SNIP` Go+ stubs server-side.
+        let mut pool = self
+            .search_sc_candidates_filtered(&primary_q, 20, true)
+            .await;
         if let Some((best_track, score)) = pick_best_soundcloud_match(&song, &pool, user_query) {
-            if score >= HIGH_CONFIDENCE_OFFICIAL_SCORE || primary_artist.is_empty() {
+            if !best_track.is_go_plus
+                && (score >= HIGH_CONFIDENCE_OFFICIAL_SCORE || primary_artist.is_empty())
+            {
                 return Some(best_track);
             }
         }
 
-        // Broad title-only fallback catches Vietnamese tone-placement variants (`Thuý` vs `Thúy`)
-        // and SoundCloud handle-only uploaders (`@doanthuytrang`) within the same concurrency permit.
-        let broad = self.search_sc_candidates(&song.title, 16).await;
-        if !broad.is_empty() {
+        // Broad title-only playable fallback catches Vietnamese tone variants (`Thuý` vs `Thúy`)
+        // and SoundCloud handle-only uploaders (`@doanthuytrang`).
+        if !primary_artist.is_empty() {
+            let broad = self
+                .search_sc_candidates_filtered(&song.title, 20, true)
+                .await;
+            if !broad.is_empty() {
+                let mut seen: HashSet<u64> = pool.iter().map(|c| c.track.id).collect();
+                pool.extend(broad.into_iter().filter(|c| seen.insert(c.track.id)));
+            }
+        }
+        if let Some((best_track, _)) = pick_best_soundcloud_match(&song, &pool, user_query) {
+            if !best_track.is_go_plus {
+                return Some(best_track);
+            }
+        }
+
+        // Last resort when SoundCloud has zero full `ALLOW` uploads: include preview candidates
+        // unless the user enabled `hide_previews`.
+        if !crate::api::adblock::hide_previews_enabled() {
+            let fallback = self
+                .search_sc_candidates_filtered(&primary_q, 10, false)
+                .await;
             let mut seen: HashSet<u64> = pool.iter().map(|c| c.track.id).collect();
-            pool.extend(broad.into_iter().filter(|c| seen.insert(c.track.id)));
+            pool.extend(fallback.into_iter().filter(|c| seen.insert(c.track.id)));
         }
         pick_best_soundcloud_match(&song, &pool, user_query).map(|(t, _)| t)
     }
@@ -2923,5 +3082,106 @@ mod tests {
             .expect_err("circuit breaker must reject immediately");
         assert!(fast_err.contains("circuit breaker"), "got: {fast_err}");
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn piano_and_off_vocal_never_masquerade_as_vocal_song_and_29s_snip_loses_to_full_mirror() {
+        let canonical = CanonicalSong {
+            video_id: "tl_jack97".into(),
+            title: "Thiên Lý Ơi".into(),
+            artist: "Jack - J97".into(),
+            duration_ms: 220_160,
+            artwork_url: Some("https://lh3.googleusercontent.com/tlo=w226-h226".into()),
+        };
+
+        let piano_ver = make_sc_candidate(
+            1_755_036_435,
+            "PIANO VER. | THIÊN LÝ ƠI - JACK-J97",
+            "Piano Cover VN",
+            None,
+            248_000,
+            false,
+            false,
+        );
+        let off_vocal = make_sc_candidate(
+            9991,
+            "Thiên Lý Ơi (Off Vocal)",
+            "Beat Chuẩn",
+            None,
+            220_160,
+            false,
+            false,
+        );
+        let go_plus_snip = make_sc_candidate(
+            1_678_643_160,
+            "Thiên Lý Ơi",
+            "Jack - J97",
+            Some("Jack - J97"),
+            220_160,
+            true,
+            true,
+        );
+        let mut full_mv_mirror = make_sc_candidate(
+            1_755_637_680,
+            "THIÊN LÝ ƠI | JACK J97",
+            "J97 Upload",
+            None,
+            308_430,
+            false,
+            false,
+        );
+        full_mv_mirror.playback_count = 861_000;
+
+        // Unrequested piano & off-vocal tracks must be rejected outright rather than renamed to canonical!
+        assert!(
+            pick_best_soundcloud_match(&canonical, std::slice::from_ref(&piano_ver), "Thiên Lý Ơi")
+                .is_none()
+        );
+        assert!(
+            pick_best_soundcloud_match(&canonical, std::slice::from_ref(&off_vocal), "Thiên Lý Ơi")
+                .is_none()
+        );
+        // Explicitly asking for piano allows the piano arrangement.
+        assert!(pick_best_soundcloud_match(
+            &canonical,
+            std::slice::from_ref(&piano_ver),
+            "Thiên Lý Ơi piano"
+        )
+        .is_some());
+
+        // Full vocal MV upload beats both the 29s Go+ SNIP stub and instrumental uploads.
+        let (winner, _) = pick_best_soundcloud_match(
+            &canonical,
+            &[
+                piano_ver.clone(),
+                off_vocal.clone(),
+                go_plus_snip.clone(),
+                full_mv_mirror.clone(),
+            ],
+            "Thiên Lý Ơi",
+        )
+        .expect("must resolve full vocal mirror");
+        assert_eq!(winner.id, 1_755_637_680);
+        assert!(!winner.is_go_plus);
+
+        // Stream-time clean vocal mirror upgrade selects only clean full vocal tracks.
+        let mirror = pick_best_clean_vocal_mirror(
+            &canonical,
+            &[
+                piano_ver.clone(),
+                off_vocal.clone(),
+                go_plus_snip.clone(),
+                full_mv_mirror.clone(),
+            ],
+            1_678_643_160,
+        )
+        .expect("must pick clean vocal mirror");
+        assert_eq!(mirror.id, 1_755_637_680);
+        assert!(pick_best_clean_vocal_mirror(
+            &canonical,
+            &[piano_ver, off_vocal, go_plus_snip, full_mv_mirror],
+            1_755_637_680,
+        )
+        .is_none());
     }
 }

@@ -1598,10 +1598,28 @@ const HEAVY_DERIVATIVE_TERMS: &[&str] = &[
     "nhac song",
     "organ",
     "beat",
+    "beat chuan",
     "instrumental",
     "backing track",
+    "off vocal",
+    "no vocal",
+    "no vocals",
+    "vocal off",
+    "inst",
+    "nhac nen",
+    "nhac khong loi",
+    "khong loi",
+    "tach loi",
+    "nhac dem",
+    "guitar dem",
     "guitar cover",
+    "guitar solo",
+    "piano",
+    "piano ver",
     "piano cover",
+    "piano solo",
+    "sao truc",
+    "kalimba",
     "ai cover",
     "parody",
     "ringtone",
@@ -1646,7 +1664,7 @@ struct PreparedImportTarget {
     target_artist: String,
     artist_title_concat: String,
     title_artist_concat: String,
-    heavy_allowed_mask: u32,
+    heavy_allowed_mask: u64,
     alt_allowed_mask: u16,
     duration_ms: Option<u64>,
 }
@@ -1658,12 +1676,12 @@ impl PreparedImportTarget {
         let artist_title_concat = format!("{target_artist} {target_title}");
         let title_artist_concat = format!("{target_title} {target_artist}");
 
-        let mut heavy_allowed_mask = 0u32;
+        let mut heavy_allowed_mask = 0u64;
         for (i, &term) in HEAVY_DERIVATIVE_TERMS.iter().enumerate() {
             if contains_whole_phrase(&target_title, term)
                 || contains_whole_phrase(&target_artist, term)
             {
-                heavy_allowed_mask |= 1u32 << i;
+                heavy_allowed_mask |= 1u64 << i;
             }
         }
         let mut alt_allowed_mask = 0u16;
@@ -1716,11 +1734,11 @@ fn score_import_candidate_prepared(
 
     // 2. Anti-cover / karaoke / nhạc sống / beat / DJ-set penalties (when not in original title)
     for (i, &term) in HEAVY_DERIVATIVE_TERMS.iter().enumerate() {
-        if (prep.heavy_allowed_mask & (1u32 << i)) == 0
+        if (prep.heavy_allowed_mask & (1u64 << i)) == 0
             && (contains_whole_phrase(&cand_title, term)
                 || contains_whole_phrase(&cand_artist, term))
         {
-            score -= 68.0;
+            score -= 95.0;
         }
     }
 

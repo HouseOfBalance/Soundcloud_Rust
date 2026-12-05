@@ -172,12 +172,27 @@ fn strip_bracket_noise(raw: &str) -> String {
 }
 
 fn strip_inline_credits_and_tails(raw: &str) -> String {
-    let mut s = raw.to_string();
+    let mut s = crate::api::catalog::normalize_nfc(raw);
+    if s.get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("y2meta.com "))
+    {
+        s = s[11..].trim_start_matches(['-', ' ']).to_string();
+    }
+    for ext in [".mp3", ".wav", ".flac", ".m4a", ".ogg"] {
+        let start = s.len().saturating_sub(ext.len());
+        if s.len() > ext.len()
+            && s.get(start..)
+                .is_some_and(|p| p.eq_ignore_ascii_case(ext))
+        {
+            s.truncate(start);
+            break;
+        }
+    }
     // Drop trailing hashtags (#lofi #hiphop ...)
     if let Some(pos) = s.find(" #") {
         s.truncate(pos);
     }
-    // Drop pipe-delimited promo suffixes ("Song | FREE DOWNLOAD")
+    // Drop pipe-delimited promo suffixes ("Song | FREE DOWNLOAD", "Song | AUDIO")
     if let Some(pos) = s.find(" | ") {
         let tail = s[pos + 3..].to_lowercase();
         if tail.contains("free")
@@ -185,35 +200,59 @@ fn strip_inline_credits_and_tails(raw: &str) -> String {
             || tail.contains("out now")
             || tail.contains("official")
             || tail.contains("prod")
+            || tail.contains("tiktok")
+            || tail.trim() == "audio"
+            || tail.trim() == "mv"
         {
             s.truncate(pos);
         }
     }
-    // Strip unbracketed trailing "prod. ..." / "feat. ..."
-    let lower = s.to_lowercase();
-    for marker in [" prod. ", " prod by ", " feat. ", " ft. "] {
-        if let Some(pos) = lower.find(marker) {
+    // Strip unbracketed trailing "prod. ..." / "feat. ..." / SoundCloud upload noise
+    // Match at `' '` boundaries in `s` directly so multi-byte UTF-8 case folding never shifts `pos`.
+    for marker in [
+        " prod. ",
+        " prod by ",
+        " feat. ",
+        " ft. ",
+        " sound hot tiktok",
+        " hot tiktok",
+        " bản chuẩn",
+        " ban chuan",
+        " full hd",
+        " full audio",
+    ] {
+        let cut_idx = s.match_indices(' ').find_map(|(idx, _)| {
+            let matched = if marker.is_ascii() {
+                s.get(idx..idx + marker.len())
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case(marker))
+            } else {
+                s[idx..].to_lowercase().starts_with(marker)
+            };
+            matched.then_some(idx)
+        });
+        if let Some(pos) = cut_idx {
             s.truncate(pos);
-            break;
         }
     }
     let trimmed = s
         .trim()
-        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | '|' | '/' | '*' | '"'));
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | '|' | '/' | '*' | '"' | '↓'));
     collapse_ws(trimmed)
 }
 
 /// Produces up to 2 prioritized `(artist, title)` queries from noisy SoundCloud track metadata.
 pub fn clean_soundcloud_metadata(raw_title: &str, uploader: &str) -> Vec<CleanedTrackQuery> {
-    let stripped = strip_inline_credits_and_tails(&strip_bracket_noise(raw_title));
+    let norm_title = crate::api::catalog::normalize_nfc(raw_title);
+    let norm_uploader = crate::api::catalog::normalize_nfc(uploader);
+    let stripped = strip_inline_credits_and_tails(&strip_bracket_noise(&norm_title));
     let clean_uploader = collapse_ws(
-        strip_bracket_noise(uploader)
+        strip_bracket_noise(&norm_uploader)
             .trim()
-            .trim_matches(|c: char| matches!(c, '-' | '|' | '"')),
+            .trim_matches(|c: char| matches!(c, '-' | '|' | '"' | '↓')),
     );
 
     let mut out = Vec::with_capacity(2);
-    for sep in [" - ", " – ", " — "] {
+    for sep in [" - ", " – ", " — ", " | "] {
         if let Some((lhs, rhs)) = stripped.split_once(sep) {
             let artist_part = strip_inline_credits_and_tails(lhs);
             let title_part = strip_inline_credits_and_tails(rhs);
@@ -237,7 +276,7 @@ pub fn clean_soundcloud_metadata(raw_title: &str, uploader: &str) -> Vec<Cleaned
     }
 
     let final_title = if stripped.is_empty() {
-        collapse_ws(raw_title)
+        collapse_ws(&norm_title)
     } else {
         stripped
     };
@@ -384,7 +423,8 @@ pub fn record_to_payload(rec: LrcLibRecord) -> Option<LyricsPayload> {
 }
 
 fn norm_cmp(s: &str) -> String {
-    s.chars()
+    crate::api::catalog::normalize_nfc(s)
+        .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect::<String>()
@@ -401,6 +441,8 @@ pub fn pick_best_record(
 ) -> Option<LyricsPayload> {
     let want_title = norm_cmp(&query.title);
     let want_artist = norm_cmp(&query.artist);
+    let want_title_words: Vec<&str> = want_title.split_whitespace().collect();
+    let want_artist_words: Vec<&str> = want_artist.split_whitespace().collect();
 
     let mut best: Option<(i32, LrcLibRecord)> = None;
     for rec in records {
@@ -416,7 +458,33 @@ pub fn pick_best_record(
             continue;
         }
 
+        let got_title = rec.track_name.as_deref().map(norm_cmp).unwrap_or_default();
+        let mut title_matched = want_title.is_empty();
         let mut score = 0i32;
+        if !want_title.is_empty() {
+            if got_title == want_title {
+                score += 60;
+                title_matched = true;
+            } else if !got_title.is_empty()
+                && (got_title.contains(&want_title) || want_title.contains(&got_title))
+            {
+                score += 35;
+                title_matched = true;
+            } else if !want_title_words.is_empty() {
+                let hits = want_title_words
+                    .iter()
+                    .filter(|w| got_title.split_whitespace().any(|gw| gw == **w))
+                    .count();
+                if hits * 2 >= want_title_words.len() && hits > 0 {
+                    score += 20;
+                    title_matched = true;
+                }
+            }
+        }
+        if !title_matched {
+            continue;
+        }
+
         if has_synced {
             score += 100;
         } else if has_plain {
@@ -425,21 +493,24 @@ pub fn pick_best_record(
             score += 10;
         }
 
-        let got_title = rec.track_name.as_deref().map(norm_cmp).unwrap_or_default();
-        if !want_title.is_empty() {
-            if got_title == want_title {
-                score += 60;
-            } else if got_title.contains(&want_title) || want_title.contains(&got_title) {
-                score += 30;
-            }
-        }
-
         let got_artist = rec.artist_name.as_deref().map(norm_cmp).unwrap_or_default();
         if !want_artist.is_empty() {
             if got_artist == want_artist {
                 score += 45;
-            } else if got_artist.contains(&want_artist) || want_artist.contains(&got_artist) {
-                score += 22;
+            } else if !got_artist.is_empty()
+                && (got_artist.contains(&want_artist) || want_artist.contains(&got_artist))
+            {
+                score += 25;
+            } else if !want_artist_words.is_empty() {
+                let hits = want_artist_words
+                    .iter()
+                    .filter(|w| got_artist.split_whitespace().any(|gw| gw == **w))
+                    .count();
+                if hits > 0 {
+                    score += 18;
+                } else {
+                    score -= 20;
+                }
             }
         }
 
@@ -449,8 +520,8 @@ pub fn pick_best_record(
                 score += 35;
             } else if diff <= 10.0 {
                 score += 18;
-            } else if diff > 35.0 {
-                score -= 45;
+            } else if diff > 45.0 {
+                score -= 25;
             }
         }
 
@@ -511,8 +582,19 @@ pub async fn fetch_lyrics_for_track(
         }
     }
 
-    // 2. Fuzzy `/api/search` fallback across cleaned candidates
-    for cand in candidates.iter().take(2) {
+    // 2. Fuzzy `/api/search` fallback across cleaned candidates + Vietnamese `Title - Artist` swap
+    let mut search_candidates: Vec<CleanedTrackQuery> = candidates.iter().take(2).cloned().collect();
+    if !primary.artist.is_empty() && !primary.title.is_empty() {
+        let swapped = CleanedTrackQuery {
+            artist: primary.title.clone(),
+            title: primary.artist.clone(),
+        };
+        if !search_candidates.contains(&swapped) {
+            search_candidates.insert(1, swapped);
+        }
+    }
+
+    for cand in &search_candidates {
         let search_url = if !cand.artist.is_empty() {
             format!(
                 "{LRCLIB_BASE_URL}/api/search?artist_name={}&track_name={}",
@@ -543,9 +625,16 @@ pub async fn fetch_lyrics_for_track(
         }
     }
 
-    // 3. Broad `q=` query if structured artist_name + track_name returned empty
+    // 3. Broad `q=` query + title-only fallback (handles `MTP` vs `M-TP` hyphen/spelling differences)
+    let mut broad_queries: Vec<(String, &CleanedTrackQuery)> = Vec::with_capacity(3);
     if !primary.artist.is_empty() {
-        let broad_q = format!("{} {}", primary.artist, primary.title);
+        broad_queries.push((format!("{} {}", primary.artist, primary.title), primary));
+        broad_queries.push((primary.title.clone(), primary));
+        if search_candidates.len() > 1 && search_candidates[1].title == primary.artist {
+            broad_queries.push((search_candidates[1].title.clone(), &search_candidates[1]));
+        }
+    }
+    for (broad_q, ref_cand) in broad_queries {
         let broad_url = format!(
             "{LRCLIB_BASE_URL}/api/search?q={}",
             urlencoding::encode(&broad_q),
@@ -554,7 +643,7 @@ pub async fn fetch_lyrics_for_track(
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
                 if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
-                    if let Some(payload) = pick_best_record(list, primary, full_dur_secs) {
+                    if let Some(payload) = pick_best_record(list, ref_cand, full_dur_secs) {
                         return Ok(payload);
                     }
                 }
@@ -697,5 +786,61 @@ mod tests {
         );
         // Second SoundCloudClient::new is idempotent on OnceLock.
         register_shared_http_client(sc.http_client());
+    }
+
+    #[test]
+    fn cleans_vietnamese_nfd_pipe_and_banchuan_titles_and_matches_mtp_hyphen_variant() {
+        let nfd_cands = clean_soundcloud_metadata(
+            "Chu\u{0301}ng ta cu\u{0309}a hie\u{0323}\u{0302}n ta\u{0323}i - Sơn Tùng MTP bản chuẩn.mp3",
+            "Nhạc Trẻ Hot",
+        );
+        assert!(!nfd_cands.is_empty());
+        assert_eq!(nfd_cands[0].artist, "Chúng ta của hiện tại");
+        assert_eq!(nfd_cands[0].title, "Sơn Tùng MTP");
+
+        let pipe_cands = clean_soundcloud_metadata("THIÊN LÝ ƠI | JACK  J97", "J97");
+        assert!(!pipe_cands.is_empty());
+        assert_eq!(pipe_cands[0].artist, "THIÊN LÝ ƠI");
+        assert_eq!(pipe_cands[0].title, "JACK J97");
+
+        // Multi-byte UTF-8 boundary regression (`'à'` spans bytes 10..12)
+        let mb_cands = clean_soundcloud_metadata(
+            "Đừng Làm Trái Tim Anh Đau - Sơn Tùng M-TP sound hot tiktok",
+            "Sơn Tùng",
+        );
+        assert_eq!(mb_cands[0].artist, "Đừng Làm Trái Tim Anh Đau");
+        assert_eq!(mb_cands[0].title, "Sơn Tùng M-TP");
+
+        let swapped = CleanedTrackQuery {
+            artist: nfd_cands[0].title.clone(),
+            title: nfd_cands[0].artist.clone(),
+        };
+        let recs = vec![
+            LrcLibRecord {
+                track_name: Some("Cơn Mưa Ngang Qua".into()),
+                artist_name: Some("Sơn Tùng M-TP".into()),
+                duration: Some(235.0),
+                instrumental: false,
+                plain_lyrics: Some("Wrong song".into()),
+                synced_lyrics: Some("[00:10.00]Wrong song".into()),
+            },
+            LrcLibRecord {
+                track_name: Some("Chúng Ta Của Hiện Tại".into()),
+                artist_name: Some("Sơn Tùng M-TP".into()),
+                duration: Some(301.0),
+                instrumental: false,
+                plain_lyrics: Some("Mùa thu mang giấc mơ quay về".into()),
+                synced_lyrics: Some("[00:28.10]Mùa thu mang giấc mơ quay về".into()),
+            },
+        ];
+        let picked = pick_best_record(recs, &swapped, Some(301.0))
+            .expect("must match MTP vs M-TP synced lyrics");
+        match picked {
+            LyricsPayload::Synced(lines) => {
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].text, "Mùa thu mang giấc mơ quay về");
+            }
+            other => panic!("expected Synced lyrics, got {other:?}"),
+        }
     }
 }

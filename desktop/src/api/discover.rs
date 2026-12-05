@@ -297,12 +297,25 @@ fn stream_items_to_tracks(items: Vec<StreamItemDto>) -> Vec<Track> {
 }
 
 fn entries_to_tracks(entries: Vec<TrackOrWrappedDto>) -> Vec<Track> {
+    let hide_previews = crate::api::adblock::hide_previews_enabled();
     let mut seen = HashSet::with_capacity(entries.len());
-    entries
+    let mut full = Vec::with_capacity(entries.len());
+    let mut stubs = Vec::new();
+    for t in entries
         .into_iter()
         .filter_map(TrackOrWrappedDto::into_track)
         .filter(|t| seen.insert(t.id))
-        .collect()
+    {
+        if t.is_go_plus || (t.duration_ms > 0 && t.duration_ms <= 32_000) {
+            if !hide_previews {
+                stubs.push(t);
+            }
+        } else {
+            full.push(t);
+        }
+    }
+    full.extend(stubs);
+    full
 }
 
 fn interleave_playlists(playlists: Vec<RawPlaylistDto>, albums: Vec<RawPlaylistDto>) -> Vec<Playlist> {
@@ -335,7 +348,7 @@ pub fn chart_url(kind: ChartKind, genre: usize) -> String {
         ChartKind::Trending => {
             let enc = urlencoding::encode(tag);
             format!(
-                "{SC_API_V2}/search/tracks?q=*&filter.genre_or_tag={enc}&sort=popular&limit={limit}&access=playable,preview,blocked&linked_partitioning=1"
+                "{SC_API_V2}/search/tracks?q=*&filter.genre_or_tag={enc}&sort=popular&limit={limit}&access=playable&linked_partitioning=1"
             )
         }
         ChartKind::Newest => {

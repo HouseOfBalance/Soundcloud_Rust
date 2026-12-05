@@ -250,12 +250,17 @@ fn map_raw_track_inner(
         return None;
     }
 
+    let raw_snip_mismatch = raw
+        .duration
+        .is_some_and(|d| (1..=32_000).contains(&d))
+        && raw.full_duration.unwrap_or(0) >= 45_000;
     let is_go_plus = matches!(raw.policy.as_deref(), Some("SNIP"))
         || matches!(
             raw.monetization_model.as_deref(),
             Some("SUB_HIGH_TIER" | "SUB_MID_TIER")
         )
-        || matches!(raw.access.as_deref(), Some("preview" | "blocked"));
+        || matches!(raw.access.as_deref(), Some("preview" | "blocked"))
+        || raw_snip_mismatch;
 
     Some(Track {
         id: raw.id,

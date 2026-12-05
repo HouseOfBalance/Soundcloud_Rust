@@ -54,12 +54,15 @@ struct TrackMedia {
 
 #[derive(Debug, Deserialize)]
 struct ResolvedTrackDto {
+    title: Option<String>,
     duration: Option<u64>,
     full_duration: Option<u64>,
     policy: Option<String>,
     monetization_model: Option<String>,
     media: Option<TrackMedia>,
     track_authorization: Option<String>,
+    publisher_metadata: Option<crate::api::catalog::RawPublisherMetaDto>,
+    user: Option<crate::api::catalog::RawUserDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1282,9 +1285,22 @@ impl SoundCloudClient {
         let mut initial_transcodings: Vec<Transcoding> = Vec::new();
         let mut initial_auth: Option<String> = None;
         let mut initial_dur_ms: Option<u64> = None;
+        let mut snipped_title = String::new();
+        let mut snipped_artist = String::new();
 
         if let Ok(track) = track_res {
             initial_dur_ms = track.duration;
+            if let Some(ref t) = track.title {
+                snipped_title = crate::api::catalog::normalize_nfc(t);
+            }
+            if let Some(a) = track
+                .publisher_metadata
+                .as_ref()
+                .and_then(|p| p.artist.as_deref())
+                .or_else(|| track.user.as_ref().and_then(|u| u.username.as_deref()))
+            {
+                snipped_artist = crate::api::catalog::normalize_nfc(a);
+            }
             if let Some(fd) = track.full_duration.filter(|&d| d > 0) {
                 let full_secs = fd as f64 / 1000.0;
                 effective_duration_secs = full_secs.max(duration_hint_secs);
@@ -1400,6 +1416,32 @@ impl SoundCloudClient {
             }
         }
 
+        // Before settling for a 29-30s Go+ preview, check SoundCloud `access=playable` for a clean
+        // full-length vocal upload of the same song.
+        if track_is_snipped_or_go_plus
+            && !snipped_title.is_empty()
+            && effective_duration_secs >= 40.0
+        {
+            let target_ms = (effective_duration_secs * 1000.0).round() as u64;
+            if let Some(mirror) = self
+                .find_full_playable_vocal_mirror(track_id, &snipped_title, &snipped_artist, target_ms)
+                .await
+            {
+                if let Ok(outcome) = self
+                    .try_stream_direct_playable_track(
+                        mirror.id,
+                        prefer_hq,
+                        start_offset_secs,
+                        mirror.duration_ms as f64 / 1000.0,
+                        sink,
+                    )
+                    .await
+                {
+                    return Ok(outcome);
+                }
+            }
+        }
+
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
                 track_id,
@@ -1421,6 +1463,80 @@ impl SoundCloudClient {
         } else {
             Err(last_err)
         }
+    }
+
+    async fn try_stream_direct_playable_track(
+        &self,
+        track_id: u64,
+        prefer_hq: bool,
+        start_offset_secs: f64,
+        duration_hint_secs: f64,
+        sink: &dyn StreamSink,
+    ) -> Result<OffsetStreamOutcome, String> {
+        let track_url = format!("{SC_API_V2}/tracks/{track_id}?access=playable");
+        let track: ResolvedTrackDto = self.api_request_json(Method::GET, &track_url).await?;
+        if matches!(track.policy.as_deref(), Some("SNIP")) {
+            return Err("Mirror candidate is snipped".to_string());
+        }
+        let mut effective_duration_secs = duration_hint_secs;
+        if let Some(fd) = track.full_duration.or(track.duration).filter(|&d| d > 0) {
+            effective_duration_secs = (fd as f64 / 1000.0).max(duration_hint_secs);
+            sink.on_resolved_duration(effective_duration_secs);
+        }
+        let transcodings = track
+            .media
+            .and_then(|m| m.transcodings)
+            .unwrap_or_default();
+        let ranked = rank_transcodings_inner(&transcodings, prefer_hq, start_offset_secs > 0.5);
+        let auth = track.track_authorization.as_deref();
+        let mut last_err = "No playable mirror transcoding".to_string();
+        for t in ranked {
+            let Ok(media_url) = self.resolve_transcoding_media_url_inner(&t.url, auth, true).await
+            else {
+                continue;
+            };
+            if is_preview_url(&media_url) {
+                continue;
+            }
+            let proto = t
+                .format
+                .as_ref()
+                .and_then(|f| f.protocol.as_deref())
+                .unwrap_or("");
+            let res = if is_progressive_protocol(proto) {
+                stream_progressive_from_offset(
+                    &self.media_http,
+                    &media_url,
+                    start_offset_secs,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+                .map(|(s, c)| (s, c, None))
+            } else {
+                stream_hls_from_offset(
+                    self,
+                    &media_url,
+                    start_offset_secs,
+                    effective_duration_secs,
+                    sink,
+                )
+                .await
+            };
+            match res {
+                Ok((_start, is_complete_from_zero, hls_dur)) => {
+                    let resolved_duration_secs = hls_dur
+                        .or_else(|| (effective_duration_secs > 1.0).then_some(effective_duration_secs));
+                    return Ok(OffsetStreamOutcome {
+                        quality: quality_for_transcoding(t),
+                        is_complete_from_zero,
+                        resolved_duration_secs,
+                    });
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 }
 
