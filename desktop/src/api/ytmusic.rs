@@ -677,6 +677,8 @@ const MASK_SPEED: u16 = 1 << 4;
 const MASK_LOFI: u16 = 1 << 5;
 const MASK_MASHUP: u16 = 1 << 6;
 const MASK_RINGTONE: u16 = 1 << 7;
+const MASK_INSTRUMENT: u16 = 1 << 8;
+const MASK_NO_VOCAL: u16 = MASK_KARAOKE | MASK_INSTRUMENT;
 
 const DERIVATIVE_RULES: &[(u16, &[&str])] = &[
     (MASK_COVER, &["cover", "acoustic"]),
@@ -704,6 +706,12 @@ const DERIVATIVE_RULES: &[(u16, &[&str])] = &[
             "khong loi",
             "tach loi",
             "nhac dem",
+        ],
+    ),
+    (
+        MASK_INSTRUMENT,
+        &[
+            "guitar",
             "guitar dem",
             "guitar cover",
             "guitar solo",
@@ -875,8 +883,12 @@ impl PreparedCanonicalTarget {
     fn new(canonical: &CanonicalSong, user_query: &str) -> Self {
         let user_requested_mask = requested_derivative_mask(user_query);
         let want_title_folded = fold_search_text(&canonical.title);
-        let allowed_mask =
+        let mut allowed_mask =
             user_requested_mask | derivative_mask_from_folded(&want_title_folded);
+        // Solo-instrument uploads are commonly titled "Piano Cover" / "Guitar Cover".
+        if (allowed_mask & MASK_INSTRUMENT) != 0 {
+            allowed_mask |= MASK_COVER;
+        }
         let want_artist_folded = fold_search_text(&canonical.artist);
         let compact_want: String = significant_tokens(&want_artist_folded).concat();
         Self {
@@ -911,7 +923,7 @@ fn score_soundcloud_candidate_prepared(
 
     // 1. Heavy Cover / Karaoke / No-Vocal Penalty when unrequested:
     // Unrequested karaoke/instrumental/piano/off-vocal uploads must never masquerade as vocal songs.
-    if (unrequested_mask & MASK_KARAOKE) != 0 {
+    if (unrequested_mask & MASK_NO_VOCAL) != 0 {
         score -= 220;
     } else if has_unrequested_derivative {
         score -= 75;
@@ -1085,7 +1097,7 @@ pub fn pick_best_soundcloud_match(
         let cmask = derivative_mask_from_folded(&fold_search_text(&c.track.title))
             | derivative_mask_from_folded(&fold_search_text(&c.track.artist))
             | derivative_mask_from_folded(&fold_search_text(&c.uploader));
-        (cmask & !prepared.allowed_mask & MASK_KARAOKE) == 0
+        (cmask & !prepared.allowed_mask & MASK_NO_VOCAL) == 0
     });
     let want_title_tokens = significant_tokens(&prepared.want_title_folded);
     let want_artist_tokens = significant_tokens(&prepared.want_artist_folded);
@@ -1112,8 +1124,8 @@ pub fn pick_best_soundcloud_match(
 
     let mut winner_track = winner_ref.track.clone();
 
-    // Rewrite display title & artist to YouTube Music's clean canonical strings when clean match
-    if !has_unrequested_deriv {
+    // Rewrite display title & artist to YouTube Music's clean canonical strings when clean official match
+    if !has_unrequested_deriv && prepared.user_requested_mask == 0 {
         let clean_title = normalize_nfc(&canonical.title);
         if !clean_title.is_empty() {
             winner_track.title = clean_title;
@@ -1178,7 +1190,10 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
     let any_full = tracks
         .iter()
         .any(|t| !t.is_go_plus && t.duration_ms > 32_000);
-    let allowed_mask = requested_derivative_mask(user_query);
+    let mut allowed_mask = requested_derivative_mask(user_query);
+    if (allowed_mask & MASK_INSTRUMENT) != 0 {
+        allowed_mask |= MASK_COVER;
+    }
     let want_folded = fold_search_text(user_query);
     let want_tokens = significant_tokens(&want_folded);
 
@@ -1195,7 +1210,7 @@ pub fn rerank_soundcloud_tracks_official(tracks: Vec<Track>, user_query: &str) -
             let mask = derivative_mask_from_folded(&title_folded)
                 | derivative_mask_from_folded(&artist_folded);
             let unreq = mask & !allowed_mask;
-            if (unreq & MASK_KARAOKE) != 0 {
+            if (unreq & MASK_NO_VOCAL) != 0 {
                 s -= 200;
             } else if unreq != 0 {
                 s -= 75;
@@ -3137,17 +3152,24 @@ mod tests {
             pick_best_soundcloud_match(&canonical, std::slice::from_ref(&piano_ver), "Thiên Lý Ơi")
                 .is_none()
         );
+        assert!(pick_best_soundcloud_match(
+            &canonical,
+            std::slice::from_ref(&piano_ver),
+            "Thiên Lý Ơi cover"
+        )
+        .is_none());
         assert!(
             pick_best_soundcloud_match(&canonical, std::slice::from_ref(&off_vocal), "Thiên Lý Ơi")
                 .is_none()
         );
-        // Explicitly asking for piano allows the piano arrangement.
-        assert!(pick_best_soundcloud_match(
+        // Explicitly asking for piano allows the piano arrangement and keeps its title intact.
+        let (piano_picked, _) = pick_best_soundcloud_match(
             &canonical,
             std::slice::from_ref(&piano_ver),
-            "Thiên Lý Ơi piano"
+            "Thiên Lý Ơi piano",
         )
-        .is_some());
+        .expect("explicit piano query must accept piano cover");
+        assert!(piano_picked.title.contains("PIANO"));
 
         // Full vocal MV upload beats both the 29s Go+ SNIP stub and instrumental uploads.
         let (winner, _) = pick_best_soundcloud_match(
