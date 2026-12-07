@@ -145,6 +145,16 @@ pub fn track_context_menu(ui: &mut Ui, track: &Track, index: usize, in_queue: bo
         });
     }
 
+    ui.separator();
+    let (more, less) = match lang {
+        Language::Vietnamese => ("Gợi ý thêm bài tương tự", "Ẩn khỏi Smart Radio"),
+        Language::English => ("More like this", "Hide from Smart Radio"),
+    };
+    for (label, more) in [(more, true), (less, false)] {
+        if ui.button(label).clicked() {
+            chosen = Some(LibraryUiAction::RadioFeedback { track: Box::new(track.clone()), more });
+        }
+    }
     if let Some(action) = chosen {
         push_ui_action(action);
         ui.close();

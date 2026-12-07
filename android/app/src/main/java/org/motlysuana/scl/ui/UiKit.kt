@@ -71,6 +71,25 @@ fun Context.dpF(value: Float): Float =
 
 fun View.dp(value: Int): Int = context.dp(value)
 
+fun View.resetGlassReveal() {
+    animate().cancel()
+    alpha = 1f
+    translationY = 0f
+}
+
+fun View.revealGlassSurface() {
+    resetGlassReveal()
+    if (!isShown || !context.areAnimationsEnabled()) return
+    val lowSpec = org.motlysuana.scl.core.ImageLoader.lowSpecMode
+    translationY = dp(if (lowSpec) 4 else 8).toFloat()
+    val motion = animate().translationY(0f).setDuration(if (lowSpec) 120L else 180L)
+    if (!lowSpec) {
+        alpha = 0.94f
+        motion.alpha(1f)
+    }
+    motion.start()
+}
+
 fun Context.areAnimationsEnabled(): Boolean {
     return try {
         Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
@@ -113,9 +132,14 @@ fun rippleBackground(
     strokeColor: Int = UiColors.STROKE_SUBTLE,
     cornerDp: Int = 16,
     strokePx: Int = 1,
-    rippleColor: Int = 0x24FFFFFF
+    rippleColor: Int = 0x24FFFFFF,
+    topColor: Int? = null
 ): RippleDrawable {
     val content = glassCardBackground(context, fillColor, strokeColor, cornerDp, strokePx)
+    if (topColor != null) {
+        content.orientation = GradientDrawable.Orientation.TOP_BOTTOM
+        content.colors = intArrayOf(topColor, fillColor)
+    }
     val mask = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = context.dpF(cornerDp.toFloat())

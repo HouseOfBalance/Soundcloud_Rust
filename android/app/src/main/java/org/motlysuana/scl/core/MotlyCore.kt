@@ -3,21 +3,34 @@ package org.motlysuana.scl.core
 import android.app.ActivityManager
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 object MotlyCore {
-    init {
-        System.loadLibrary("motly_core")
-    }
-
     @JvmStatic
     private external fun nativeInit(filesDir: String, cacheDir: String): String
 
     @JvmStatic
     private external fun nativeInvoke(reqJson: String): String
+
+    private fun interface NativeCallback {
+        fun onComplete(response: String)
+    }
+
+    @JvmStatic
+    private external fun nativeSubmit(id: Long, reqJson: String, callback: NativeCallback): Boolean
+
+    @JvmStatic
+    private external fun nativeCancel(id: Long)
+
+    private val requestIds = AtomicLong()
+    @Volatile
+    private var appContext: Context? = null
 
     @Volatile
     private var initialized = false
@@ -35,10 +48,15 @@ object MotlyCore {
         return memInfo.totalMem in 1L until threeGb
     }
 
+    fun attach(context: Context) {
+        appContext = context.applicationContext
+    }
+
     @Synchronized
-    fun ensureInitialized(context: Context) {
+    private fun initialize() {
         if (initialized) return
-        val appCtx = context.applicationContext
+        val appCtx = checkNotNull(appContext) { "MotlyCore requires an application context" }
+        System.loadLibrary("motly_core")
         isDeviceLowRam = detectLowRamHardware(appCtx)
         val cfgExisted = File(appCtx.filesDir, "config.json").exists()
         val raw = nativeInit(appCtx.filesDir.absolutePath, appCtx.cacheDir.absolutePath)
@@ -46,17 +64,34 @@ object MotlyCore {
         if (!parsed.optBoolean("ok", false)) {
             throw IllegalStateException(parsed.optString("error", "MotlyCore init failed"))
         }
-        initialized = true
         // Auto-enable Low-Spec mode on first launch for < 3 GB RAM / Android Go phones
         if (!cfgExisted && isDeviceLowRam) {
             val patch = JSONObject().put("low_spec", true)
             val req = JSONObject().put("cmd", "save_config").put("patch", patch)
             nativeInvoke(req.toString())
         }
+        initialized = true
     }
 
     private suspend fun invoke(req: JSONObject): JSONObject = withContext(Dispatchers.IO) {
-        val raw = nativeInvoke(req.toString())
+        initialize()
+        val timeoutMs = when (req.optString("cmd")) {
+            "prepare_track", "resolve_url" -> 180_000L
+            else -> 45_000L
+        }
+        val raw = withTimeout(timeoutMs) {
+            suspendCancellableCoroutine<String> { continuation ->
+                val id = requestIds.incrementAndGet()
+                val submitted = nativeSubmit(id, req.toString()) { response ->
+                    continuation.resumeWith(Result.success(response))
+                }
+                if (submitted) {
+                    continuation.invokeOnCancellation { nativeCancel(id) }
+                } else {
+                    continuation.resumeWith(Result.failure(IllegalStateException("MotlyCore could not queue request")))
+                }
+            }
+        }
         val resp = JSONObject(raw)
         if (!resp.optBoolean("ok", false)) {
             throw RuntimeException(resp.optString("error", "Request failed"))
@@ -193,11 +228,15 @@ object MotlyCore {
         queueIndex: Int?,
         seedTrack: TrackModel? = null
     ): List<TrackModel> {
+        val anchor = queueIndex?.takeIf { it in queue.indices } ?: queue.lastIndex
+        val start = (anchor - 25).coerceAtLeast(0)
+        val end = (anchor + 26).coerceAtMost(queue.size)
+        val ids = JSONArray().apply { queue.forEach { put(it.id) } }
         val req = JSONObject()
             .put("cmd", "fetch_smart_radio")
-            .put("queue", TrackModel.listToJson(queue))
-        if (queueIndex != null && queueIndex >= 0) req.put("queue_index", queueIndex)
-        if (seedTrack != null) req.put("seed_track", seedTrack.toJson())
+            .put("queue_ids", ids)
+            .put("queue", TrackModel.listToJson(queue.subList(start, end)))
+        (seedTrack ?: queue.getOrNull(anchor))?.let { req.put("seed_track", it.toJson()) }
         val data = invoke(req)
         return TrackModel.listFromJson(data.optJSONArray("tracks"))
     }
@@ -213,6 +252,11 @@ object MotlyCore {
             .put("listened_secs", listenedSecs)
             .put("completed", completed)
         val data = invoke(req)
+        return TasteSummaryModel.fromJson(data.optJSONObject("taste_summary"))
+    }
+
+    suspend fun setRadioFeedback(track: TrackModel, more: Boolean): TasteSummaryModel {
+        val data = invoke(JSONObject().put("cmd", "radio_feedback").put("track", track.toJson()).put("more", more))
         return TasteSummaryModel.fromJson(data.optJSONObject("taste_summary"))
     }
 
@@ -474,6 +518,7 @@ object MotlyCore {
 
     suspend fun getStorageStats(): StorageStatsModel {
         val data = invoke(JSONObject().put("cmd", "get_storage_stats"))
+        val diagnostics = data.optJSONObject("stream_diagnostics")
         return StorageStatsModel(
             cacheBytes = data.optLong("cache_bytes", 0L),
             cacheTracks = data.optInt("cache_tracks", 0),
@@ -482,7 +527,9 @@ object MotlyCore {
             offlineBytes = data.optLong("offline_bytes", 0L),
             offlineRunning = data.optBoolean("offline_running", false),
             offlineWaiting = data.optInt("offline_waiting", 0),
-            adblockBlocked = data.optLong("adblock_blocked", 0L)
+            adblockBlocked = data.optLong("adblock_blocked", 0L),
+            streamPrepareMs = diagnostics?.optLong("last_startup_ms") ?: 0L,
+            hlsRetries = diagnostics?.optLong("hls_retries") ?: 0L
         )
     }
 

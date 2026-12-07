@@ -31,6 +31,7 @@ class TrackListAdapter(
     private var pinnedIds: Set<Long> = emptySet()
 
     fun submit(tracks: List<TrackModel>, activeId: Long = playingTrackId, offlineIds: Set<Long> = pinnedIds) {
+        if (items === tracks && playingTrackId == activeId && pinnedIds == offlineIds) return
         val oldItems = items
         val oldActive = playingTrackId
         val oldPinned = pinnedIds

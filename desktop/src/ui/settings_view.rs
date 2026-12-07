@@ -1284,6 +1284,15 @@ fn render_storage_tab(
             });
 
             ui.add_space(14.0);
+            let metrics = crate::audio::cache::stream_diagnostics();
+            let startup = metrics.last_startup_ms;
+            let waits = metrics.buffer_waits;
+            let wait_ms = metrics.buffer_wait_ms;
+            let retries = metrics.hls_retries;
+            ui.small(match lang {
+                Language::Vietnamese => format!("Mở luồng {startup} ms · {waits} lần chờ đệm ({wait_ms} ms) · HLS thử lại {retries} lần"),
+                Language::English => format!("Stream startup {startup} ms · {waits} buffer waits ({wait_ms} ms) · {retries} HLS retries"),
+            });
             let cur_limit_lbl = match config.audio_cache_limit_mb {
                 1000 => "1 GB".to_string(),
                 2000 => "2 GB".to_string(),

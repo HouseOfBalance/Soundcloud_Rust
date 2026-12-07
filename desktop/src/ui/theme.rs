@@ -84,6 +84,10 @@ pub fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+pub fn glass_tint_mix(elapsed_secs: f32) -> f32 {
+    1.0 - (-14.0 * elapsed_secs.clamp(0.0, 0.1)).exp()
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
@@ -625,5 +629,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn glass_tint_fades_at_the_same_rate_across_refresh_rates() {
+        let one_step = glass_tint_mix(1.0 / 30.0);
+        let half_step = glass_tint_mix(1.0 / 60.0);
+        assert!((one_step - (1.0 - (1.0 - half_step).powi(2))).abs() < 1e-5);
+        assert_eq!(glass_tint_mix(0.0), 0.0);
+        assert!(glass_tint_mix(0.05) > half_step);
     }
 }

@@ -62,7 +62,7 @@ async fn stream_existing_response(
         return Err("Rejected 30s preview stream response".to_string());
     }
 
-    sink.on_reset();
+    sink.on_reset()?;
     sink.on_stream_origin(0.0, true);
     sink.on_start(total);
 

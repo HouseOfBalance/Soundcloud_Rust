@@ -14,10 +14,10 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use rodio::source::SeekError;
 use rodio::{Decoder, Source};
@@ -59,6 +59,35 @@ const BASS_SWAP_MAX_CUT_DB: f32 = -14.0;
 const BLOCK_FRAMES: u32 = 64;
 const GLIDE_ALPHA: f32 = 0.12;
 const MAX_INLINE_CHANNELS: usize = 8;
+
+type AnalysisKey = (PathBuf, u64, SystemTime, Option<u64>);
+type AnalysisCache = lru::LruCache<AnalysisKey, f64>;
+
+fn cached_analysis(
+    path: &Path,
+    duration: Option<f64>,
+    cancelled: &dyn Fn() -> bool,
+    analyze: impl FnOnce() -> f64,
+) -> f64 {
+    static CACHE: OnceLock<Mutex<AnalysisCache>> = OnceLock::new();
+    if cancelled() {
+        return 0.0;
+    }
+    let identity = || {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((path.to_owned(), meta.len(), meta.modified().ok()?, duration.map(f64::to_bits)))
+    };
+    let Some(key) = identity() else { return analyze() };
+    let cache = CACHE.get_or_init(|| Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(128).unwrap())));
+    if let Some(value) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+        return value;
+    }
+    let value = analyze();
+    if !cancelled() && identity().as_ref() == Some(&key) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, value);
+    }
+    value
+}
 
 #[inline]
 fn dbfs_to_mean_square(dbfs: f64) -> f64 {
@@ -801,13 +830,9 @@ pub fn analyze_outro_trim<S: Source>(
 
 /// Analyzes leading silence on a cached audio file on disk (call from `spawn_blocking`).
 pub fn analyze_file_intro_skip(path: &Path, is_cancelled: &dyn Fn() -> bool) -> f64 {
-    if is_cancelled() {
-        return 0.0;
-    }
-    let Ok(raw) = open_raw_cached_source(path) else {
-        return 0.0;
-    };
-    analyze_intro_skip(raw, is_cancelled)
+    cached_analysis(path, None, is_cancelled, || {
+        open_raw_cached_source(path).map_or(0.0, |raw| analyze_intro_skip(raw, is_cancelled))
+    })
 }
 
 /// Analyzes trailing low-energy/silence tail on a cached audio file on disk (call from `spawn_blocking`).
@@ -819,6 +844,16 @@ pub fn analyze_file_intro_skip(path: &Path, is_cancelled: &dyn Fn() -> bool) -> 
 /// 3. Byte-0 full-decode fallback ONLY when `byte_len <= 3 MiB` AND `duration <= 210 s`,
 ///    strictly verifying actual `eof_reached` and checking `is_cancelled` every 50 ms window.
 pub fn analyze_file_outro_trim(
+    path: &Path,
+    known_duration_secs: f64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> f64 {
+    cached_analysis(path, Some(known_duration_secs), is_cancelled, || {
+        scan_file_outro(path, known_duration_secs, is_cancelled)
+    })
+}
+
+fn scan_file_outro(
     path: &Path,
     known_duration_secs: f64,
     is_cancelled: &dyn Fn() -> bool,

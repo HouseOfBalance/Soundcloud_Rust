@@ -16,7 +16,7 @@ use rodio::Player;
 
 use crate::api::SoundCloudClient;
 use crate::audio::cache::{
-    get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink, GrowingReader,
+    get_live, is_stream_waiting, register_live, AudioCache, DiskStreamSink,
     LiveDownload, PROBE_READ_STALL_LIMIT, STEADY_READ_STALL_LIMIT,
 };
 use crate::audio::decode::{
@@ -42,6 +42,8 @@ use crate::config::AppConfig;
 const STREAM_START_BYTES: u64 = 128 * 1024;
 const STREAM_SEEK_START_BYTES: u64 = 72 * 1024;
 const STREAM_RETRY_STEP_BYTES: u64 = 96 * 1024;
+// Roughly eight seconds at 256 kbps. Cap probe memory with the existing disk-backed reader.
+const CROSSFADE_PREFIX_BYTES: u64 = 256 * 1024;
 const SEEK_COALESCE_MS: u64 = 25;
 const DEVICE_RETRY_MIN_MS: u64 = 400;
 const DEVICE_RETRY_MAX_MS: u64 = 16_000;
@@ -93,9 +95,21 @@ struct ActiveSource {
 // [audio]
 struct CrossfadeRamp {
     outgoing: Player,
+    outgoing_live: Option<Arc<LiveDownload>>,
     outgoing_bass_duck: Arc<BassDuckControl>,
     started_at: Instant,
     duration_secs: f64,
+}
+
+impl Drop for CrossfadeRamp {
+    fn drop(&mut self) {
+        self.outgoing.stop();
+        if let Some(live) = &self.outgoing_live {
+            if live.is_running() {
+                live.abort();
+            }
+        }
+    }
 }
 
 struct AutoAdvanced {
@@ -1227,6 +1241,7 @@ impl AudioEngine {
         start_paused: bool,
         generation: u64,
     ) {
+        let startup = Instant::now();
         let seeking_mid = start_offset_secs > 0.5;
         let part_path = if seeking_mid {
             self.cache.seek_part_path(track_id, generation)
@@ -1253,22 +1268,27 @@ impl AudioEngine {
         let dl_sink = sink.clone();
         let dl_final = final_path.clone();
         let dl_part = part_path.clone();
+        let dl_live = live_ref.clone();
         let dl_task = tokio::spawn(async move {
-            let res = dl_client
-                .stream_track_from_offset(
+            let res = tokio::select! {
+                result = dl_client.stream_track_from_offset(
                     track_id,
                     prefer_hq,
                     start_offset_secs,
                     fallback_duration,
                     dl_sink.as_ref(),
-                )
-                .await;
+                ) => result,
+                _ = dl_live.cancelled() => Err("Stream cancelled".to_string()),
+            };
             match res {
                 Ok(outcome) => {
-                    live_guard.complete();
                     if outcome.is_complete_from_zero {
-                        dl_sink.finalize_to(&dl_final)?;
+                        if let Err(error) = dl_sink.finalize_to(&dl_final) {
+                            let _ = std::fs::remove_file(&dl_part);
+                            return Err(error);
+                        }
                     }
+                    live_guard.complete();
                     Ok(outcome)
                 }
                 Err(e) => {
@@ -1309,18 +1329,22 @@ impl AudioEngine {
                         || (!live.is_running() && written > 0)
                         || (total > 0 && written >= total);
                     if ready {
+                        let Some(mut reader) = sink.open_prefix(written.min(next_probe_bytes), true) else {
+                            if dl_task.is_finished() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        };
                         let origin_secs = live.start_offset_secs();
                         let live_for_decode = live.clone();
                         let engine_for_decode = self.clone();
                         let built = tokio::task::spawn_blocking(move || {
                             let mut head = [0u8; 64];
-                            let n = File::open(&live_for_decode.part_path)
-                                .and_then(|mut f| f.read(&mut head))
-                                .map_err(|e| format!("Open live stream failed: {e}"))?;
+                            let n = reader.read(&mut head).map_err(|e| format!("Read live stream failed: {e}"))?;
+                            reader.seek(SeekFrom::Start(0)).map_err(|e| format!("Rewind live stream failed: {e}"))?;
                             let opus = is_ogg_opus(&head[..n]);
                             let total = live_for_decode.total();
-                            let reader = GrowingReader::open(live_for_decode.clone())
-                                .map_err(|e| format!("GrowingReader failed: {e}"))?;
                             let mixer = lock_unpoisoned(&engine_for_decode.mixer).clone();
                             let vol = *lock_unpoisoned(&engine_for_decode.volume);
                             let speed = *lock_unpoisoned(&engine_for_decode.speed);
@@ -1399,11 +1423,13 @@ impl AudioEngine {
                                     generation,
                                     quality: active_quality,
                                 });
+                                crate::audio::cache::record_stream_startup(startup.elapsed());
                                 (self.repaint_notify)();
                                 stream_started = true;
                                 break;
                             }
                             Err(_) => {
+                                sink.release_prefix();
                                 // Retry after receiving additional bytes (covers late moov atoms).
                                 next_probe_bytes = written.saturating_add(STREAM_RETRY_STEP_BYTES);
                             }
@@ -1775,8 +1801,15 @@ impl AudioEngine {
     }
 
     fn abort_next_state(state: NextState) {
-        if let NextState::Fetching { abort, .. } = state {
-            abort.abort();
+        match state {
+            NextState::Fetching { abort, .. } => abort.abort(),
+            NextState::Primed { live, player, .. } => {
+                player.player.stop();
+                if live.is_running() {
+                    live.abort();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2184,7 +2217,9 @@ impl AudioEngine {
                 NextState::Idle
             };
             let idle = matches!(tr.next, NextState::Idle);
-            let ready = matches!(tr.next, NextState::Ready { .. });
+            let ready = matches!(tr.next, NextState::Ready { .. })
+                || ((xf_secs >= 0.05 || smart_outro_trimmed)
+                    && matches!(&tr.next, NextState::Primed { live, .. } if live.has_playable_data()));
             drop(tr);
             Self::abort_next_state(stale);
             (idle, ready)
@@ -2314,91 +2349,145 @@ impl AudioEngine {
         };
 
         let engine = self.clone();
+        if self.eq_params.dsp().crossfade_secs() >= 0.05 || self.eq_params.dsp().smart_crossfade() {
+            self.spawn_crossfade_probe(for_track, hint.clone(), live_ref.clone(), sink.clone());
+        }
         self.rt.spawn(async move {
-            let res = client
-                .stream_track_from_offset(
+            let res = tokio::select! {
+                result = client.stream_track_from_offset(
                     hint.track_id,
                     hint.prefer_hq,
                     0.0,
                     fallback_dur,
                     sink.as_ref(),
-                )
-                .await;
+                ) => result,
+                _ = live_ref.cancelled() => Err("Prefetch cancelled".to_string()),
+            };
             match res {
-                Ok(outcome) if outcome.is_complete_from_zero && !live_ref.is_aborted() => {
+                Ok(outcome) if outcome.is_complete_from_zero && sink.finalize_to(&final_path).is_ok() => {
+                    engine.cache.write_quality(hint.track_id, outcome.quality);
                     live_guard.complete();
-                    if sink.finalize_to(&final_path).is_ok() {
-                        engine.cache.write_quality(hint.track_id, outcome.quality);
-                        let cache = engine.cache.clone();
-                        let limit_mb = hint.cache_limit_mb;
-                        let scan_path = final_path.clone();
-                        let expected_gen = engine.load_gen.load(Ordering::Acquire);
-                        let smart_xf = engine.eq_params.dsp().smart_crossfade();
-                        let cancel_gen = engine.load_gen.clone();
-                        let cancel_dsp = engine.eq_params.dsp().clone();
-                        let cancel_live = live_ref.clone();
-                        let intro_skip_secs = tokio::task::spawn_blocking(move || {
-                            let skip = if smart_xf
-                                && cancel_gen.load(Ordering::Acquire) == expected_gen
-                                && !cancel_live.is_aborted()
-                            {
-                                let is_cancelled = || {
-                                    cancel_gen.load(Ordering::Acquire) != expected_gen
-                                        || cancel_live.is_aborted()
-                                        || !cancel_dsp.smart_crossfade()
-                                };
-                                analyze_file_intro_skip(&scan_path, &is_cancelled)
-                            } else {
-                                0.0
+                    engine.finish_crossfade_stream(&live_ref, &final_path, outcome.quality);
+                    let cache = engine.cache.clone();
+                    let limit_mb = hint.cache_limit_mb;
+                    let scan_path = final_path.clone();
+                    let expected_gen = engine.load_gen.load(Ordering::Acquire);
+                    let smart_xf = engine.eq_params.dsp().smart_crossfade();
+                    let cancel_gen = engine.load_gen.clone();
+                    let cancel_dsp = engine.eq_params.dsp().clone();
+                    let cancel_live = live_ref.clone();
+                    let intro_skip_secs = tokio::task::spawn_blocking(move || {
+                        let skip = if smart_xf
+                            && cancel_gen.load(Ordering::Acquire) == expected_gen
+                            && !cancel_live.is_aborted()
+                        {
+                            let is_cancelled = || {
+                                cancel_gen.load(Ordering::Acquire) != expected_gen
+                                    || cancel_live.is_aborted()
+                                    || !cancel_dsp.smart_crossfade()
                             };
-                            cache.enforce_limit(limit_mb, Some(for_track));
-                            skip
-                        })
-                        .await
-                        .unwrap_or(0.0);
-                        let mut tr = lock_unpoisoned(&engine.transition);
-                        if matches!(
-                            tr.next,
-                            NextState::Fetching {
-                                for_track: ft,
-                                next_id: nid,
-                                ..
-                            } if ft == for_track && nid == hint.track_id
-                        ) {
-                            tr.next = NextState::Ready {
-                                for_track,
-                                next: PreparedNext {
-                                    hint,
-                                    path: final_path,
-                                    quality: outcome.quality,
-                                    intro_skip_secs,
-                                },
-                            };
+                            analyze_file_intro_skip(&scan_path, &is_cancelled)
+                        } else {
+                            0.0
+                        };
+                        cache.enforce_limit(limit_mb, Some(for_track));
+                        skip
+                    })
+                    .await
+                    .unwrap_or(0.0);
+                    let mut tr = lock_unpoisoned(&engine.transition);
+                    if tr.next.is_downloading(&live_ref) {
+                        let old = std::mem::take(&mut tr.next);
+                        tr.next = NextState::Ready {
+                            for_track,
+                            next: PreparedNext {
+                                hint,
+                                path: final_path,
+                                quality: outcome.quality,
+                                intro_skip_secs,
+                            },
+                        };
+                        drop(tr);
+                        if let NextState::Primed { player, .. } = old {
+                            player.player.stop();
                         }
-                        return;
                     }
-                    let _ = std::fs::remove_file(&part_path);
+                    return;
                 }
-                _ => {
-                    drop(live_guard);
-                    let _ = std::fs::remove_file(&part_path);
-                }
+                _ => {}
             }
+            drop(live_guard);
+            drop(sink);
+            let _ = std::fs::remove_file(&part_path);
             let mut tr = lock_unpoisoned(&engine.transition);
-            if matches!(
-                tr.next,
-                NextState::Fetching {
-                    for_track: ft,
-                    next_id: nid,
-                    ..
-                } if ft == for_track && nid == hint.track_id
-            ) {
-                tr.next = NextState::Failed {
+            if tr.next.is_downloading(&live_ref) {
+                let old = std::mem::replace(&mut tr.next, NextState::Failed {
                     for_track,
                     next_id: hint.track_id,
-                };
+                });
+                drop(tr);
+                Self::abort_next_state(old);
             }
         });
+    }
+
+    fn spawn_crossfade_probe(
+        &self,
+        for_track: u64,
+        hint: NextTrackHint,
+        live: Arc<LiveDownload>,
+        sink: Arc<DiskStreamSink>,
+    ) {
+        let engine = self.clone();
+        self.rt.spawn(async move {
+            while live.is_running() && !live.is_preview() {
+                if let Some(mut reader) = sink.open_prefix(CROSSFADE_PREFIX_BYTES, false) {
+                    let mixer = lock_unpoisoned(&engine.mixer).clone();
+                    let speed = *lock_unpoisoned(&engine.speed);
+                    let eq = engine.eq_params.clone();
+                    let total = live.total();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut head = [0u8; 64];
+                        let n = reader.read(&mut head).map_err(|e| e.to_string())?;
+                        reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                        create_player_from_reader_with_format(
+                            reader, total, false, is_ogg_opus(&head[..n]), &mixer, 0.0,
+                            speed, 0.0, eq, true,
+                        )
+                    }).await;
+                    if let Ok(Ok(player)) = result {
+                        let mut tr = lock_unpoisoned(&engine.transition);
+                        if live.has_playable_data() && matches!(&tr.next,
+                            NextState::Fetching { abort, .. } if Arc::ptr_eq(abort, &live))
+                        {
+                            tr.next = NextState::Primed { for_track, hint, live, player };
+                        } else {
+                            player.player.stop();
+                            sink.release_prefix();
+                        }
+                    } else {
+                        sink.release_prefix();
+                    }
+                    return;
+                }
+                tokio::select! {
+                    _ = live.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(90)) => {}
+                }
+            }
+        });
+    }
+
+    fn finish_crossfade_stream(&self, live: &Arc<LiveDownload>, path: &std::path::Path, quality: StreamQuality) {
+        let mut active = lock_unpoisoned(&self.active);
+        let Some(active) = active.as_mut().filter(|a| a.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, live))) else {
+            return;
+        };
+        active.cached_path = Some(path.to_owned());
+        active.live = None;
+        let generation = self.load_gen.load(Ordering::Acquire);
+        let _ = self.event_tx.send(AppEvent::TrackLoadReady { generation, quality });
+        (self.repaint_notify)();
     }
 
     fn try_append_gapless_or_fade(&self, for_track: u64, remaining: f64) {
@@ -2503,14 +2592,25 @@ impl AudioEngine {
                 NextState::Ready {
                     for_track: ft,
                     next,
-                } if ft == for_track => Some(next),
+                } if ft == for_track => Some((next, None)),
+                NextState::Primed { for_track: ft, hint, live, player }
+                    if ft == for_track && live.has_playable_data() =>
+                {
+                    let quality = if live.is_running() {
+                        StreamQuality::Standard
+                    } else {
+                        self.cache.read_quality(hint.track_id)
+                    };
+                    let next = PreparedNext { hint, path: live.part_path.clone(), quality, intro_skip_secs: 0.0 };
+                    Some((next, Some((live, player))))
+                }
                 other => {
                     tr.next = other;
                     None
                 }
             }
         };
-        let Some(next) = prepared else {
+        let Some((next, primed)) = prepared else {
             return;
         };
 
@@ -2521,8 +2621,12 @@ impl AudioEngine {
         } else {
             0.0
         };
-        let built =
-            self.build_player_from_file_for_crossfade(&next.path, speed, 0.0, intro_skip);
+        let (live, built) = if let Some((live, bp)) = primed {
+            bp.player.set_speed(self.eq_params.dsp().player_speed(speed));
+            (Some(live), Ok(bp))
+        } else {
+            (None, self.build_player_from_file_for_crossfade(&next.path, speed, 0.0, intro_skip))
+        };
         let Ok(bp) = built else {
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
@@ -2539,7 +2643,7 @@ impl AudioEngine {
             bp.format,
             bp.bass_duck,
         );
-        if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
+        if live.is_none() && is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             incoming.stop();
             let _ = std::fs::remove_file(&next.path);
             let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
@@ -2552,13 +2656,15 @@ impl AudioEngine {
 
         if self.active_track_id() != Some(for_track) {
             incoming.stop();
+            if let Some(live) = live.filter(|live| live.is_running()) {
+                live.abort();
+            }
             return;
         }
 
         let next_track_id = next.hint.track_id;
-        let client = lock_unpoisoned(&self.active)
-            .as_ref()
-            .and_then(|a| a.client.clone());
+        let (client, outgoing_live) = lock_unpoisoned(&self.active).as_mut()
+            .map_or((None, None), |a| (a.client.clone(), a.live.take()));
         let dur = if next.quality.is_preview() {
             decoded_dur.unwrap_or(30.0)
         } else {
@@ -2566,8 +2672,10 @@ impl AudioEngine {
         };
         let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.suppress_ended();
-        self.abort_active_live();
 
+        if live.is_some() {
+            incoming.play();
+        }
         let now_playing = !incoming.is_paused() && !incoming.empty();
         let old_player = {
             let mut g = lock_unpoisoned(&self.player);
@@ -2592,10 +2700,13 @@ impl AudioEngine {
             if let Some(outgoing) = old_player {
                 tr.crossfade = Some(CrossfadeRamp {
                     outgoing,
+                    outgoing_live,
                     outgoing_bass_duck,
                     started_at: Instant::now(),
                     duration_secs: fade_secs.max(0.05),
                 });
+            } else if let Some(live) = outgoing_live.filter(|live| live.is_running()) {
+                live.abort();
             }
             prev
         };
@@ -2604,19 +2715,27 @@ impl AudioEngine {
             xf.outgoing.stop();
         }
 
-        *lock_unpoisoned(&self.active) = Some(ActiveSource {
+        let mut active = lock_unpoisoned(&self.active);
+        let cached_path = match &live {
+            Some(live) if !live.is_running() => self.cache.resolve_valid_cached(next_track_id),
+            Some(_) => None,
+            None => Some(next.path),
+        };
+        let live = if cached_path.is_some() { None } else { live };
+        *active = Some(ActiveSource {
             track_id: next_track_id,
-            cached_path: Some(next.path),
+            cached_path,
             duration_secs: dur,
             base_offset_secs: applied_seek,
             last_wall_pos_secs: 0.0,
             prefer_hq: next.hint.prefer_hq,
             cache_limit_mb: next.hint.cache_limit_mb,
             client,
-            live: None,
+            live,
             outro_trim_secs: 0.0,
             outro_analyzed: false,
         });
+        drop(active);
         *lock_unpoisoned(&self.position_secs) = applied_seek;
         self.store_snap_pos(applied_seek);
         self.store_snap_dur(dur);
@@ -2667,6 +2786,12 @@ impl AudioEngine {
         let Some(for_track) = self.active_track_id() else {
             return false;
         };
+        if matches!(&lock_unpoisoned(&self.transition).next,
+            NextState::Primed { for_track: ft, live, .. } if *ft == for_track && live.has_playable_data())
+        {
+            self.start_crossfade(for_track, 0.05);
+            return self.active_track_id() != Some(for_track);
+        }
         let ready = {
             let mut tr = lock_unpoisoned(&self.transition);
             match std::mem::take(&mut tr.next) {

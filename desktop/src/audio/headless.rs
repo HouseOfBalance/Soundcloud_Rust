@@ -270,6 +270,11 @@ impl SharedInner {
                 existing_queue_ids: existing.clone(),
                 recent_played_ids,
                 excluded_song_signatures,
+                excluded_recordings: SmartRadioRequest::index_excluded_recordings(
+                    self.queue.iter().chain(std::iter::once(&seed)).chain(
+                        self.recent_history.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES),
+                    ),
+                ),
                 primary_seed_is_derivative,
                 median_duration_ms,
                 last_artist_key: effective_artist_key(&seed),
@@ -305,6 +310,7 @@ impl SharedInner {
             return None;
         }
         let start = self.queue.len();
+        crate::api::smart_radio::record_radio_exposures(&picked);
         self.queue.extend(picked.iter().cloned());
         self.queue_fingerprint = tracks_fingerprint(&self.queue);
         self.radio_appended.extend(picked);
@@ -758,9 +764,7 @@ fn spawn_autoplay_radio(
             }
         };
 
-        let start = state_cl
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let start = state_cl.lock().unwrap_or_else(|e| e.into_inner())
             .finish_radio_fetch(fetch_gen, seed_id, picked);
         if let Some(idx) = start {
             play_index_locked(&state_cl, idx, &client_cl, &audio_cl, &media_cl);

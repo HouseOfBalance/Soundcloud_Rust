@@ -12,6 +12,7 @@ use crate::api::catalog::compact_artwork_url;
 
 pub const ARTWORK_LRU_CAPACITY: usize = 28;
 const THUMB_SIZE_PX: u32 = 96;
+const LOW_SPEC_THUMB_SIZE_PX: u32 = 72;
 pub const HERO_SIZE_PX: u32 = 500;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_FAILED_CACHE: usize = 96;
@@ -47,10 +48,11 @@ struct LoadedArtwork {
 }
 
 /// Asynchronous cover-art loader backed by a strict 28-entry LRU texture cache
-/// (`96×96` RGBA ≈ 1.03 MB total) plus at most 1 active `500×500` HD hero texture (≈ 0.95 MB)
+/// (`96×96` RGBA ≈ 1.03 MB total, `72×72` in Low-Spec) plus one active HD hero texture
 /// and bounded 160-entry LRU color/palette caches for the moving Liquid Glass backdrop.
 pub struct ArtworkCache {
     textures: lru::LruCache<String, TextureHandle>,
+    thumb_size: u32,
     accents: lru::LruCache<String, Color32>,
     palettes: lru::LruCache<String, ArtworkPalette>,
     hero: Option<(String, TextureHandle)>,
@@ -67,6 +69,18 @@ pub struct ArtworkCache {
 }
 
 impl ArtworkCache {
+    pub fn set_low_spec(&mut self, low_spec: bool) {
+        let size = if low_spec {
+            LOW_SPEC_THUMB_SIZE_PX
+        } else {
+            THUMB_SIZE_PX
+        };
+        if self.thumb_size != size {
+            self.thumb_size = size;
+            self.release_gpu_textures();
+        }
+    }
+
     pub fn new(
         rt: tokio::runtime::Handle,
         shared_http: reqwest::Client,
@@ -75,6 +89,7 @@ impl ArtworkCache {
         let (tx, rx) = crossbeam_channel::unbounded();
         Self {
             textures: lru::LruCache::new(NonZeroUsize::new(ARTWORK_LRU_CAPACITY).unwrap()),
+            thumb_size: THUMB_SIZE_PX,
             accents: lru::LruCache::new(NonZeroUsize::new(MAX_ACCENT_CACHE).unwrap()),
             palettes: lru::LruCache::new(NonZeroUsize::new(MAX_PALETTE_CACHE).unwrap()),
             hero: None,
@@ -163,7 +178,7 @@ impl ArtworkCache {
         }
     }
 
-    /// Returns a cached `96×96` texture handle (promoting it in the LRU) or schedules async download.
+    /// Returns a cached thumbnail (promoting it in the LRU) or schedules async download.
     pub fn get_or_request(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
         let url = compact_artwork_url(Some(raw_url))?;
         if self.textures.contains(&url) {
@@ -174,7 +189,7 @@ impl ArtworkCache {
         }
 
         self.inflight.insert(url.clone());
-        self.spawn_fetch(ctx.clone(), url, THUMB_SIZE_PX, false);
+        self.spawn_fetch(ctx.clone(), url, self.thumb_size, false);
         None
     }
 

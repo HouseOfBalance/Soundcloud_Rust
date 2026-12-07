@@ -476,12 +476,15 @@ impl StreamSink for PinSink {
         self.preview.store(true, Ordering::Release);
     }
 
-    fn on_reset(&self) {
+    fn on_reset(&self) -> Result<(), String> {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(file) = File::create(&self.path) {
-            *guard = Some(BufWriter::with_capacity(64 * 1024, file));
+        if let Some(writer) = guard.take() {
+            drop(writer.into_parts());
         }
+        let file = File::create(&self.path).map_err(|e| format!("Reset download failed: {e}"))?;
+        *guard = Some(BufWriter::with_capacity(64 * 1024, file));
         self.progress.written.store(0, Ordering::Release);
+        Ok(())
     }
 
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
@@ -773,7 +776,7 @@ mod tests {
         let sink = PinSink::create(part.clone(), progress.clone()).unwrap();
         sink.on_start(32 * 1024);
         sink.on_chunk(b"garbage").unwrap();
-        sink.on_reset();
+        sink.on_reset().unwrap();
         let blob = audio_blob();
         sink.on_chunk(&blob).unwrap();
         assert!((progress.fraction() - 0.5).abs() < 1e-6);

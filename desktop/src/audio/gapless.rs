@@ -3,8 +3,8 @@
 //! The engine (`audio/engine.rs`) owns the side effects; this module keeps the timing rules
 //! and the queue-advance rules testable:
 //! - `PREFETCH_LEAD_SECS` (+ crossfade length) before the end of the current track the next
-//!   queue entry is resolved and fully downloaded into the audio cache (or picked straight
-//!   from the cache).
+//!   queue entry is resolved and downloaded into the audio cache (or picked straight
+//!   from the cache). A positive crossfade can use a primed decoder while the download runs.
 //! - Crossfade 0 → the next track is appended onto the *same* `rodio::Player` queue
 //!   `APPEND_LEAD_SECS` before the end, which rodio plays back-to-back sample-accurately.
 //! - Crossfade N s → a second player fades in (equal-power) while the old one fades out.
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::audio::cache::LiveDownload;
+use crate::audio::decode::BuiltPlayer;
 use crate::audio::smart_crossfade::BassDuckControl;
 use crate::models::{RepeatMode, StreamQuality};
 
@@ -79,6 +80,12 @@ pub enum NextState {
         next_id: u64,
         abort: Arc<LiveDownload>,
     },
+    Primed {
+        for_track: u64,
+        hint: NextTrackHint,
+        live: Arc<LiveDownload>,
+        player: BuiltPlayer,
+    },
     Analyzing {
         for_track: u64,
         next_id: u64,
@@ -101,10 +108,17 @@ pub enum NextState {
 }
 
 impl NextState {
+    pub fn is_downloading(&self, download: &Arc<LiveDownload>) -> bool {
+        matches!(self,
+            Self::Fetching { abort: pending, .. } | Self::Primed { live: pending, .. }
+            if Arc::ptr_eq(pending, download))
+    }
+
     pub fn for_track(&self) -> Option<u64> {
         match self {
             Self::Idle => None,
             Self::Fetching { for_track, .. }
+            | Self::Primed { for_track, .. }
             | Self::Analyzing { for_track, .. }
             | Self::Ready { for_track, .. }
             | Self::Appended { for_track, .. }
@@ -118,6 +132,7 @@ impl NextState {
             Self::Fetching { next_id, .. }
             | Self::Analyzing { next_id, .. }
             | Self::Failed { next_id, .. } => Some(*next_id),
+            Self::Primed { hint, .. } => Some(hint.track_id),
             Self::Ready { next, .. } | Self::Appended { next, .. } => Some(next.hint.track_id),
         }
     }

@@ -8,6 +8,7 @@ import android.util.LruCache
 import android.widget.ImageView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -17,17 +18,27 @@ import java.net.URL
 
 object ImageLoader {
     private const val DEFAULT_ACCENT_COLOR = 0xFFFF5A1F.toInt()
+    private const val LOW_SPEC_CACHE_KB = 2 * 1024
 
     @Volatile
     var lowSpecMode: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            cache.resize(if (value) LOW_SPEC_CACHE_KB else normalCacheKb)
+        }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val artworkIo = Dispatchers.IO.limitedParallelism(2)
+    private val scope = CoroutineScope(SupervisorJob() + artworkIo)
+
+    private val normalCacheKb: Int by lazy {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        (maxKb / 20).coerceIn(3 * 1024, 12 * 1024)
+    }
 
     private val cache: LruCache<String, Bitmap> by lazy {
-        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
-        // Keep bitmap cache ultra-lean (4 MB..18 MB max) for 1–2 GB RAM phones
-        val targetKb = (maxKb / 14).coerceIn(4 * 1024, 18 * 1024)
-        object : LruCache<String, Bitmap>(targetKb) {
+        object : LruCache<String, Bitmap>(if (lowSpecMode) LOW_SPEC_CACHE_KB else normalCacheKb) {
             override fun sizeOf(key: String, value: Bitmap): Int =
                 (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
@@ -37,7 +48,7 @@ object ImageLoader {
 
     fun getCached(url: String?, targetPx: Int): Bitmap? {
         if (url.isNullOrBlank()) return null
-        val key = cacheKey(url, targetPx)
+        val key = cacheKey(url, artworkSize(targetPx), lowSpecMode)
         synchronized(cache) {
             return cache.get(key)
         }
@@ -66,7 +77,7 @@ object ImageLoader {
             onColor?.invoke(DEFAULT_ACCENT_COLOR)
             return
         }
-        val key = cacheKey(clean, targetPx)
+        val key = cacheKey(clean, artworkSize(targetPx), lowSpecMode)
         val hit = synchronized(cache) { cache.get(key) }
         if (hit != null && !hit.isRecycled) {
             imageView.setImageBitmap(hit)
@@ -105,10 +116,12 @@ object ImageLoader {
         }
     }
 
-    suspend fun fetchBitmap(url: String?, targetPx: Int = 384): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun fetchBitmap(url: String?, targetPx: Int = 384): Bitmap? = withContext(artworkIo) {
         val clean = url?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
             ?: return@withContext null
-        val key = cacheKey(clean, targetPx)
+        val lowSpec = lowSpecMode
+        val size = artworkSize(targetPx)
+        val key = cacheKey(clean, size, lowSpec)
         synchronized(cache) { cache.get(key) }?.takeIf { !it.isRecycled }?.let { bmp ->
             if (synchronized(colorCache) { colorCache.get(clean) } == null) {
                 val extracted = extractDominantColor(bmp)
@@ -145,17 +158,16 @@ object ImageLoader {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
 
-            val effectiveMax = if (lowSpecMode) (targetPx * 3) / 4 else targetPx
+            val effectiveMax = if (lowSpec) (size * 3) / 4 else size
+            val longestEdge = maxOf(bounds.outWidth, bounds.outHeight)
             var sample = 1
-            while ((bounds.outWidth / (sample * 2)) >= effectiveMax &&
-                (bounds.outHeight / (sample * 2)) >= effectiveMax
-            ) {
+            while (longestEdge / sample / 2 >= effectiveMax) {
                 sample *= 2
             }
 
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sample
-                inPreferredConfig = if (lowSpecMode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+                inPreferredConfig = if (lowSpec) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
             }
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
                 ?: return@withContext null
@@ -164,7 +176,7 @@ object ImageLoader {
                 colorCache.put(clean, extractedColor)
             }
             synchronized(cache) {
-                cache.put(key, decoded)
+                if (lowSpec == lowSpecMode) cache.put(key, decoded)
             }
             decoded
         } catch (_: Throwable) {
@@ -229,8 +241,8 @@ object ImageLoader {
     fun onTrimMemory(level: Int) {
         synchronized(cache) {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-            ) {
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
                 cache.evictAll()
             } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
                 cache.trimToSize(cache.maxSize() / 2)
@@ -238,9 +250,13 @@ object ImageLoader {
         }
     }
 
-    private fun cacheKey(url: String, targetPx: Int): String {
-        val bucket = if (targetPx > 240) "hd" else "sm"
-        val fmt = if (lowSpecMode) "565" else "8888"
-        return "$bucket:$fmt:$url"
+    private fun artworkSize(targetPx: Int): Int = when {
+        targetPx <= 160 -> 160
+        targetPx <= 240 -> 240
+        targetPx <= 384 -> 384
+        else -> 500
     }
+
+    private fun cacheKey(url: String, size: Int, lowSpec: Boolean): String =
+        "$size:$lowSpec:$url"
 }

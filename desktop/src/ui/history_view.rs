@@ -763,6 +763,15 @@ impl MotlyApp {
         let lang = self.config.language;
         let ls = lib_tr(lang);
         match action {
+            LibraryUiAction::RadioFeedback { track, more } => {
+                self.discover.taste.set_radio_feedback(&track, more, crate::library::unix_now());
+                self.discover_save_taste();
+                let message = match lang {
+                    Language::Vietnamese => "Đã cập nhật đề xuất Smart Radio",
+                    Language::English => "Smart Radio preferences updated",
+                };
+                self.show_toast(ctx, ToastKind::Info, message);
+            }
             LibraryUiAction::PlayNext(tracks) => {
                 let Some(first) = tracks.first() else {
                     return;

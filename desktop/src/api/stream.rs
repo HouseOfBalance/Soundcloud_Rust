@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesOrdered, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -14,11 +14,16 @@ use crate::api::hls_crypto::{
     ExpandedAes128Key, HlsKeyDirective,
 };
 use crate::api::oauth_stream::try_stream_oauth_endpoint;
-use crate::api::{append_client_id, SoundCloudClient, SC_API_V2};
+use crate::api::{append_client_id, read_response_bytes_capped, SoundCloudClient, SC_API_V2};
 use crate::models::StreamQuality;
 
-const HLS_PREFETCH_SEGMENTS: usize = 2;
-const SEGMENT_RETRY_DELAY_MS: u64 = 200;
+const HLS_MAX_PENDING_SEGMENTS: usize = 3;
+const HLS_PREFETCH_SECS: f64 = 12.0;
+const HLS_MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const HLS_MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+const HLS_MAX_SEGMENT_SECS: f64 = 86_400.0;
+const HLS_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+const HLS_RETRY_DELAYS_MS: [u64; 2] = [150, 450];
 const MIN_FULL_MP3_PREVIEW_THRESHOLD_BYTES: u64 = 560_000;
 const BLOCKING_TRANSFORM_THRESHOLD_BYTES: usize = 32 * 1024;
 
@@ -29,7 +34,7 @@ pub trait StreamSink: Send + Sync {
     fn on_stream_origin(&self, _start_secs: f64, _complete_from_zero: bool) {}
     fn on_resolved_duration(&self, _duration_secs: f64) {}
     fn on_preview_mode(&self, _duration_secs: f64) {}
-    fn on_reset(&self);
+    fn on_reset(&self) -> Result<(), String>;
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String>;
 }
 
@@ -355,11 +360,7 @@ pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             let num = rest.split(',').next().unwrap_or("").trim();
-            if let Ok(d) = num.parse::<f64>() {
-                if d.is_finite() && d > 0.0 {
-                    next_dur = Some(d);
-                }
-            }
+            next_dur = num.parse::<f64>().ok().filter(|d| *d > 0.0 && *d <= HLS_MAX_SEGMENT_SECS);
             continue;
         }
         if line.starts_with('#') || line.is_empty() {
@@ -474,33 +475,30 @@ async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, 
     Ok(resp)
 }
 
-async fn fetch_segment_with_retry(client: &Client, url: &str) -> Result<Vec<u8>, String> {
-    let first = match send_media_ok(client, url).await {
-        Ok(resp) => resp
-            .bytes()
-            .await
-            .map(Vec::from)
-            .map_err(|e| format!("Segment body error: {e}")),
-        Err(e) => Err(e),
-    };
-    match first {
-        Ok(b) => Ok(b),
-        Err(err) => {
-            if let Some(code_str) = err.strip_prefix("HTTP ") {
-                if let Ok(code) = code_str.split_whitespace().next().unwrap_or("").parse::<u16>() {
-                    if (400..500).contains(&code) && code != 408 && code != 429 {
-                        return Err(err);
-                    }
+async fn fetch_hls_body(client: &Client, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    for delay in HLS_RETRY_DELAYS_MS.into_iter().map(Some).chain([None]) {
+        let result = match client.get(url).timeout(HLS_FETCH_TIMEOUT).send().await {
+            Ok(resp) if resp.status().is_success() => read_response_bytes_capped(resp, max_bytes).await,
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_server_error()
+                    && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+                {
+                    return Err(format!("HLS HTTP {status}"));
                 }
+                Err(format!("HLS HTTP {status}"))
             }
-            tokio::time::sleep(Duration::from_millis(SEGMENT_RETRY_DELAY_MS)).await;
-            let resp = send_media_ok(client, url).await?;
-            resp.bytes()
-                .await
-                .map(Vec::from)
-                .map_err(|e| format!("Segment body error: {e}"))
+            Err(err) => Err(format!("HLS request failed: {}", err.without_url())),
+        };
+        match (result, delay) {
+            (Err(err), Some(ms)) if !err.starts_with("Response body exceed") => {
+                crate::audio::cache::record_stream_retry();
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            (result, _) => return result,
         }
     }
+    unreachable!("the last HLS attempt always returns")
 }
 
 async fn fetch_hls_aes_key(
@@ -540,10 +538,7 @@ async fn fetch_hls_aes_key(
     if !resp.status().is_success() {
         return Err(format!("HLS key HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("HLS key body failed: {e}"))?;
+    let bytes = read_response_bytes_capped(resp, 16).await?;
     if bytes.len() != 16 {
         return Err(format!("Invalid AES-128 key length: {}", bytes.len()));
     }
@@ -666,7 +661,7 @@ async fn stream_progressive_from_offset_inner(
 
                 if resp.status() == StatusCode::PARTIAL_CONTENT {
                     let remaining = resp.content_length().unwrap_or(0);
-                    sink.on_reset();
+                    sink.on_reset()?;
                     sink.on_stream_origin(start_offset_secs, false);
                     sink.on_start(remaining);
 
@@ -729,7 +724,7 @@ async fn stream_progressive_from_offset_inner(
         {
             return Err("Rejected 30s preview progressive stream".to_string());
         }
-        sink.on_reset();
+        sink.on_reset()?;
         sink.on_stream_origin(0.0, true);
         sink.on_start(total);
 
@@ -798,7 +793,7 @@ async fn stream_hls_from_offset_inner(
     }
 
     let mut playlist_url = m3u8_url.to_string();
-    let m3u8_bytes = fetch_segment_with_retry(&sc.media_http, &playlist_url).await?;
+    let m3u8_bytes = fetch_hls_body(&sc.media_http, &playlist_url, HLS_MAX_MANIFEST_BYTES).await?;
     let mut m3u8_text = String::from_utf8_lossy(&m3u8_bytes).into_owned();
 
     if let Some(variant_url) = resolve_master_m3u8_variant(&m3u8_text, &playlist_url) {
@@ -810,7 +805,7 @@ async fn stream_hls_from_offset_inner(
         if !allow_preview && is_preview_url(&variant_url) {
             return Err("Rejected 30s preview HLS variant".to_string());
         }
-        let variant_bytes = fetch_segment_with_retry(&sc.media_http, &variant_url).await?;
+        let variant_bytes = fetch_hls_body(&sc.media_http, &variant_url, HLS_MAX_MANIFEST_BYTES).await?;
         playlist_url = variant_url;
         m3u8_text = String::from_utf8_lossy(&variant_bytes).into_owned();
     }
@@ -847,19 +842,12 @@ async fn stream_hls_from_offset_inner(
         _ => {}
     }
     for seg in &playlist.segments[start_idx..] {
-        match &seg.key {
-            HlsKeyDirective::UnsupportedDrm(m) => {
-                return Err(format!("Unsupported HLS DRM method: {m}"));
-            }
-            HlsKeyDirective::Aes128 { uri, .. } if !key_cache.contains_key(uri) => {
-                let key = fetch_hls_aes_key(sc, uri).await?;
-                key_cache.insert(uri.clone(), key);
-            }
-            _ => {}
+        if let HlsKeyDirective::UnsupportedDrm(m) = &seg.key {
+            return Err(format!("Unsupported HLS DRM method: {m}"));
         }
     }
 
-    sink.on_reset();
+    sink.on_reset()?;
     if total_dur > 1.0 {
         sink.on_resolved_duration(total_dur);
     }
@@ -869,7 +857,7 @@ async fn stream_hls_from_offset_inner(
     let has_init_map = playlist.init_url.is_some();
     let mut emitted_audio_header = false;
     if let Some(ref init) = playlist.init_url {
-        let mut init_data = fetch_segment_with_retry(&sc.media_http, init).await?;
+        let mut init_data = fetch_hls_body(&sc.media_http, init, HLS_MAX_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.init_key {
             let round_keys = *key_cache
                 .get(uri)
@@ -889,7 +877,7 @@ async fn stream_hls_from_offset_inner(
         sink.on_chunk(&init_data)?;
     } else if !is_complete {
         // Check whether segment 0 contains Ogg Opus headers needed when jumping mid-stream.
-        let mut seg0 = fetch_segment_with_retry(&sc.media_http, &playlist.segments[0].url).await?;
+        let mut seg0 = fetch_hls_body(&sc.media_http, &playlist.segments[0].url, HLS_MAX_SEGMENT_BYTES).await?;
         if let HlsKeyDirective::Aes128 { uri, iv } = &playlist.segments[0].key {
             let round_keys = if let Some(k) = key_cache.get(uri) {
                 *k
@@ -911,99 +899,77 @@ async fn stream_hls_from_offset_inner(
         }
     }
 
-    type SegmentFetchTask = (usize, tokio::task::JoinHandle<Result<Vec<u8>, String>>);
-    let mut inflight: Vec<SegmentFetchTask> = Vec::new();
+    // Keep fetches scoped to this stream. Dropping a seek/skip drops outstanding
+    // requests, including completed segments waiting behind an earlier one.
+    let mut inflight = FuturesOrdered::new();
     let mut next_idx = start_idx;
     let total_segs = playlist.segments.len();
-
-    let fill_window = |inflight: &mut Vec<SegmentFetchTask>, next_idx: &mut usize| {
-        while *next_idx < total_segs && inflight.len() < HLS_PREFETCH_SEGMENTS {
-            let u = playlist.segments[*next_idx].url.clone();
-            if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(&u) {
+    let mut pending_secs = 0.0;
+    let mut emitted_media = false;
+    loop {
+        while next_idx < total_segs && inflight.len() < HLS_MAX_PENDING_SEGMENTS {
+            let idx = next_idx;
+            let seg = &playlist.segments[idx];
+            // Missing or invalid EXTINF consumes the whole time budget.
+            let cost = if seg.duration_secs.is_finite() && seg.duration_secs > 0.0 {
+                seg.duration_secs.min(HLS_PREFETCH_SECS)
+            } else {
+                HLS_PREFETCH_SECS
+            };
+            if !inflight.is_empty() && pending_secs + cost > HLS_PREFETCH_SECS {
+                break;
+            }
+            next_idx += 1;
+            if crate::api::adblock::is_enabled() && crate::api::adblock::is_blocked_ad_url(&seg.url) {
                 crate::api::adblock::record_blocked_ads(1);
-                *next_idx += 1;
                 continue;
             }
-            let c = sc.media_http.clone();
-            let idx = *next_idx;
-            inflight.push((
-                idx,
-                tokio::spawn(async move { fetch_segment_with_retry(&c, &u).await }),
-            ));
-            *next_idx += 1;
+            let client = &sc.media_http;
+            pending_secs += cost;
+            inflight.push_back(async move {
+                (idx, cost, fetch_hls_body(client, &seg.url, HLS_MAX_SEGMENT_BYTES).await)
+            });
         }
-    };
-
-    fill_window(&mut inflight, &mut next_idx);
-
-    while !inflight.is_empty() {
-        let (orig_idx, handle) = inflight.remove(0);
-        match handle.await {
-            Ok(Ok(segment)) => {
-                let aes_params = match &playlist.segments[orig_idx].key {
-                    HlsKeyDirective::Aes128 { uri, iv } => {
-                        let round_keys = match key_cache.get(uri) {
-                            Some(&k) => k,
-                            None => {
-                                for (_, pending) in inflight {
-                                    pending.abort();
-                                }
-                                return Err("Missing cached AES-128 key".to_string());
-                            }
-                        };
-                        let computed_iv = segment_iv(*iv, playlist.media_sequence, orig_idx);
-                        Some((round_keys, computed_iv))
-                    }
-                    _ => None,
-                };
-                let mut segment = match decrypt_and_unwrap_segment(segment, aes_params, true).await {
-                    Ok(seg) => seg,
-                    Err(e) => {
-                        for (_, pending) in inflight {
-                            pending.abort();
-                        }
-                        return Err(e);
-                    }
-                };
-                if has_init_map {
-                    sanitize_fmp4_media_segment_in_place(&mut segment);
+        let Some((orig_idx, cost, segment)) = inflight.next().await else {
+            break;
+        };
+        pending_secs = (pending_secs - cost).max(0.0);
+        let segment = segment.map_err(|e| format!("HLS segment {orig_idx} failed: {e}"))?;
+        let aes_params = match &playlist.segments[orig_idx].key {
+            HlsKeyDirective::Aes128 { uri, iv } => {
+                let round_keys = if let Some(&key) = key_cache.get(uri) {
+                    key
                 } else {
-                    sanitize_hls_mp3_segment_in_place(
-                        &mut segment,
-                        orig_idx > start_idx,
-                        total_segs > 1,
-                    );
-                }
-                if !emitted_audio_header {
-                    if !is_streamable_audio_prefix(&segment) {
-                        for (_, pending) in inflight {
-                            pending.abort();
-                        }
-                        return Err("HLS segment is not decodable audio".to_string());
+                    let key = fetch_hls_aes_key(sc, uri).await?;
+                    if key_cache.len() >= 8 {
+                        key_cache.clear();
                     }
-                    emitted_audio_header = true;
-                }
-                if let Err(e) = sink.on_chunk(&segment) {
-                    for (_, pending) in inflight {
-                        pending.abort();
-                    }
-                    return Err(e);
-                }
+                    key_cache.insert(uri.clone(), key);
+                    key
+                };
+                Some((round_keys, segment_iv(*iv, playlist.media_sequence, orig_idx)))
             }
-            Ok(Err(e)) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS segment failed: {e}"));
-            }
-            Err(e) => {
-                for (_, pending) in inflight {
-                    pending.abort();
-                }
-                return Err(format!("HLS task panicked: {e}"));
-            }
+            _ => None,
+        };
+        let mut segment = decrypt_and_unwrap_segment(segment, aes_params, true).await?;
+        if has_init_map {
+            sanitize_fmp4_media_segment_in_place(&mut segment);
+        } else {
+            sanitize_hls_mp3_segment_in_place(&mut segment, emitted_media, total_segs > 1);
         }
-        fill_window(&mut inflight, &mut next_idx);
+        if !segment.is_empty() {
+            if !emitted_audio_header {
+                if !is_streamable_audio_prefix(&segment) {
+                    return Err("HLS segment is not decodable audio".to_string());
+                }
+                emitted_audio_header = true;
+            }
+            sink.on_chunk(&segment)?;
+            emitted_media = true;
+        }
+    }
+    if !emitted_media {
+        return Err("HLS stream contained no playable segments".to_string());
     }
 
     let resolved_dur = (total_dur > 1.0).then_some(total_dur);
@@ -1634,6 +1600,18 @@ seg2.m4s
             Some("https://cf-hls-media.sndcdn.com/init.mp4")
         );
         assert_eq!(urls[1], "https://cf-hls-media.sndcdn.com/seg1.m4s");
+    }
+
+    #[test]
+    fn hls_invalid_extinf_cannot_poison_timeline_or_inherit_previous_duration() {
+        for invalid in ["NaN", "inf", "1e300", "0", "-1", "", "💿", "2.5.1"] {
+            let input = format!("#EXTM3U\n#EXTINF:2.5,\na.ts\n#EXTINF:3,\n#EXTINF:{invalid},\nb.ts\n#EXTINF:1,\nc.ts\n");
+            let playlist = parse_m3u8_timed(&input, "https://audio.example/stream.m3u8");
+            assert_eq!(find_hls_segment_index(&playlist.segments, 2.5), (1, 2.5));
+            assert_eq!(playlist.segments[1].duration_secs, 10.0);
+            assert_eq!(find_hls_segment_index(&playlist.segments, 12.5), (2, 12.5));
+            assert_eq!(playlist.total_duration_secs(), 13.5);
+        }
     }
 
     #[test]

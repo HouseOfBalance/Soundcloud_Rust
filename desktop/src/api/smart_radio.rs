@@ -23,6 +23,7 @@
 //!      (`play_count == 0`), interleaved so the same artist never plays back-to-back.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -65,6 +66,43 @@ pub const DEFAULT_SMART_BATCH_SIZE: usize = 18;
 pub const COVER_DERIVATIVE_PENALTY: f32 = -4.5;
 /// Number of recent session/history tracks whose canonical song signatures are excluded.
 pub const MAX_EXCLUDED_HISTORY_SIGNATURES: usize = 25;
+
+const RADIO_EXPOSURE_WINDOW: u64 = 30 * 60;
+type RadioExposures = LruCache<u64, (u64, u8)>;
+
+fn radio_exposures() -> &'static Mutex<RadioExposures> {
+    static RECENT: OnceLock<Mutex<RadioExposures>> = OnceLock::new();
+    RECENT.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())))
+}
+
+pub fn record_radio_exposures(tracks: &[Track]) {
+    let now = crate::library::unix_now();
+    let mut recent = radio_exposures().lock().unwrap_or_else(|e| e.into_inner());
+    for track in tracks {
+        let count = recent.peek(&track.id)
+            .filter(|(at, _)| now.saturating_sub(*at) < RADIO_EXPOSURE_WINDOW)
+            .map_or(1, |(_, count)| count.saturating_add(1));
+        recent.put(track.id, (now, count));
+    }
+}
+
+fn exploration_jitter(seed: u64, track_id: u64) -> f32 {
+    static RANDOM: OnceLock<RandomState> = OnceLock::new();
+    let hash = RANDOM.get_or_init(RandomState::new).hash_one((seed, track_id));
+    (hash >> 48) as f32 / u16::MAX as f32 * 1.25
+}
+
+fn same_recording(a: &Track, b: &Track) -> bool {
+    if is_cover_or_derivative(&a.title) || is_cover_or_derivative(&b.title) {
+        return true;
+    }
+    let same_artist = effective_artist_key(a).zip(effective_artist_key(b))
+        .is_some_and(|(a, b)| a == b)
+        || (!a.artist.trim().is_empty() && normalize_nfc_lower_vn(&a.artist) == normalize_nfc_lower_vn(&b.artist));
+    let close_duration = a.duration_ms == 0 || b.duration_ms == 0
+        || a.duration_ms.abs_diff(b.duration_ms) <= (a.duration_ms.min(b.duration_ms) / 12).max(8_000);
+    same_artist && close_duration
+}
 
 /// Crisp HTTP timeout for YouTube Music InnerTube Automix requests so offline mode never stalls.
 pub const YTM_AUTOMIX_TIMEOUT_SECS: u64 = 5;
@@ -1020,6 +1058,8 @@ pub struct TrackTaste {
     pub last_played_unix: u64,
     #[serde(rename = "x", skip_serializing_if = "is_zero_u64")]
     pub last_skipped_unix: u64,
+    #[serde(rename = "r", skip_serializing_if = "Option::is_none")]
+    pub radio_feedback: Option<bool>,
 }
 
 impl TrackTaste {
@@ -1188,6 +1228,33 @@ pub struct TasteProfile {
 }
 
 impl TasteProfile {
+    pub fn set_radio_feedback(&mut self, track: &Track, more: bool, now: u64) {
+        if track.id == 0 {
+            return;
+        }
+        let artist_key = effective_artist_key(track);
+        let entry = self.tracks.entry(track.id).or_insert_with(|| TrackTaste {
+            track_id: track.id,
+            artist_key,
+            ..TrackTaste::default()
+        });
+        let previous = entry.radio_feedback.replace(more);
+        if previous != Some(more) {
+            let delta = if more { 1.8 } else if previous == Some(true) { -1.8 } else { 0.0 };
+            if let Some(key) = artist_key.filter(|_| delta != 0.0) {
+                self.artists.entry(key).or_insert_with(|| ArtistTaste {
+                    artist_key: key,
+                    ..ArtistTaste::default()
+                }).apply_delta(delta, now);
+            }
+        }
+        self.prune(now);
+    }
+
+    fn radio_feedback(&self, id: u64) -> Option<bool> {
+        self.tracks.get(&id).and_then(|track| track.radio_feedback)
+    }
+
     /// Loads `taste.json` next to `config.json`, tolerating missing, partial, or corrupt files.
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = std::fs::read(path) else {
@@ -1245,8 +1312,8 @@ impl TasteProfile {
         if self.tracks.len() > MAX_TRACK_STATS {
             let mut list: Vec<TrackTaste> = std::mem::take(&mut self.tracks).into_values().collect();
             list.sort_by(|a, b| {
-                b.salience(now_unix)
-                    .total_cmp(&a.salience(now_unix))
+                b.radio_feedback.is_some().cmp(&a.radio_feedback.is_some())
+                    .then_with(|| b.salience(now_unix).total_cmp(&a.salience(now_unix)))
                     .then_with(|| b.updated_at().cmp(&a.updated_at()))
                     .then_with(|| a.track_id.cmp(&b.track_id))
             });
@@ -1278,8 +1345,8 @@ impl TasteProfile {
 
         let mut tracks: Vec<TrackTaste> = self.tracks.values().cloned().collect();
         tracks.sort_by(|a, b| {
-            b.salience(now_unix)
-                .total_cmp(&a.salience(now_unix))
+            b.radio_feedback.is_some().cmp(&a.radio_feedback.is_some())
+                .then_with(|| b.salience(now_unix).total_cmp(&a.salience(now_unix)))
                 .then_with(|| a.track_id.cmp(&b.track_id))
         });
         tracks.truncate(MAX_TRACK_STATS);
@@ -1353,6 +1420,7 @@ impl TasteProfile {
         self.artists.clear();
         self.tracks.clear();
         self.tokens.clear();
+        radio_exposures().lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Records an implicit listening signal when a track finishes, auto-advances, or is skipped.
@@ -1987,6 +2055,7 @@ pub struct SmartRadioRequest {
     pub existing_queue_ids: HashSet<u64>,
     pub recent_played_ids: HashSet<u64>,
     pub excluded_song_signatures: HashSet<String>,
+    pub excluded_recordings: HashMap<String, Vec<Track>>,
     pub primary_seed_is_derivative: bool,
     pub median_duration_ms: Option<u64>,
     pub last_artist_key: Option<u64>,
@@ -1995,6 +2064,17 @@ pub struct SmartRadioRequest {
 }
 
 impl SmartRadioRequest {
+    pub fn index_excluded_recordings<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> HashMap<String, Vec<Track>> {
+        let mut recordings: HashMap<String, Vec<Track>> = HashMap::new();
+        for track in tracks {
+            let sig = canonical_song_signature(&track.title, &track.artist);
+            if !sig.is_empty() {
+                recordings.entry(sig).or_default().push(track.clone());
+            }
+        }
+        recordings
+    }
+
     pub fn from_app_state(
         primary: Option<&Track>,
         queue: &[Track],
@@ -2029,6 +2109,9 @@ impl SmartRadioRequest {
             queue.iter(),
             hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES),
         );
+        let excluded_recordings = Self::index_excluded_recordings(
+            queue.iter().chain(primary).chain(hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES)),
+        );
         let primary_seed_is_derivative = primary
             .map(|t| is_cover_or_derivative(&t.title))
             .or_else(|| {
@@ -2047,6 +2130,7 @@ impl SmartRadioRequest {
             existing_queue_ids,
             recent_played_ids,
             excluded_song_signatures,
+            excluded_recordings,
             primary_seed_is_derivative,
             median_duration_ms,
             last_artist_key,
@@ -2117,11 +2201,17 @@ pub fn rank_smart_radio_candidates(
         };
         let weight = seed.weight.max(0.1);
         for (rank_idx, t) in tracks.iter().enumerate() {
-            if t.id == 0 || req.existing_queue_ids.contains(&t.id) || seed_ids.contains(&t.id) {
+            if t.id == 0 || req.existing_queue_ids.contains(&t.id) || seed_ids.contains(&t.id)
+                || req.taste.radio_feedback(t.id) == Some(false)
+            {
                 continue;
             }
             let cand_sig = canonical_song_signature(&t.title, &t.artist);
-            if !cand_sig.is_empty() && seen_song_signatures.contains(&cand_sig) {
+            if seen_song_signatures.contains(&cand_sig)
+                && req.excluded_recordings.get(&cand_sig).is_none_or(|tracks| {
+                    tracks.iter().any(|track| same_recording(track, t))
+                })
+            {
                 continue;
             }
             let pos_score = weight / (1.0 + (rank_idx as f32) * 0.08) + anchor_bonus;
@@ -2140,11 +2230,11 @@ pub fn rank_smart_radio_candidates(
             if entry.track.is_go_plus && !t.is_go_plus {
                 entry.track = t.clone();
             }
-            entry.seed_rank_sum += pos_score;
             if is_automix {
                 entry.from_automix = true;
             }
             if (entry.seed_mask & bit) == 0 {
+                entry.seed_rank_sum += pos_score;
                 entry.seed_mask |= bit;
                 entry.seed_hits += 1;
             }
@@ -2200,6 +2290,10 @@ pub fn rank_smart_radio_candidates(
     };
 
     // 3. Score candidates across the 3 Spotify-style pillars + anti-cover derivative penalty.
+    let exposures: HashMap<_, _> = radio_exposures().lock().unwrap_or_else(|e| e.into_inner())
+        .iter().filter(|(_, (at, _))| req.now_unix.saturating_sub(*at) < RADIO_EXPOSURE_WINDOW)
+        .map(|(&id, &(at, count))| (id, (at, count))).collect();
+    let anchor = req.seeds.first().map_or(0, |seed| seed.track_id);
     let mut scored: Vec<ScoredCandidate> = filtered
         .into_iter()
         .map(|acc| {
@@ -2231,7 +2325,8 @@ pub fn rank_smart_radio_candidates(
                 (trk_aff * 0.45).min(2.0)
             } else {
                 (trk_aff * 1.25).max(-6.0)
-            } + if acc.track.liked { 0.85 } else { 0.0 };
+            } + if acc.track.liked { 0.85 } else { 0.0 }
+                + if req.taste.radio_feedback(acc.track.id) == Some(true) { 2.4 } else { 0.0 };
 
             let token_delta = req.taste.title_token_bonus(&acc.track.title, req.now_unix);
             let duration_delta = req
@@ -2245,6 +2340,11 @@ pub fn rank_smart_radio_candidates(
                 0.0
             };
 
+            let exposure_penalty = exposures.get(&acc.track.id).map_or(0.0, |(at, count)| {
+                let fraction = req.now_unix.saturating_sub(*at) as f32 / RADIO_EXPOSURE_WINDOW as f32;
+                0.65 * f32::from((*count).min(4)) * (1.0 - fraction)
+            });
+            let title_penalty = if seen_song_signatures.contains(&acc.song_sig) { 0.9 } else { 0.0 };
             let total_score = acc.seed_rank_sum
                 + co_occurrence_bonus
                 + artist_delta
@@ -2252,7 +2352,7 @@ pub fn rank_smart_radio_candidates(
                 + token_delta
                 + duration_delta
                 + preview_penalty
-                + cover_penalty;
+                + cover_penalty - exposure_penalty - title_penalty;
 
             let play_count = req.taste.artist_play_count_for_track(&acc.track);
             let is_discovery_artist = play_count == 0
@@ -2263,7 +2363,8 @@ pub fn rank_smart_radio_candidates(
                 + acc.seed_rank_sum
                 + duration_delta
                 + token_delta * 0.5
-                + cover_penalty;
+                + cover_penalty - exposure_penalty - title_penalty
+                + exploration_jitter(anchor, acc.track.id);
 
             ScoredCandidate {
                 track: acc.track,
@@ -2287,9 +2388,13 @@ pub fn rank_smart_radio_candidates(
         return Vec::new();
     }
 
-    // 4. 80% Exploitation / 20% Exploration split with per-artist diversity & strict song uniqueness.
+    // Narrow discovery briefly when the listener has just rejected several songs.
+    let rapid_skips = req.taste.tracks.values().filter(|track| {
+        track.last_skipped_unix > 0 && req.now_unix.saturating_sub(track.last_skipped_unix) <= 180
+    }).take(3).count();
+    let exploration_share = if rapid_skips >= 3 { 0.10 } else { 0.20 };
     let explore_quota = if batch_cap >= 5 {
-        ((batch_cap as f32) * 0.20).round().max(1.0) as usize
+        ((batch_cap as f32) * exploration_share).round().max(1.0) as usize
     } else {
         0
     };
@@ -2301,12 +2406,13 @@ pub fn rank_smart_radio_candidates(
     let mut artist_counts: HashMap<u64, usize> = HashMap::new();
     let mut exploit_picks: Vec<ScoredCandidate> = Vec::with_capacity(exploit_quota);
     let mut explore_picks: Vec<ScoredCandidate> = Vec::with_capacity(explore_quota);
+    let mut picked_recordings: HashMap<String, Vec<Track>> = HashMap::new();
 
     for cand in &scored {
         if exploit_picks.len() >= exploit_quota {
             break;
         }
-        if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+        if picked_recordings.get(&cand.song_sig).is_some_and(|v| v.iter().any(|t| same_recording(t, &cand.track))) {
             continue;
         }
         if let Some(ak) = cand.artist_key {
@@ -2316,7 +2422,7 @@ pub fn rank_smart_radio_candidates(
             *artist_counts.entry(ak).or_insert(0) += 1;
         }
         if !cand.song_sig.is_empty() {
-            seen_song_signatures.insert(cand.song_sig.clone());
+            picked_recordings.entry(cand.song_sig.clone()).or_default().push(cand.track.clone());
         }
         chosen_ids.insert(cand.track.id);
         exploit_picks.push(cand.clone());
@@ -2337,7 +2443,7 @@ pub fn rank_smart_radio_candidates(
             if explore_picks.len() >= explore_quota {
                 break;
             }
-            if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+            if picked_recordings.get(&cand.song_sig).is_some_and(|v| v.iter().any(|t| same_recording(t, &cand.track))) {
                 continue;
             }
             if let Some(ak) = cand.artist_key {
@@ -2347,7 +2453,7 @@ pub fn rank_smart_radio_candidates(
                 *artist_counts.entry(ak).or_insert(0) += 1;
             }
             if !cand.song_sig.is_empty() {
-                seen_song_signatures.insert(cand.song_sig.clone());
+                picked_recordings.entry(cand.song_sig.clone()).or_default().push(cand.track.clone());
             }
             chosen_ids.insert(cand.track.id);
             explore_picks.push(cand.clone());
@@ -2366,7 +2472,7 @@ pub fn rank_smart_radio_candidates(
             if chosen_ids.contains(&cand.track.id) {
                 continue;
             }
-            if !cand.song_sig.is_empty() && seen_song_signatures.contains(&cand.song_sig) {
+            if picked_recordings.get(&cand.song_sig).is_some_and(|v| v.iter().any(|t| same_recording(t, &cand.track))) {
                 continue;
             }
             if !relax_artist_cap {
@@ -2378,7 +2484,7 @@ pub fn rank_smart_radio_candidates(
                 }
             }
             if !cand.song_sig.is_empty() {
-                seen_song_signatures.insert(cand.song_sig.clone());
+                picked_recordings.entry(cand.song_sig.clone()).or_default().push(cand.track.clone());
             }
             chosen_ids.insert(cand.track.id);
             exploit_picks.push(cand.clone());
@@ -2519,7 +2625,7 @@ pub fn filter_fresh_preserving_spacing(
     prev_artist: Option<u64>,
 ) -> Vec<Track> {
     let mut seen_ids = HashSet::new();
-    let mut seen_sigs = HashSet::new();
+    let mut seen_sigs: HashMap<String, Vec<Track>> = HashMap::new();
     let mut pairs: Vec<(Track, Option<u64>)> = ranked
         .into_iter()
         .filter(|t| {
@@ -2527,7 +2633,15 @@ pub fn filter_fresh_preserving_spacing(
                 return false;
             }
             let sig = canonical_song_signature(&t.title, &t.artist);
-            sig.is_empty() || seen_sigs.insert(sig)
+            if sig.is_empty() {
+                return true;
+            }
+            let recordings = seen_sigs.entry(sig).or_default();
+            if recordings.iter().any(|other| same_recording(other, t)) {
+                return false;
+            }
+            recordings.push(t.clone());
+            true
         })
         .map(|t| {
             let ak = effective_artist_key(&t);
@@ -3321,9 +3435,12 @@ impl SoundCloudClient {
         }
         let seeds: Vec<RadioSeed> = req.seeds.iter().take(MAX_RADIO_SEEDS).cloned().collect();
         let sc_futs = seeds.iter().map(|s| async move {
-            let res = self
-                .fetch_related_tracks(s.track_id, PER_SEED_FETCH_LIMIT)
-                .await;
+            let res = tokio::time::timeout(
+                YTM_AUTOMIX_OUTER_TIMEOUT,
+                self.fetch_related_tracks(s.track_id, PER_SEED_FETCH_LIMIT),
+            )
+            .await
+            .unwrap_or_else(|_| Err("SoundCloud related tracks timed out".to_string()));
             (s.clone(), res)
         });
 
@@ -3386,6 +3503,26 @@ mod tests {
             is_go_plus: go_plus,
             liked: false,
         }
+    }
+
+    #[test]
+    fn same_title_by_two_artists_survives_radio_dedup_but_feedback_excludes_a_track() {
+        let seed = mk_track(801, 20, 200_000, false, "Home");
+        let other = mk_track(802, 21, 240_000, false, "Home");
+        let cover = mk_track(803, 22, 210_000, false, "Home (Acoustic Cover)");
+        let mut taste = TasteProfile::default();
+        let now = 1_700_000_000;
+        let rank = |taste: &TasteProfile| {
+            let req = SmartRadioRequest::from_app_state(
+                Some(&seed), std::slice::from_ref(&seed), &History::default(), &[], &[], taste, now,
+            );
+            rank_smart_radio_candidates(&[(req.seeds[0].clone(), vec![other.clone(), cover.clone()])], &req)
+                .into_iter().map(|track| track.id).collect::<Vec<_>>()
+        };
+        assert_eq!(rank(&taste), [802]);
+        taste.set_radio_feedback(&other, false, now);
+        let restored = TasteProfile::from_json_bytes(&taste.to_json_bytes(now).unwrap());
+        assert!(rank(&restored).is_empty());
     }
 
     #[test]
@@ -3570,6 +3707,7 @@ mod tests {
             existing_queue_ids: [504u64].into_iter().collect(),
             recent_played_ids: HashSet::new(),
             excluded_song_signatures: HashSet::new(),
+            excluded_recordings: HashMap::new(),
             primary_seed_is_derivative: false,
             median_duration_ms: Some(192_000), // ~3m12s session
             last_artist_key: Some(10),
@@ -3655,6 +3793,7 @@ mod tests {
             existing_queue_ids: HashSet::new(),
             recent_played_ids: HashSet::new(),
             excluded_song_signatures: HashSet::new(),
+            excluded_recordings: HashMap::new(),
             primary_seed_is_derivative: false,
             median_duration_ms: Some(192_000),
             last_artist_key: Some(10),

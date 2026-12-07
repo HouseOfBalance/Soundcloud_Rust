@@ -31,15 +31,15 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use futures_util::{future::{AbortHandle, Abortable}, FutureExt};
+use jni::objects::{JClass, JObject, JString, JValue};
+use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 
 use crate::api::discover::{ChartKind, Resolved, CHART_GENRES};
 use crate::api::external_import::{
@@ -88,11 +88,14 @@ struct InnerState {
     audio_cache: AudioCache,
 }
 
+type PrepareSlot = tokio::sync::Mutex<Option<Value>>;
+
 pub struct CoreState {
     runtime: tokio::runtime::Runtime,
     client: SoundCloudClient,
     inner: Mutex<InnerState>,
-    inflight_prepares: tokio::sync::Mutex<HashMap<u64, Arc<Notify>>>,
+    inflight_prepares: Mutex<HashMap<u64, Weak<PrepareSlot>>>,
+    requests: Mutex<HashMap<jlong, AbortHandle>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,7 +264,8 @@ pub fn init_core(files_dir: PathBuf, cache_dir: PathBuf) -> Result<Value, String
         runtime,
         client,
         inner: Mutex::new(fresh),
-        inflight_prepares: tokio::sync::Mutex::new(HashMap::new()),
+        inflight_prepares: Mutex::new(HashMap::new()),
+        requests: Mutex::new(HashMap::new()),
     };
 
     let _ = CORE_STATE.set(state);
@@ -317,27 +321,11 @@ fn merge_json_objects(target: &mut Value, patch: Value) {
     }
 }
 
-struct InflightCleanup {
-    state: &'static CoreState,
-    track_id: u64,
-}
+struct TempAudioFile(PathBuf);
 
-impl Drop for InflightCleanup {
+impl Drop for TempAudioFile {
     fn drop(&mut self) {
-        let state = self.state;
-        let tid = self.track_id;
-        if let Ok(mut map) = state.inflight_prepares.try_lock() {
-            if let Some(n) = map.remove(&tid) {
-                n.notify_waiters();
-            }
-        } else {
-            state.runtime.spawn(async move {
-                let mut map = state.inflight_prepares.lock().await;
-                if let Some(n) = map.remove(&tid) {
-                    n.notify_waiters();
-                }
-            });
-        }
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -350,6 +338,25 @@ async fn prepare_track_cached_or_stream(
     if track_id == 0 {
         return Err("Invalid track_id (0)".to_string());
     }
+
+    // A cancelled leader releases the slot so one waiter can retry. Successful
+    // results are shared even for previews that do not enter the regular cache.
+    let slot = {
+        let mut prepares = state.inflight_prepares.lock().unwrap_or_else(|e| e.into_inner());
+        prepares.retain(|_, slot| slot.strong_count() > 0);
+        if let Some(slot) = prepares.get(&track_id).and_then(Weak::upgrade) {
+            slot
+        } else {
+            let slot = Arc::new(PrepareSlot::default());
+            prepares.insert(track_id, Arc::downgrade(&slot));
+            slot
+        }
+    };
+    let mut prepared = slot.lock().await;
+    if let Some(value) = &*prepared {
+        return Ok(value.clone());
+    }
+    let started = std::time::Instant::now();
 
     let (cache, prefer_hq, limit_mb) = {
         let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -371,36 +378,10 @@ async fn prepare_track_cached_or_stream(
         }));
     }
 
-    // Coalesce concurrent prepare_track requests for the same track_id.
-    let waiter = {
-        let mut inflight = state.inflight_prepares.lock().await;
-        if let Some(existing) = inflight.get(&track_id).cloned() {
-            Some(existing)
-        } else {
-            let notify = Arc::new(Notify::new());
-            inflight.insert(track_id, notify);
-            None
-        }
-    };
-
-    if let Some(notify) = waiter {
-        notify.notified().await;
-        if let Some(valid_path) = cache.resolve_valid_cached(track_id) {
-            let q = cache.read_quality(track_id);
-            return Ok(json!({
-                "local_path": valid_path.to_string_lossy(),
-                "quality": q.badge(),
-                "is_preview": q.is_preview(),
-                "cached": true,
-            }));
-        }
-    }
-
-    let _cleanup = InflightCleanup { state, track_id };
-
     // 2. Stream, strip HLS ad pods, decrypt AES-128-CBC, and unwrap MPEG-TS directly to disk.
     let seq = PREPARE_GENERATION.fetch_add(1, Ordering::Relaxed);
     let part_path = cache.part_path(track_id, seq);
+    let _temp = TempAudioFile(part_path.clone());
     let guard = register_live(track_id, part_path.clone());
     let sink = DiskStreamSink::create(part_path.clone(), guard.live.clone())?;
     let duration_secs = if duration_ms > 0 {
@@ -409,21 +390,10 @@ async fn prepare_track_cached_or_stream(
         0.0
     };
 
-    let outcome = match state
+    let outcome = state
         .client
         .stream_track_from_offset(track_id, prefer_hq, 0.0, duration_secs, &sink)
-        .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = fs::remove_file(&part_path);
-            let mut map = state.inflight_prepares.lock().await;
-            if let Some(n) = map.remove(&track_id) {
-                n.notify_waiters();
-            }
-            return Err(e);
-        }
-    };
+        .await?;
 
     sync_client_id_if_updated(state, state.client.current_client_id().await);
 
@@ -438,14 +408,7 @@ async fn prepare_track_cached_or_stream(
         let _ = fs::remove_file(&target_path);
     }
 
-    if let Err(e) = sink.finalize_to(&target_path) {
-        let _ = fs::remove_file(&part_path);
-        let mut map = state.inflight_prepares.lock().await;
-        if let Some(n) = map.remove(&track_id) {
-            n.notify_waiters();
-        }
-        return Err(e);
-    }
+    sink.finalize_to(&target_path)?;
 
     guard.complete();
 
@@ -454,26 +417,22 @@ async fn prepare_track_cached_or_stream(
         cache.enforce_limit(limit_mb, Some(track_id));
     }
 
-    {
-        let mut map = state.inflight_prepares.lock().await;
-        if let Some(n) = map.remove(&track_id) {
-            n.notify_waiters();
-        }
-    }
-
     let resolved_ms = outcome
         .resolved_duration_secs
         .filter(|&d| d.is_finite() && d > 0.0)
         .map(|d| (d * 1000.0).round() as u64);
 
-    Ok(json!({
+    let value = json!({
         "local_path": target_path.to_string_lossy(),
         "quality": outcome.quality.badge(),
         "is_preview": is_preview,
         "resolved_duration_ms": resolved_ms,
         "cached": false,
         "adblock_blocked": crate::api::adblock::blocked_ads_count(),
-    }))
+    });
+    *prepared = Some(value.clone());
+    crate::audio::cache::record_stream_startup(started.elapsed());
+    Ok(value)
 }
 
 async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, String> {
@@ -811,6 +770,7 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
             };
             sync_liked_flags(&mut tracks, &liked_ids);
             let toast = format_smart_mix_toast(lang, tracks.len());
+            crate::api::smart_radio::record_radio_exposures(&tracks);
             Ok(json!({ "tracks": tracks, "toast": toast }))
         }
 
@@ -837,7 +797,7 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
             let now = unix_now();
             let (smart_req, liked_ids) = {
                 let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let r = SmartRadioRequest::from_app_state(
+                let mut r = SmartRadioRequest::from_app_state(
                     primary_ref,
                     &queue,
                     &guard.history,
@@ -846,11 +806,15 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                     &guard.taste,
                     now,
                 );
+                if let Some(ids) = req.get("queue_ids").and_then(Value::as_array) {
+                    r.existing_queue_ids.extend(ids.iter().filter_map(Value::as_u64));
+                }
                 (r, guard.liked_ids.clone())
             };
 
             let mut tracks = state.client.fetch_smart_radio_tracks(&smart_req).await?;
             sync_liked_flags(&mut tracks, &liked_ids);
+            crate::api::smart_radio::record_radio_exposures(&tracks);
             Ok(json!({ "tracks": tracks }))
         }
 
@@ -883,6 +847,19 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 taste_summary_json(&guard.taste, guard.config.language, now)
             };
             Ok(json!({ "taste_summary": summary_val }))
+        }
+
+        "radio_feedback" => {
+            let track: Track = serde_json::from_value(req["track"].clone())
+                .map_err(|e| format!("Invalid track JSON: {e}"))?;
+            let more = req["more"].as_bool().ok_or_else(|| "Missing radio feedback".to_string())?;
+            let now = unix_now();
+            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.taste.set_radio_feedback(&track, more, now);
+            let taste_path = guard.taste_path.clone();
+            guard.taste.save_background(&taste_path, now);
+            publish_global_summary(guard.taste.summary(now));
+            Ok(json!({ "taste_summary": taste_summary_json(&guard.taste, guard.config.language, now) }))
         }
 
         "reset_taste" => {
@@ -1431,6 +1408,7 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 "offline_bytes": offline_bytes,
                 "offline_running": offline_running,
                 "offline_waiting": offline_waiting,
+                "stream_diagnostics": crate::audio::cache::stream_diagnostics(),
                 "adblock_blocked": crate::api::adblock::blocked_ads_count(),
             }))
         }
@@ -1714,6 +1692,69 @@ fn make_jstring(env: &JNIEnv<'_>, output: &str) -> jstring {
     match env.new_string(output) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeSubmit<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+    req_json: JString<'local>,
+    callback: JObject<'local>,
+) -> jboolean {
+    let (Ok(state), Ok(raw), Ok(vm), Ok(callback)) = (
+        core_state(), read_jstring(&mut env, &req_json), env.get_java_vm(),
+        env.new_global_ref(callback),
+    ) else {
+        return JNI_FALSE;
+    };
+    let req = serde_json::from_str::<Value>(&raw);
+    let cancellable = matches!(
+        req.as_ref().ok().and_then(|v| v["cmd"].as_str()),
+        Some("search_tracks" | "search_playlists" | "search_users" | "prepare_track" | "fetch_smart_radio"
+            | "fetch_lyrics" | "fetch_waveform" | "fetch_artist" | "fetch_playlist_tracks")
+    );
+    let (abort, registration) = AbortHandle::new_pair();
+    if cancellable {
+        state.requests.lock().unwrap_or_else(|e| e.into_inner()).insert(id, abort);
+    }
+    state.runtime.spawn(async move {
+        let dispatch = AssertUnwindSafe(async {
+            let req = req.map_err(|e| format!("Invalid request JSON: {e}"))?;
+            dispatch_async(state, req).await
+        }).catch_unwind();
+        let response = Abortable::new(dispatch, registration).await;
+        if cancellable {
+            state.requests.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+        let response = match response {
+            Ok(Ok(Ok(data))) => ok_json(data),
+            Ok(Ok(Err(err))) => err_json(&err),
+            Ok(Err(panic)) => err_json(&panic_payload_message(panic)),
+            Err(_) => return,
+        };
+        if let Ok(mut env) = vm.attach_current_thread() {
+            if let Ok(message) = env.new_string(response) {
+                let _ = env.call_method(callback.as_obj(), "onComplete", "(Ljava/lang/String;)V", &[
+                    JValue::Object(message.as_ref()),
+                ]);
+            }
+        }
+    });
+    JNI_TRUE
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeCancel(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    id: jlong,
+) {
+    if let Ok(state) = core_state() {
+        if let Some(request) = state.requests.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+            request.abort();
+        }
     }
 }
 

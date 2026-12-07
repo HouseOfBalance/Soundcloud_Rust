@@ -467,7 +467,9 @@ data class StorageStatsModel(
     val offlineBytes: Long,
     val offlineRunning: Boolean,
     val offlineWaiting: Int,
-    val adblockBlocked: Long
+    val adblockBlocked: Long,
+    val streamPrepareMs: Long = 0L,
+    val hlsRetries: Long = 0L
 )
 
 data class OAuthStartData(

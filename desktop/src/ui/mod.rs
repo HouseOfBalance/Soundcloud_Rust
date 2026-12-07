@@ -62,7 +62,8 @@ use crate::ui::main_view::{render_main_view, MainViewProps};
 use crate::ui::player_bar::{render_player_bar, PlayerBarProps};
 use crate::ui::sidebar::{render_sidebar, SidebarProps};
 use crate::ui::theme::{
-    anim_bool, apply_theme, ease_out_cubic, lerp_color, resolve_accent, semibold, with_alpha,
+    anim_bool, apply_theme, ease_out_cubic, glass_tint_mix, lerp_color, resolve_accent, semibold,
+    with_alpha,
     BG_BASE, ERROR_RED, GLASS_MODAL, GREEN_GO, TEXT_PRIMARY,
 };
 use crate::ui::titlebar::{handle_resize_edges, render_window_controls};
@@ -1681,6 +1682,9 @@ impl MotlyApp {
                                 && !self.audio.snapshot().is_playing
                                 && self.queue_index.is_some_and(|i| i + 1 >= self.queue.len());
                             let start = self.queue.len();
+                            if self.config.smart_radio {
+                                crate::api::smart_radio::record_radio_exposures(&picked);
+                            }
                             self.queue.extend(picked);
                             if already_ended {
                                 self.play_queue_at(start);
@@ -2039,6 +2043,9 @@ impl NativeApp for MotlyApp {
             return;
         }
         self.artwork.drain_ready(ctx);
+        crate::ui::widgets::set_low_spec_enabled(self.config.low_spec);
+        self.artwork.set_low_spec(self.config.low_spec);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
         #[cfg_attr(not(feature = "demo-capture"), allow(unused_mut))]
         let mut snap = self.audio.snapshot();
@@ -2074,15 +2081,19 @@ impl NativeApp for MotlyApp {
         let sleep_status = self.audio.sleep_status(); // [audio]
 
         // Smooth converging cover-art accent & glass tint
+        let tint_mix = if focused {
+            glass_tint_mix((now - self.last_frame_time) as f32)
+        } else {
+            1.0
+        };
         let (accent_shifting, target_dom) = {
             let art_url =
                 track_at(&self.queue, self.queue_index).and_then(|t| t.artwork_url.as_deref());
-            self.artwork.sync_active_hero(art_url); // [audio]
             let extracted = self.artwork.accent_for(art_url);
             let target_accent = resolve_accent(self.config.accent_mode, extracted);
             let shifting = self.accent_color != target_accent;
             if shifting {
-                self.accent_color = lerp_color(self.accent_color, target_accent, 0.14);
+                self.accent_color = lerp_color(self.accent_color, target_accent, tint_mix);
             }
             let dom = self
                 .artwork
@@ -2091,8 +2102,9 @@ impl NativeApp for MotlyApp {
                 .unwrap_or(self.accent_color);
             (shifting, dom)
         };
-        if self.dominant_tint != target_dom {
-            self.dominant_tint = lerp_color(self.dominant_tint, target_dom, 0.14);
+        let tint_shifting = self.dominant_tint != target_dom;
+        if tint_shifting {
+            self.dominant_tint = lerp_color(self.dominant_tint, target_dom, tint_mix);
         }
 
         // Global keyboard shortcuts when no text input holds focus
@@ -2119,9 +2131,15 @@ impl NativeApp for MotlyApp {
             0.26,
         ));
         let sheet_animating = now_playing_t > 0.01 && now_playing_t < 0.99;
+        let hero_art_url = if self.now_playing_open || now_playing_t > 0.35 {
+            track_at(&self.queue, self.queue_index).and_then(|t| t.artwork_url.as_deref())
+        } else {
+            None
+        };
+        self.artwork.sync_active_hero(hero_art_url);
 
         // ── 1. Moving Cover-Color Backdrop (64×48 CPU plasma, zero GLSL bloat) ─
-        let crossfading = self.paint_backdrop(ctx, now, snap.is_playing, now_playing_t);
+        let crossfading = self.paint_backdrop(ctx, now, snap.is_playing && focused, now_playing_t);
 
         // ── 2. Floating Pill Liquid Glass Player Dock (Bottom) ───────────────
         let eq_or_speed = self.audio.eq_active()
@@ -2712,11 +2730,12 @@ impl NativeApp for MotlyApp {
         // Never uses ControlFlow::Poll; idles at 0.0% CPU when paused or in System Tray.
         // When the window is visible but not focused (user is in another app), nobody is
         // interacting with it: drop to a much slower cadence so weak PCs stay responsive.
-        crate::ui::widgets::set_low_spec_enabled(self.config.low_spec); // [opt-07]
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if self.is_buffering || crossfading || accent_shifting || sheet_animating {
+        if self.is_buffering || crossfading || accent_shifting || tint_shifting || sheet_animating {
+            let glass_animating = accent_shifting || tint_shifting || sheet_animating;
             let ms = if !focused {
                 100
+            } else if glass_animating {
+                if self.config.low_spec { 33 } else { 16 }
             } else if self.config.low_spec {
                 66
             } else {

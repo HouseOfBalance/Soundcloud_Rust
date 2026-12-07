@@ -46,6 +46,7 @@ pub enum LibraryUiAction {
     ClearHistory,
     RemoveFromHistory(u64),
     ToggleLike { track_id: u64, liked: bool },
+    RadioFeedback { track: Box<Track>, more: bool },
     OpenArtist(u64),
     OpenOffline,
 }

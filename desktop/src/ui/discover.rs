@@ -226,7 +226,7 @@ impl MotlyApp {
         );
     }
 
-    fn discover_save_taste(&mut self) {
+    pub(super) fn discover_save_taste(&mut self) {
         let now = unix_now();
         self.discover
             .taste
@@ -1024,6 +1024,7 @@ impl MotlyApp {
                     return;
                 }
                 let start = self.queue.len();
+                crate::api::smart_radio::record_radio_exposures(&picked);
                 self.queue.extend(picked);
                 self.play_queue_at(start);
                 self.show_toast(ctx, ToastKind::Info, dtr(lang).toast_smart_radio_continue);
@@ -1035,6 +1036,7 @@ impl MotlyApp {
                     return;
                 }
                 let count = tracks.len();
+                crate::api::smart_radio::record_radio_exposures(&tracks);
                 self.queue = tracks;
                 self.shuffle = false;
                 self.repeat = RepeatMode::Off;

@@ -28,6 +28,47 @@ const STATE_FAILED: u8 = 2;
 const STATE_ABORTED: u8 = 3;
 
 static WAITING_READERS: AtomicUsize = AtomicUsize::new(0);
+static STREAM_RETRIES: AtomicU64 = AtomicU64::new(0);
+static BUFFER_WAITS: AtomicU64 = AtomicU64::new(0);
+static BUFFER_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_STARTUP_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(serde::Serialize)]
+pub struct StreamDiagnostics {
+    pub hls_retries: u64,
+    pub buffer_waits: u64,
+    pub buffer_wait_ms: u64,
+    pub last_startup_ms: u64,
+}
+
+pub fn stream_diagnostics() -> StreamDiagnostics {
+    StreamDiagnostics {
+        hls_retries: STREAM_RETRIES.load(Ordering::Relaxed),
+        buffer_waits: BUFFER_WAITS.load(Ordering::Relaxed),
+        buffer_wait_ms: BUFFER_WAIT_MS.load(Ordering::Relaxed),
+        last_startup_ms: LAST_STARTUP_MS.load(Ordering::Relaxed),
+    }
+}
+
+pub fn record_stream_retry() {
+    STREAM_RETRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_stream_startup(elapsed: Duration) {
+    LAST_STARTUP_MS.store(elapsed.as_millis() as u64, Ordering::Relaxed);
+}
+
+struct BufferWait(Instant);
+
+impl Drop for BufferWait {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_millis() as u64;
+        if ms >= 50 {
+            BUFFER_WAITS.fetch_add(1, Ordering::Relaxed);
+            BUFFER_WAIT_MS.fetch_add(ms, Ordering::Relaxed);
+        }
+    }
+}
 
 /// True while one or more streaming readers are awaiting network bytes.
 pub fn is_stream_waiting() -> bool {
@@ -217,6 +258,7 @@ pub fn is_valid_cached_file(path: &Path) -> bool {
 
 struct SinkWriterState {
     writer: Option<BufWriter<File>>,
+    attached_reader: bool,
     unflushed_bytes: usize,
     total_flushed: u64,
     sniff: Vec<u8>,
@@ -237,6 +279,7 @@ pub struct LiveDownload {
     sink_writer: Mutex<Option<Weak<Mutex<SinkWriterState>>>>,
     lock: Mutex<()>,
     cv: Condvar,
+    cancel: tokio::sync::Notify,
     #[cfg(test)]
     notify_count: AtomicUsize,
 }
@@ -312,9 +355,21 @@ impl LiveDownload {
         self.state.load(Ordering::Acquire) == STATE_ABORTED
     }
 
+    pub fn has_playable_data(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), STATE_RUNNING | STATE_DONE)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.cancel.notified();
+        if !self.is_aborted() {
+            notified.await;
+        }
+    }
+
     /// Aborts the download immediately so any waiting `GrowingReader` wakes up in 0 ms.
     pub fn abort(&self) {
         self.state.store(STATE_ABORTED, Ordering::SeqCst);
+        self.cancel.notify_waiters();
         self.wake();
     }
 
@@ -340,17 +395,14 @@ impl LiveDownload {
     }
 
     pub fn mark_finished(&self, ok: bool) {
-        let cur = self.state.load(Ordering::Acquire);
-        if cur == STATE_ABORTED {
-            self.wake();
-            return;
-        }
-        if ok {
+        if ok && self.is_running() {
             let _ = self.flush_pending();
         }
-        self.state.store(
+        let _ = self.state.compare_exchange(
+            STATE_RUNNING,
             if ok { STATE_DONE } else { STATE_FAILED },
             Ordering::SeqCst,
+            Ordering::Acquire,
         );
         self.wake();
     }
@@ -463,6 +515,7 @@ pub fn register_live(track_id: u64, part_path: PathBuf) -> LiveGuard {
         sink_writer: Mutex::new(None),
         lock: Mutex::new(()),
         cv: Condvar::new(),
+        cancel: tokio::sync::Notify::new(),
         #[cfg(test)]
         notify_count: AtomicUsize::new(0),
     });
@@ -507,6 +560,7 @@ impl GrowingReader {
 
     fn wait_for(&self, want: u64) -> io::Result<u64> {
         let started = Instant::now();
+        let mut buffer_wait = None;
         loop {
             let have = self.live.written();
             let state = self.live.state.load(Ordering::Acquire);
@@ -552,6 +606,9 @@ impl GrowingReader {
             }
             if state == STATE_FAILED {
                 return Err(io::Error::other("stream download failed"));
+            }
+            if stall_limit == STEADY_READ_STALL_LIMIT {
+                buffer_wait.get_or_insert_with(|| BufferWait(Instant::now()));
             }
             let wait_slice = stall_limit
                 .saturating_sub(started.elapsed())
@@ -663,6 +720,7 @@ impl DiskStreamSink {
             .map_err(|e| format!("Failed to create part file: {e}"))?;
         let writer = Arc::new(Mutex::new(SinkWriterState {
             writer: Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file)),
+            attached_reader: false,
             unflushed_bytes: 0,
             total_flushed: 0,
             sniff: Vec::with_capacity(AUDIO_SNIFF_LEN),
@@ -674,6 +732,24 @@ impl DiskStreamSink {
             live,
             written_bytes: AtomicU64::new(0),
         })
+    }
+
+    pub fn open_prefix(&self, minimum_bytes: u64, allow_preview: bool) -> Option<GrowingReader> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if writer.writer.is_none()
+            || writer.total_flushed < minimum_bytes
+            || (!allow_preview && self.live.is_preview())
+            || !self.live.is_running()
+        {
+            return None;
+        }
+        let reader = GrowingReader::open(self.live.clone()).ok()?;
+        writer.attached_reader = true;
+        Some(reader)
+    }
+
+    pub fn release_prefix(&self) {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner()).attached_reader = false;
     }
 
     pub fn finalize_to(&self, final_path: &Path) -> Result<(), String> {
@@ -727,9 +803,19 @@ impl DiskStreamSink {
         };
 
         if fs::rename(&self.part_path, final_path).is_err() {
-            // If an active GrowingReader on Windows still holds part_path open, copy instead.
-            fs::copy(&self.part_path, final_path)
-                .map_err(|e| format!("Failed to commit cached track: {e}"))?;
+            // On Windows an open reader can prevent moving the original file. Stage
+            // the copy so a cache hit never observes the destination mid-copy.
+            let staging = self.part_path.with_extension("commit.part");
+            let commit = fs::copy(&self.part_path, &staging).and_then(|_| {
+                if self.live.is_aborted() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Stream aborted"));
+                }
+                fs::rename(&staging, final_path)
+            });
+            if let Err(err) = commit {
+                let _ = fs::remove_file(&staging);
+                return Err(format!("Failed to commit cached track: {err}"));
+            }
             let _ = fs::remove_file(&self.part_path);
         }
         if let Some(st) = cache_state {
@@ -760,18 +846,23 @@ impl StreamSink for DiskStreamSink {
         self.live.set_preview_mode(duration_secs);
     }
 
-    fn on_reset(&self) {
-        {
-            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(file) = File::create(&self.part_path) {
-                guard.writer = Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file));
-            }
-            guard.unflushed_bytes = 0;
-            guard.total_flushed = 0;
-            guard.sniff.clear();
+    fn on_reset(&self) -> Result<(), String> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.attached_reader || self.live.is_aborted() {
+            return Err("Cannot replace audio during playback or after cancellation".to_string());
         }
+        if let Some(writer) = guard.writer.take() {
+            // Discard unflushed bytes from the rejected rendition before truncation.
+            drop(writer.into_parts());
+        }
+        let file = File::create(&self.part_path).map_err(|e| format!("Reset stream failed: {e}"))?;
+        guard.writer = Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file));
+        guard.unflushed_bytes = 0;
+        guard.total_flushed = 0;
+        guard.sniff.clear();
         self.written_bytes.store(0, Ordering::Release);
         self.live.reset();
+        Ok(())
     }
 
     fn on_chunk(&self, bytes: &[u8]) -> Result<(), String> {
@@ -1255,6 +1346,28 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn prepared_prefix_keeps_partial_audio_readable_and_prevents_replacement() {
+        let dir = temp_dir("prefix");
+        let path = dir.join("next.part");
+        let guard = register_live(799_991, path.clone());
+        let sink = DiskStreamSink::create(path.clone(), guard.live.clone()).unwrap();
+        let initial = vec![42; 16 * 1024];
+        assert!(sink.open_prefix(initial.len() as u64, false).is_none());
+        sink.on_chunk(&initial).unwrap();
+        let mut reader = sink.open_prefix(initial.len() as u64, false).unwrap();
+        assert!(sink.on_reset().is_err());
+        assert!(guard.live.is_running());
+        let mut bytes = vec![0; initial.len()];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, initial);
+        guard.live.abort();
+        assert!(sink.on_chunk(b"more audio").is_err());
+        drop((reader, sink, guard));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

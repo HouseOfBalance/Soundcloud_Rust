@@ -48,7 +48,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -86,6 +86,9 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var playbackService: MediaPlaybackService? = null
+    private var playbackUiJob: Job? = null
+    private var playbackUiVisible = false
+    private var historyNeedsRefresh = false
     private var serviceBound = false
     private var pendingSessionRestore: SessionRestoreModel? = null
     private var nowPlayingDialog: NowPlayingDialog? = null
@@ -179,7 +182,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var historyTrackAdapter: TrackListAdapter
 
     private val isVi: Boolean get() = config.isVietnamese
-    private val pinnedIds: Set<Long> get() = offlineEntries.map { it.track.id }.toSet()
+    private var pinnedIds: Set<Long> = emptySet()
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -187,7 +190,10 @@ class MainActivity : AppCompatActivity() {
             playbackService = svc
             serviceBound = true
             svc.applyConfig(config)
-            svc.onHistoryUpdated = { refreshHistoryAndStatsQuietly() }
+            svc.onHistoryUpdated = {
+                if (playbackUiVisible) refreshHistoryAndStatsQuietly()
+                else historyNeedsRefresh = true
+            }
             pendingSessionRestore?.let { sess ->
                 pendingSessionRestore = null
                 svc.restoreSessionQuietly(
@@ -198,14 +204,11 @@ class MainActivity : AppCompatActivity() {
                     sess.repeat
                 )
             }
-            uiScope.launch {
-                svc.state.collectLatest { snap ->
-                    onPlaybackSnapshotChanged(snap)
-                }
-            }
+            collectPlaybackUi()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            playbackUiJob?.cancel()
             serviceBound = false
             playbackService = null
         }
@@ -213,7 +216,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        MotlyCore.ensureInitialized(applicationContext)
+        MotlyCore.attach(applicationContext)
         requestNotificationPermissionIfNeeded()
 
         setupAdapters()
@@ -226,12 +229,38 @@ class MainActivity : AppCompatActivity() {
         runInitialBootstrap()
     }
 
+    override fun onStart() {
+        super.onStart()
+        playbackUiVisible = true
+        collectPlaybackUi()
+        if (historyNeedsRefresh) {
+            historyNeedsRefresh = false
+            refreshHistoryAndStatsQuietly()
+        }
+    }
+
+    override fun onStop() {
+        playbackUiVisible = false
+        playbackUiJob?.cancel()
+        playbackUiJob = null
+        tabContainer.getChildAt(currentTab)?.resetGlassReveal()
+        super.onStop()
+    }
+
+    private fun collectPlaybackUi() {
+        playbackUiJob?.cancel()
+        val service = playbackService ?: return
+        if (playbackUiVisible) {
+            playbackUiJob = uiScope.launch { service.state.collect { onPlaybackSnapshotChanged(it) } }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if (pendingOAuth != null) {
             checkPendingOAuthOnce(showPendingToast = false)
         }
-        refreshStorageStatsQuietly()
+        if (currentTab == 3 || currentTab == 4) refreshStorageStatsQuietly()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -240,6 +269,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        playbackService?.onHistoryUpdated = null
         nowPlayingDialog?.dismiss()
         nowPlayingDialog = null
         if (serviceBound) {
@@ -356,14 +386,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyMiniPlayerTint(accentColor: Int) {
         val fill = blendColors(UiColors.BG_CARD_ELEVATED, accentColor, 0.16f)
-        val stroke = blendColors(0x24FFFFFF, withAlpha(accentColor, 0x99), 0.32f)
+        val stroke = blendColors(0x36FFFFFF, withAlpha(accentColor, 0x99), 0.32f)
         miniPlayerCard.background = rippleBackground(
             context = this,
             fillColor = fill,
             strokeColor = stroke,
             cornerDp = 16,
             strokePx = 1,
-            rippleColor = 0x26FFFFFF
+            rippleColor = 0x26FFFFFF,
+            topColor = blendColors(fill, Color.WHITE, 0.06f)
         )
     }
 
@@ -784,13 +815,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchTab(idx: Int) {
+        val previousTab = currentTab
         currentTab = idx.coerceIn(0, 4)
+        if (previousTab != currentTab) tabContainer.getChildAt(previousTab)?.resetGlassReveal()
         homeRoot.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
         searchRoot.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
         libraryRoot.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
         offlineRoot.visibility = if (currentTab == 3) View.VISIBLE else View.GONE
         settingsScroll.visibility = if (currentTab == 4) View.VISIBLE else View.GONE
         updateNavVisuals()
+        if (previousTab != currentTab) tabContainer.getChildAt(currentTab)?.revealGlassSurface()
 
         if (currentTab == 2 && user != null && likesList.isEmpty() && playlistsList.isEmpty()) {
             syncLibraryFromCloud(quiet = true)
@@ -2307,8 +2341,17 @@ class MainActivity : AppCompatActivity() {
         val stCard = makeBentoSection(str.storageCardTitle, IconId.OFFLINE, UiColors.ACCENT_EMERALD)
         val cBytes = storageStats?.cacheBytes ?: 0L
         val cTracks = storageStats?.cacheTracks ?: 0
+        val stats = storageStats
         stCard.addView(TextView(this).apply {
-            text = "Streaming Cache: ${StringsI18n.formatMb(cBytes)} ($cTracks tracks) · Offline: ${StringsI18n.formatMb(offlineBytes)} (${offlineEntries.size} tracks)"
+            val usage = "Streaming Cache: ${StringsI18n.formatMb(cBytes)} ($cTracks tracks) · Offline: ${StringsI18n.formatMb(offlineBytes)} (${offlineEntries.size} tracks)"
+            text = if (stats != null && (stats.streamPrepareMs > 0L || stats.hlsRetries > 0L)) {
+                val diagnostics = if (isVi) {
+                    "Chuẩn bị luồng ${stats.streamPrepareMs} ms · HLS thử lại ${stats.hlsRetries} lần"
+                } else {
+                    "Stream preparation ${stats.streamPrepareMs} ms · ${stats.hlsRetries} HLS retries"
+                }
+                "$usage\n$diagnostics"
+            } else usage
             typeface = UiFonts.regular
             tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
@@ -2450,9 +2493,9 @@ class MainActivity : AppCompatActivity() {
             lastMiniPlayingState = null
         } else {
             miniPlayerCard.visibility = View.VISIBLE
-            miniTitle.text = cur.title
-            val badge = snap.qualityBadge.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""
-            miniSub.text = "${cur.artist}$badge"
+            if (miniTitle.text != cur.title) miniTitle.text = cur.title
+            val subtitle = if (snap.qualityBadge.isEmpty()) cur.artist else "${cur.artist} · ${snap.qualityBadge}"
+            if (miniSub.text != subtitle) miniSub.text = subtitle
 
             if (lastMiniPlayingState != snap.isPlaying) {
                 lastMiniPlayingState = snap.isPlaying
@@ -2542,6 +2585,16 @@ class MainActivity : AppCompatActivity() {
             onToggleLike = { toggleTrackLike(track) },
             onTogglePin = { toggleTrackPin(track) },
             onAddToPlaylist = { openAddToPlaylistDialog(track) },
+            onRadioFeedback = { more ->
+                uiScope.launch {
+                    try {
+                        tasteSummary = MotlyCore.setRadioFeedback(track, more)
+                        toast(if (isVi) "Đã cập nhật đề xuất Smart Radio" else "Smart Radio preferences updated")
+                    } catch (e: Exception) {
+                        toast(e.message ?: if (isVi) "Không lưu được đề xuất" else "Could not save radio preference")
+                    }
+                }
+            },
             onOpenArtist = { aid -> openArtistSheet(aid) },
             onRemove = if (removeFromPlaylistId != null) {
                 {
@@ -2644,7 +2697,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncPinnedIdsToAdapters() {
-        val ids = pinnedIds
+        val ids = offlineEntries.mapTo(HashSet()) { it.track.id }
+        pinnedIds = ids
         homeTrackAdapter.updatePinnedIds(ids)
         searchTrackAdapter.updatePinnedIds(ids)
         likesAdapter.updatePinnedIds(ids)

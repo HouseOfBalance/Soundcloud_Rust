@@ -21,6 +21,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.NestedScrollView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -183,6 +184,7 @@ object SheetsAndDialogs {
         onToggleLike: () -> Unit,
         onTogglePin: () -> Unit,
         onAddToPlaylist: () -> Unit,
+        onRadioFeedback: (Boolean) -> Unit,
         onOpenArtist: ((Long) -> Unit)?,
         onRemove: (() -> Unit)? = null
     ) {
@@ -240,6 +242,16 @@ object SheetsAndDialogs {
             sheet.dismiss()
             onAddToQueue()
         })
+        val more = if (isVietnamese) "Gợi ý thêm bài tương tự" else "More like this"
+        val less = if (isVietnamese) "Ẩn khỏi Smart Radio" else "Hide from Smart Radio"
+        root.addView(makeSheetOptionRow(context, IconId.SPARKLES, more) {
+            sheet.dismiss()
+            onRadioFeedback(true)
+        })
+        root.addView(makeSheetOptionRow(context, IconId.CLOSE, less) {
+            sheet.dismiss()
+            onRadioFeedback(false)
+        })
         root.addView(
             makeSheetOptionRow(
                 context = context,
@@ -287,7 +299,7 @@ object SheetsAndDialogs {
             })
         }
 
-        sheet.setContentView(root)
+        sheet.setContentView(NestedScrollView(context).apply { addView(root) })
         sheet.show()
     }
 

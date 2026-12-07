@@ -100,15 +100,20 @@ pub fn paint_liquid_glass_panel(
     let cr = CornerRadius::same(radius);
     let r = radius as f32;
 
-    // [opt-07] Low-Spec fast path: single flat panel fill + 1px border (skips blur:24/32
-    // multi-pass shadows and inner sheen mesh, cutting full-screen iGPU overdraw to ~1.2×).
+    // Keep the tinted glass rim without the shadow and sheen meshes on low-end GPUs.
     if low_spec_enabled() {
         painter.rect_filled(
             rect,
             cr,
-            Color32::from_rgba_unmultiplied(11, 13, 19, base_alpha.max(244)),
+            lerp_color(Color32::from_rgb(11, 13, 19), art_tint, 0.06),
         );
-        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.07)), StrokeKind::Inside);
+        painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, glass(0.12)), StrokeKind::Inside);
+        if rect.width() > r * 2.2 {
+            painter.line_segment(
+                [pos2(rect.left() + r, rect.top() + 1.0), pos2(rect.right() - r, rect.top() + 1.0)],
+                Stroke::new(1.0_f32, with_alpha(art_tint, 0.24)),
+            );
+        }
         return;
     }
 

@@ -53,6 +53,9 @@ class NowPlayingDialog(
     private var paneMode = 0 // 0 = Cover, 1 = Lyrics, 2 = Up Next
     private var lastLoadedTrackId: Long = 0L
     private var latestSnapshot: PlaybackSnapshot = PlaybackSnapshot()
+    private var controlsPinned: Boolean? = null
+    private var controlsInVietnamese: Boolean? = null
+    private var scrolledLyricIndex = -1
     private var currentGlowColor: Int = UiColors.ACCENT_ORANGE
     private var ambientAnimator: ValueAnimator? = null
 
@@ -696,15 +699,47 @@ class NowPlayingDialog(
         coverPane.visibility = if (paneMode == 0) View.VISIBLE else View.GONE
         lyricsPane.visibility = if (paneMode == 1) View.VISIBLE else View.GONE
         queuePane.visibility = if (paneMode == 2) View.VISIBLE else View.GONE
+        scrolledLyricIndex = -1
     }
 
     fun bindSnapshot(snap: PlaybackSnapshot) {
+        val previous = latestSnapshot
         latestSnapshot = snap
         if (!::titleTv.isInitialized) return
-        val ctx = context
         val isVi = isVietnameseProvider()
         val track = snap.currentTrack ?: return
-        val pinned = pinnedIdsProvider().contains(track.id)
+        val offlineIds = pinnedIdsProvider()
+        val pinned = offlineIds.contains(track.id)
+        queueAdapter.submit(snap.queue, track.id, offlineIds)
+        updatePlaybackProgress(snap)
+
+        if (controlsPinned != pinned || controlsInVietnamese != isVi ||
+            previous.currentTrack != track || previous.qualityBadge != snap.qualityBadge ||
+            previous.isBuffering != snap.isBuffering || previous.isPlaying != snap.isPlaying ||
+            previous.shuffle != snap.shuffle || previous.repeatMode != snap.repeatMode ||
+            previous.sleepEndOfTrack != snap.sleepEndOfTrack ||
+            (previous.sleepRemainingSecs == null) != (snap.sleepRemainingSecs == null)
+        ) {
+            controlsPinned = pinned
+            controlsInVietnamese = isVi
+            updateControls(snap, track, pinned, isVi)
+        }
+
+        if (lastLoadedTrackId != track.id) {
+            lastLoadedTrackId = track.id
+            val artUrl = track.hdArtworkUrl() ?: track.artworkUrl
+            ImageLoader.loadInto(hdCoverView, artUrl, 500, R.drawable.app_logo) { dominantColor ->
+                if (isShowing && lastLoadedTrackId == track.id) {
+                    animateAmbientGlow(dominantColor)
+                }
+            }
+            scrolledLyricIndex = -1
+            loadWaveformAndLyrics(track)
+        }
+    }
+
+    private fun updateControls(snap: PlaybackSnapshot, track: TrackModel, pinned: Boolean, isVi: Boolean) {
+        val ctx = context
 
         titleTv.text = track.title
         artistTv.text = track.artist
@@ -716,17 +751,7 @@ class NowPlayingDialog(
         }
 
         val sleepActive = snap.sleepEndOfTrack || snap.sleepRemainingSecs != null
-        when {
-            snap.sleepEndOfTrack -> {
-                sleepBadgePill.visibility = View.VISIBLE
-                sleepBadgeTv.text = "EOT"
-            }
-            snap.sleepRemainingSecs != null -> {
-                sleepBadgePill.visibility = View.VISIBLE
-                sleepBadgeTv.text = StringsI18n.formatDuration(snap.sleepRemainingSecs * 1000L)
-            }
-            else -> sleepBadgePill.visibility = View.GONE
-        }
+        sleepBadgePill.visibility = if (sleepActive) View.VISIBLE else View.GONE
 
         // Like action pill state
         likeActionIcon.setImageDrawable(
@@ -812,35 +837,32 @@ class NowPlayingDialog(
             borderlessRipple(ctx, cornerDp = 999)
         }
         repeatBtn.isSelected = repActive
+    }
 
+    private fun updatePlaybackProgress(snap: PlaybackSnapshot) {
         if (!waveformView.isScrubbing) {
-            posTv.text = StringsI18n.formatDuration(snap.positionMs)
+            val position = StringsI18n.formatDuration(snap.positionMs)
+            if (posTv.text != position) posTv.text = position
             val frac = if (snap.durationMs > 0L) {
                 (snap.positionMs.toFloat() / snap.durationMs.toFloat()).coerceIn(0f, 1f)
             } else 0f
             waveformView.setProgressFraction(frac)
         }
-        durTv.text = StringsI18n.formatDuration(snap.durationMs)
+        val duration = StringsI18n.formatDuration(snap.durationMs)
+        if (durTv.text != duration) durTv.text = duration
+        val sleepLabel = if (snap.sleepEndOfTrack) "EOT"
+            else snap.sleepRemainingSecs?.let { StringsI18n.formatDuration(it * 1000L) }
+        if (sleepLabel != null && sleepBadgeTv.text != sleepLabel) sleepBadgeTv.text = sleepLabel
 
-        queueAdapter.submit(snap.queue, track.id, pinnedIdsProvider())
-
-        val activeLyricIdx = lyricsAdapter.updatePlaybackPosition(snap.positionMs / 1000.0)
-        if (paneMode == 1 && activeLyricIdx >= 0) {
-            (lyricsRv.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(
-                activeLyricIdx,
-                lyricsRv.height / 3
-            )
-        }
-
-        if (lastLoadedTrackId != track.id) {
-            lastLoadedTrackId = track.id
-            val artUrl = track.hdArtworkUrl() ?: track.artworkUrl
-            ImageLoader.loadInto(hdCoverView, artUrl, 500, R.drawable.app_logo) { dominantColor ->
-                if (lastLoadedTrackId == track.id) {
-                    animateAmbientGlow(dominantColor)
-                }
+        if (paneMode == 1) {
+            val activeLyricIdx = lyricsAdapter.updatePlaybackPosition(snap.positionMs / 1000.0)
+            if (activeLyricIdx != scrolledLyricIndex && activeLyricIdx >= 0) {
+                (lyricsRv.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(
+                    activeLyricIdx,
+                    lyricsRv.height / 3
+                )
             }
-            loadWaveformAndLyrics(track)
+            scrolledLyricIndex = activeLyricIdx
         }
     }
 

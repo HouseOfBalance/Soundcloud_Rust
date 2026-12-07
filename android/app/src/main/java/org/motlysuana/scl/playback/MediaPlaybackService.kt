@@ -39,6 +39,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -144,17 +147,25 @@ class MediaPlaybackService : Service() {
     private var resumeOnFocusGain = false
     private var isDucked = false
 
+    private var primaryGain: Float? = null
     private var primaryPlayer: MediaPlayer? = null
+        set(value) {
+            field = value
+            primaryGain = null
+        }
     private var primaryEqualizer: Equalizer? = null
     private var nextSlot: PreparedSlot? = null
 
     private var loadJob: Job? = null
     private var prebufferJob: Job? = null
     private var radioRefillJob: Job? = null
-    private var tickerJob: Job? = null
     private var loadGeneration: Long = 0L
 
     private var crossfading = false
+    private var crossfadeWindowMs = 1L
+    private var prepareEstimateMs = 8_000L
+    private var lastRadioAttemptMs: Long? = null
+    private var prebufferRetryAfterMs = 0L
     private var currentArtBitmap: Bitmap? = null
     private var currentArtTrackId: Long = 0L
     private var trackStartedElapsedMs: Long = 0L
@@ -213,7 +224,7 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        MotlyCore.ensureInitialized(applicationContext)
+        MotlyCore.attach(applicationContext)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -254,10 +265,15 @@ class MediaPlaybackService : Service() {
     }
 
     fun applyConfig(newConfig: ConfigModel) {
+        val previous = config
         config = newConfig
         primaryPlayer?.let { mp ->
-            bindOrUpdateEqualizer(mp, reuseExisting = true)
-            if (_state.value.isPlaying) {
+            if (previous.eqEnabled != config.eqEnabled || !previous.eqGains.contentEquals(config.eqGains)) {
+                bindOrUpdateEqualizer(mp, reuseExisting = true)
+            }
+            if (_state.value.isPlaying &&
+                (previous.playbackSpeed != config.playbackSpeed || previous.keepPitch != config.keepPitch)
+            ) {
                 applyPlaybackParamsSafe(mp)
             }
         }
@@ -460,13 +476,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun pauseInternal(abandonFocus: Boolean) {
-        crossfading = false
-        nextSlot?.let { slot ->
-            try {
-                if (slot.player.isPlaying) slot.player.pause()
-            } catch (_: Throwable) {
-            }
-        }
+        if (crossfading) releaseNextSlot()
         primaryPlayer?.let { mp ->
             try {
                 if (mp.isPlaying) mp.pause()
@@ -481,6 +491,7 @@ class MediaPlaybackService : Service() {
     }
 
     fun seekToMs(targetMs: Long) {
+        if (crossfading) releaseNextSlot()
         val mp = primaryPlayer
         val dur = _state.value.durationMs
         val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
@@ -646,25 +657,28 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private suspend fun createConfiguredMediaPlayer(localPath: String): MediaPlayer =
-        withContext(Dispatchers.IO) {
-            val file = File(localPath)
-            if (!file.exists() || file.length() <= 0L) {
-                throw IllegalStateException("Audio cache file missing")
-            }
-            val mp = MediaPlayer()
-            try {
+    private suspend fun createConfiguredMediaPlayer(localPath: String): MediaPlayer {
+        var created: MediaPlayer? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                val file = File(localPath)
+                if (!file.exists() || file.length() <= 0L) {
+                    throw IllegalStateException("Audio cache file missing")
+                }
+                val mp = MediaPlayer()
+                created = mp
                 mp.setAudioAttributes(audioAttributes)
                 FileInputStream(file).use { fis ->
                     mp.setDataSource(fis.fd)
                 }
                 mp.prepare()
                 mp
-            } catch (t: Throwable) {
-                mp.releaseSafe()
-                throw t
             }
+        } catch (t: Throwable) {
+            created.releaseSafe()
+            throw t
         }
+    }
 
     private fun setupPrimaryListeners(mp: MediaPlayer, gen: Long) {
         mp.setOnCompletionListener {
@@ -759,6 +773,7 @@ class MediaPlaybackService : Service() {
     private fun triggerSmartRadioAndPlayNext() {
         if (radioRefillJob?.isActive == true) return
         val snap = _state.value
+        val generation = loadGeneration
         _state.value = snap.copy(isBuffering = true)
         radioRefillJob = serviceScope.launch {
             try {
@@ -767,6 +782,7 @@ class MediaPlaybackService : Service() {
                     queueIndex = snap.queueIndex.takeIf { it >= 0 },
                     seedTrack = snap.currentTrack
                 )
+                if (generation != loadGeneration || !isActive) return@launch
                 val existingIds = _state.value.queue.map { it.id }.toHashSet()
                 val unique = fresh.filter { existingIds.add(it.id) }
                 if (unique.isNotEmpty()) {
@@ -777,7 +793,7 @@ class MediaPlaybackService : Service() {
                     pausePlayback()
                 }
             } catch (_: Throwable) {
-                pausePlayback()
+                if (generation == loadGeneration && isActive) pausePlayback()
             }
         }
     }
@@ -785,14 +801,18 @@ class MediaPlaybackService : Service() {
     private fun maybePrebufferUpcoming(remainingMs: Long) {
         val snap = _state.value
         if (!snap.isPlaying || snap.isBuffering || snap.queue.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        val generation = loadGeneration
 
         // Background Smart Radio queue refill ~18s before last track ends (works with screen OFF!)
         if (config.autoplayRadio &&
             snap.repeatMode == PlaybackSnapshot.REPEAT_OFF &&
             snap.queueIndex >= snap.queue.lastIndex &&
             remainingMs <= 18_000L &&
+            lastRadioAttemptMs?.let { now - it >= 7_000L } != false &&
             radioRefillJob?.isActive != true
         ) {
+            lastRadioAttemptMs = now
             radioRefillJob = serviceScope.launch {
                 try {
                     val fresh = MotlyCore.fetchSmartRadio(
@@ -800,6 +820,7 @@ class MediaPlaybackService : Service() {
                         queueIndex = snap.queueIndex.takeIf { it >= 0 },
                         seedTrack = snap.currentTrack
                     )
+                    if (generation != loadGeneration || !isActive) return@launch
                     val existingIds = _state.value.queue.map { it.id }.toHashSet()
                     val unique = fresh.filter { existingIds.add(it.id) }
                     if (unique.isNotEmpty()) {
@@ -815,19 +836,33 @@ class MediaPlaybackService : Service() {
         if (nextIdx == snap.queueIndex && snap.repeatMode != PlaybackSnapshot.REPEAT_ONE) return
         val nextTrack = snap.queue.getOrNull(nextIdx) ?: return
         if (nextSlot?.track?.id == nextTrack.id && nextSlot?.queueIdx == nextIdx) return
-        if (prebufferJob?.isActive == true) return
+        if (prebufferJob?.isActive == true || now < prebufferRetryAfterMs) return
 
-        val prebufferLeadMs = maxOf(15_000L, (effectiveCrossfadeSecs() * 1000f).toLong() + 7_000L)
+        val speed = config.playbackSpeed.coerceIn(0.5f, 2.0f)
+        val fadeMs = (effectiveCrossfadeSecs() * 1_000f).toLong()
+        val leadWallMs = (prepareEstimateMs * 2 + fadeMs + 2_000L).coerceIn(15_000L, 60_000L)
+        val prebufferLeadMs = (leadWallMs * speed).toLong()
         if (remainingMs > prebufferLeadMs) return
 
         prebufferJob = serviceScope.launch {
             try {
+                val started = SystemClock.elapsedRealtime()
                 val prep = MotlyCore.prepareTrack(nextTrack.id, nextTrack.durationMs, config.preferHq)
                 val mp = createConfiguredMediaPlayer(prep.localPath)
+                val current = _state.value
+                val expectedIndex = computeNextQueueIndex(current, ignoreRepeatOne = false)
+                if (generation != loadGeneration || expectedIndex != nextIdx || current.queue.getOrNull(nextIdx)?.id != nextTrack.id) {
+                    mp.releaseSafe()
+                    return@launch
+                }
+                if (!prep.cached) {
+                    val elapsed = (SystemClock.elapsedRealtime() - started).coerceIn(1_000L, 30_000L)
+                    prepareEstimateMs = (prepareEstimateMs * 3 + elapsed) / 4
+                }
                 mp.setVolume(0f, 0f)
                 val eq = createEqualizerSafe(mp.audioSessionId)
                 applyEqualizerCurve(eq)
-                releaseNextSlot()
+                discardNextSlot()
                 nextSlot = PreparedSlot(
                     track = nextTrack,
                     queueIdx = nextIdx,
@@ -844,6 +879,9 @@ class MediaPlaybackService : Service() {
                     equalizer = eq
                 )
             } catch (_: Throwable) {
+                if (generation == loadGeneration && isActive) {
+                    prebufferRetryAfterMs = SystemClock.elapsedRealtime() + 3_000L
+                }
             }
         }
     }
@@ -870,12 +908,16 @@ class MediaPlaybackService : Service() {
     }
 
     private fun startTicker() {
-        tickerJob?.cancel()
-        tickerJob = serviceScope.launch {
-            while (isActive) {
-                delay(200L)
-                tickPlayback()
-            }
+        serviceScope.launch {
+            state.map { (it.isPlaying && !it.isBuffering) || it.sleepRemainingSecs != null }
+                .distinctUntilChanged()
+                .collectLatest { active ->
+                    if (!active) return@collectLatest
+                    while (isActive) {
+                        delay(200L)
+                        tickPlayback()
+                    }
+                }
         }
     }
 
@@ -920,27 +962,35 @@ class MediaPlaybackService : Service() {
             // 2. Dual-MediaPlayer Equal-Power (cos/sin) Smart Crossfade
             val xfSecs = effectiveCrossfadeSecs()
             val slot = nextSlot
+            if (crossfading && xfSecs < 0.4f) {
+                releaseNextSlot()
+                return
+            }
             if (xfSecs >= 0.4f && slot != null && durMs >= 20_000L) {
-                val xfMs = (xfSecs * 1000f).toLong()
-                // Smart Crossfade trims dead silence tail slightly (~350ms) so beats lock smoothly
-                val trimTailMs = if (config.smartCrossfade) 350L else 0L
-                if (remainingMs <= xfMs + trimTailMs) {
+                val speed = config.playbackSpeed.coerceIn(0.5f, 2.0f)
+                val requestedMs = (xfSecs * 1_000f * speed).toLong()
+                val xfMs = if (config.smartCrossfade && slot.durationMs > 0L) {
+                    minOf(requestedMs, slot.durationMs / 4)
+                } else requestedMs
+                if (crossfading || remainingMs in 250L..xfMs) {
                     if (!crossfading) {
-                        crossfading = true
                         try {
                             slot.player.setVolume(0f, 0f)
                             slot.player.start()
                             applyPlaybackParamsSafe(slot.player)
+                            crossfadeWindowMs = remainingMs.coerceAtLeast(1L)
+                            crossfading = true
                         } catch (_: Throwable) {
+                            releaseNextSlot()
+                            return
                         }
                     }
-                    val effRem = (remainingMs - trimTailMs).coerceAtLeast(0L)
-                    val progress = (1f - (effRem.toFloat() / xfMs.toFloat())).coerceIn(0f, 1f)
+                    val progress = (1f - (remainingMs.toFloat() / crossfadeWindowMs)).coerceIn(0f, 1f)
                     val theta = (progress * (PI / 2.0)).toFloat()
                     val baseGain = (if (isDucked) 0.22f else 1.0f) * sleepFade
                     val outVol = cos(theta.toDouble()).toFloat() * baseGain
                     val inVol = sin(theta.toDouble()).toFloat() * baseGain
-                    mp.setVolumeSafe(outVol)
+                    applyPrimaryGain(outVol)
                     slot.player.setVolumeSafe(inVol)
 
                     if (progress >= 0.985f) {
@@ -966,7 +1016,13 @@ class MediaPlaybackService : Service() {
     private fun applyVolumes(sleepFade: Float = 1.0f) {
         if (crossfading) return
         val gain = (if (isDucked) 0.22f else 1.0f) * sleepFade
-        primaryPlayer?.setVolumeSafe(gain)
+        applyPrimaryGain(gain)
+    }
+
+    private fun applyPrimaryGain(gain: Float) {
+        if (primaryGain == gain) return
+        val player = primaryPlayer ?: return
+        if (player.setVolumeSafe(gain)) primaryGain = gain
     }
 
     private fun applyPlaybackParamsSafe(mp: MediaPlayer) {
@@ -1330,10 +1386,18 @@ class MediaPlaybackService : Service() {
 
     private fun releaseNextSlot() {
         prebufferJob?.cancel()
+        prebufferRetryAfterMs = 0L
+        discardNextSlot()
+    }
+
+    private fun discardNextSlot() {
+        val wasCrossfading = crossfading
+        crossfading = false
         val slot = nextSlot ?: return
         nextSlot = null
         slot.equalizer.releaseSafe()
         slot.player.releaseSafe()
+        if (wasCrossfading) applyVolumes()
     }
 
     private fun MediaPlayer?.releaseSafe() {
@@ -1348,11 +1412,13 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun MediaPlayer.setVolumeSafe(vol: Float) {
+    private fun MediaPlayer.setVolumeSafe(vol: Float): Boolean {
         val c = vol.coerceIn(0f, 1f)
-        try {
+        return try {
             setVolume(c, c)
+            true
         } catch (_: Throwable) {
+            false
         }
     }
 
