@@ -48,11 +48,11 @@ async fn spotify_wikidata(client: &SoundCloudClient, q: &str) -> Result<Vec<Valu
 
 fn spotify_result_ids(html: &str) -> Vec<String> {
     static HREF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r#"(?i)\bhref=["']([^"'<> ]+)["']"#).unwrap());
+        regex::Regex::new(r#"(?i-u:\bhref)=["']([^"'<> ]+)["']"#).unwrap());
     let mut ids = Vec::new();
+    let base = reqwest::Url::parse("https://html.duckduckgo.com").unwrap();
     for hit in HREF.captures_iter(html) {
         let href = hit[1].replace("&amp;", "&");
-        let base = reqwest::Url::parse("https://html.duckduckgo.com").unwrap();
         let Ok(url) = base.join(&href) else { continue };
         let target = if matches!(url.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com")) && url.path() == "/l/" {
             url.query_pairs().find(|(k, _)| k == "uddg").and_then(|(_,v)| reqwest::Url::parse(&v).ok())
