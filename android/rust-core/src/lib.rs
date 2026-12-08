@@ -511,13 +511,9 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 .unwrap_or(20)
                 .clamp(1, 50) as usize;
 
-            let (default_src, lang, liked_ids) = {
+            let (default_src, lang) = {
                 let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    guard.config.search_source,
-                    guard.config.language,
-                    guard.liked_ids.clone(),
-                )
+                (guard.config.search_source, guard.config.language)
             };
             let source_str = req.get("source").and_then(Value::as_str).unwrap_or("");
             let use_sc = if source_str.eq_ignore_ascii_case("soundcloud") {
@@ -541,7 +537,10 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                     .await?
             };
             sync_client_id_if_updated(state, state.client.current_client_id().await);
-            sync_liked_flags(&mut tracks, &liked_ids);
+            {
+                let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                sync_liked_flags(&mut tracks, &guard.liked_ids);
+            }
 
             Ok(json!({
                 "tracks": tracks,

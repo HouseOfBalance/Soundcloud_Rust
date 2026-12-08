@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
     private var searchUsersList: List<UserProfileModel> = emptyList()
     private var searchHasMore = false
     private var searchLoading = false
+    private var searchNeedsRender = true
 
     // Library state
     private var librarySubTab = 0 // 0=Likes, 1=Playlists
@@ -820,6 +821,7 @@ class MainActivity : AppCompatActivity() {
         if (previousTab != currentTab) tabContainer.getChildAt(previousTab)?.resetGlassReveal()
         homeRoot.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
         searchRoot.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
+        if (currentTab == 1 && searchNeedsRender) renderSearchTab()
         libraryRoot.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
         offlineRoot.visibility = if (currentTab == 3) View.VISIBLE else View.GONE
         settingsScroll.visibility = if (currentTab == 4) View.VISIBLE else View.GONE
@@ -1287,6 +1289,8 @@ class MainActivity : AppCompatActivity() {
     // ── TAB 1: SEARCH ────────────────────────────────────────────────────────
 
     private fun renderSearchTab() {
+        searchNeedsRender = currentTab != 1
+        if (searchNeedsRender) return
         val str = StringsI18n.of(isVi)
         searchRoot.removeAllViews()
 
@@ -1501,7 +1505,7 @@ class MainActivity : AppCompatActivity() {
             searchUsersList = emptyList()
             searchHasMore = false
         }
-        if (currentTab == 1) renderSearchTab()
+        renderSearchTab()
 
         uiScope.launch {
             try {
@@ -1532,7 +1536,7 @@ class MainActivity : AppCompatActivity() {
                 toast(e.message ?: "Search failed")
             } finally {
                 searchLoading = false
-                if (currentTab == 1) renderSearchTab()
+                renderSearchTab()
             }
         }
     }
@@ -2633,7 +2637,7 @@ class MainActivity : AppCompatActivity() {
                     likesList = likesList.filterNot { it.id == track.id }
                 }
                 if (currentTab == 0) renderHomeTab()
-                if (currentTab == 1) renderSearchTab()
+                renderSearchTab()
                 if (currentTab == 2) renderLibraryTab()
             } catch (e: Throwable) {
                 toast(e.message ?: "Like toggle failed")
