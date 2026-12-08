@@ -571,7 +571,7 @@ async fn download_one(
     let sink = PinSink::create(part.clone(), progress)?;
     let duration_secs = track.duration_ms as f64 / 1000.0;
     let res = client
-        .stream_track_from_offset(id, prefer_hq, 0.0, duration_secs, &sink)
+        .stream_track_from_offset(id, prefer_hq, 0.0, duration_secs, false, &sink)
         .await;
     let flushed = sink.finish();
     let outcome = match res {

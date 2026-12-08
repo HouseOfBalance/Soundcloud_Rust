@@ -125,6 +125,12 @@ object MotlyCore {
         return UserModel.fromJson(data.optJSONObject("user"))
     }
 
+    suspend fun searchCatalog(query: String, source: String, vi: Boolean): List<TrackModel> {
+        val data = invoke(JSONObject().put("cmd", "search_catalog").put("query", query)
+            .put("source", source).put("hl", if (vi) "vi" else "en"))
+        return TrackModel.listFromJson(data.optJSONArray("tracks"))
+    }
+
     suspend fun searchTracks(
         query: String,
         source: String,
@@ -266,14 +272,18 @@ object MotlyCore {
     }
 
     suspend fun prepareTrack(
-        trackId: Long,
-        durationMs: Long,
+        track: TrackModel,
         preferHq: Boolean? = null
     ): PreparedTrack {
+        if (track.catalogSource != null) {
+            val audio = invoke(JSONObject().put("cmd", "catalog_audio").put("urn", track.urn))
+            return PreparedTrack(audio.getString("url"), "Wikimedia Commons", false,
+                audio.getLong("duration_ms"), false, 0L)
+        }
         val req = JSONObject()
             .put("cmd", "prepare_track")
-            .put("track_id", trackId)
-            .put("duration_ms", durationMs)
+            .put("track_id", track.id)
+            .put("duration_ms", track.durationMs)
         if (preferHq != null) req.put("prefer_hq", preferHq)
         val data = invoke(req)
         return PreparedTrack(

@@ -70,6 +70,10 @@ jobs:
         with:
           workspaces: android/rust-core -> target
 
+      - name: Test Android Rust core
+        working-directory: android/rust-core
+        run: cargo test --locked -- --test-threads=1
+
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:

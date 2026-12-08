@@ -1,0 +1,134 @@
+use crate::api::external_import::{
+    parse_external_music_url, synthetic_imported_playlist_id, ExternalEntity, ExternalMusicLink,
+    ExternalPlatform, SpotifyKind,
+};
+use crate::api::{read_response_bytes_capped, SoundCloudClient};
+use serde_json::{json, Value};
+
+fn row(platform: ExternalPlatform, key: &str, title: &str, artist: &str, duration: u64) -> Value {
+    let provider = if platform == ExternalPlatform::Spotify { "spotify" } else { "youtube" };
+    let urn = format!("catalog:{provider}:{key}");
+    let namespace = if provider == "spotify" { ExternalPlatform::Spotify } else { ExternalPlatform::YouTubeMusic };
+    json!({"id": synthetic_imported_playlist_id(namespace, &urn), "urn": urn,
+        "title": title, "artist": artist, "duration_ms": duration})
+}
+
+async fn wiki(client: &SoundCloudClient, params: &[(&str, &str)]) -> Result<Value, String> {
+    let value = lookup(client, "https://www.wikidata.org/w/api.php?format=json", params).await?;
+    if value.get("error").is_some() { return Err("Catalog lookup failed".into()); }
+    Ok(value)
+}
+
+// Wikidata indexes a subset of the Spotify catalog. Exact track links skip this index.
+async fn spotify_search(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, String> {
+    let search = format!("haswbstatement:P2207 {q}");
+    let page = wiki(client, &[("action","query"), ("list","search"), ("srnamespace","0"),
+        ("srprop",""), ("srlimit","12"), ("srsearch",&search)]).await?;
+    let hits = page["query"]["search"].as_array().ok_or("Invalid catalog response")?;
+    let ids: Vec<_> = hits.iter().filter_map(|h| h["title"].as_str()).collect();
+    if ids.is_empty() { return Ok(vec![]); }
+    let entities = wiki(client, &[("action","wbgetentities"), ("ids",&ids.join("|")),
+        ("props","labels|descriptions|claims"), ("languages","en|vi")]).await?;
+    let mut results = vec![];
+    for id in ids {
+        let entity = &entities["entities"][id];
+        let Some(title) = entity.pointer("/labels/en/value").or_else(|| entity.pointer("/labels/vi/value")).and_then(Value::as_str) else { continue };
+        if let Some(claims) = entity["claims"]["P2207"].as_array() {
+            for claim in claims.iter().filter(|c| c["rank"] != "deprecated").take(3) {
+                if let Some(key) = claim.pointer("/mainsnak/datavalue/value").and_then(Value::as_str)
+                    .filter(|s| s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                    results.push(row(ExternalPlatform::Spotify, key, title,
+                        entity.pointer("/descriptions/en/value").and_then(Value::as_str).unwrap_or("Spotify"), 0));
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+pub async fn search(client: &SoundCloudClient, source: &str, query: &str, hl: &str) -> Result<Value, String> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 2048 { return Err("Invalid catalog query".into()); }
+    let tracks = if let Some(link) = parse_external_music_url(query) {
+        let (key, entity) = match &link {
+            ExternalMusicLink::Spotify { kind: SpotifyKind::Track, id } =>
+                (id, client.fetch_spotify_entity(SpotifyKind::Track, id).await?),
+            ExternalMusicLink::YouTubeTrack { video_id, .. } =>
+                (video_id, client.fetch_youtube_entity(&link).await?),
+            _ => return Err("Use a track link".into()),
+        };
+        let ExternalEntity::Track { platform, track } = entity else { return Err("Expected a track".into()) };
+        vec![row(platform, key, &track.title, &track.artist, track.duration_ms.unwrap_or(0))]
+    } else if source == "spotify" {
+        spotify_search(client, query).await?
+    } else {
+        client.search_ytm_songs(query, hl).await?.into_iter().take(20)
+            .map(|s| row(ExternalPlatform::YouTubeMusic, &s.video_id, &s.title, &s.artist, s.duration_ms)).collect()
+    };
+    Ok(json!({"tracks":tracks}))
+}
+
+const UNAVAILABLE: &str = "No verified full ad-free recording";
+
+async fn lookup(client: &SoundCloudClient, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+    let res = client.media_http.get(endpoint).query(params)
+        .header("User-Agent", "MotlySCL/2.3 (https://github.com/HouseOfBalance/Soundcloud_Rust)")
+        .timeout(std::time::Duration::from_secs(10)).send().await.map_err(|e| e.to_string())?;
+    if res.status().as_u16() == 404 { return Err(UNAVAILABLE.into()); }
+    let bytes = read_response_bytes_capped(res.error_for_status().map_err(|e| e.to_string())?, 512 * 1024).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn commons_file(relation: &Value) -> Option<String> {
+    if !matches!(relation["type"].as_str()?, "download for free" | "free streaming") { return None; }
+    let url = reqwest::Url::parse(relation.pointer("/url/resource")?.as_str()?).ok()?;
+    if url.host_str() != Some("commons.wikimedia.org") || url.scheme() != "https" { return None; }
+    let file = urlencoding::decode(url.path().strip_prefix("/wiki/File:")?).ok()?;
+    Some(format!("File:{file}"))
+}
+
+// Use a recording-level link, never a work/title match (covers and excerpts can share a title).
+pub async fn audio(client: &SoundCloudClient, urn: &str) -> Result<Value, String> {
+    let (source, id) = urn.strip_prefix("catalog:").and_then(|s| s.split_once(':')).ok_or("Invalid catalog ID")?;
+    let url = match source {
+        "spotify" if id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+            format!("https://open.spotify.com/track/{id}"),
+        "youtube" if id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+            format!("https://www.youtube.com/watch?v={id}"),
+        _ => return Err("Invalid catalog ID".into()),
+    };
+    let linked = lookup(client,"https://musicbrainz.org/ws/2/url", &[("fmt","json"),("resource",&url),("inc","recording-rels")]).await?;
+    let mut recordings = linked["relations"].as_array().ok_or(UNAVAILABLE)?.iter()
+        .filter_map(|r| r.pointer("/recording/id").and_then(Value::as_str));
+    let mbid = recordings.next().ok_or(UNAVAILABLE)?;
+    if recordings.any(|other| other != mbid) || mbid.len() != 36 || !mbid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(UNAVAILABLE.into());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let recording = lookup(client,&format!("https://musicbrainz.org/ws/2/recording/{mbid}"), &[("fmt","json"),("inc","url-rels")]).await?;
+    let duration = recording["length"].as_u64().filter(|&ms| ms > 0).ok_or(UNAVAILABLE)?;
+    let file = recording["relations"].as_array().ok_or(UNAVAILABLE)?.iter().find_map(commons_file).ok_or(UNAVAILABLE)?;
+    let info = lookup(client,"https://commons.wikimedia.org/w/api.php", &[("format","json"),("formatversion","2"),
+        ("action","query"),("titles",&file),("prop","imageinfo"),("iiprop","url|mime|extmetadata"),
+        ("iiextmetadatafilter","LicenseShortName")]).await?;
+    let item = info.pointer("/query/pages/0/imageinfo/0").ok_or(UNAVAILABLE)?;
+    let license = item.pointer("/extmetadata/LicenseShortName/value").and_then(Value::as_str);
+    if !matches!(license, Some("CC0" | "Public domain")) || !item["mime"].as_str().is_some_and(|s| s.starts_with("audio/") || s == "application/ogg") {
+        return Err(UNAVAILABLE.into());
+    }
+    let media = item["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok())
+        .filter(|u| u.scheme() == "https" && u.host_str() == Some("upload.wikimedia.org")).ok_or(UNAVAILABLE)?;
+    Ok(json!({"url":media.as_str(),"duration_ms":duration}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_accepts_recording_audio_links_on_commons() {
+        let rel = |kind, url| json!({"type":kind, "url":{"resource":url}});
+        assert_eq!(commons_file(&rel("download for free","https://commons.wikimedia.org/wiki/File:Full%20track.ogg")).as_deref(), Some("File:Full track.ogg"));
+        assert!(commons_file(&rel("official homepage","https://commons.wikimedia.org/wiki/File:T.ogg")).is_none());
+        assert!(commons_file(&rel("free streaming","https://commons.wikimedia.org.example/wiki/File:T.ogg")).is_none());
+    }
+}

@@ -592,10 +592,10 @@ class MediaPlaybackService : Service() {
 
         loadJob = serviceScope.launch {
             try {
-                val prepared = MotlyCore.prepareTrack(track.id, track.durationMs, config.preferHq)
+                val prepared = MotlyCore.prepareTrack(track, config.preferHq)
                 if (gen != loadGeneration) return@launch
 
-                val mp = createConfiguredMediaPlayer(prepared.localPath)
+                val mp = createConfiguredMediaPlayer(track, prepared)
                 if (gen != loadGeneration) {
                     mp.releaseSafe()
                     return@launch
@@ -657,21 +657,25 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private suspend fun createConfiguredMediaPlayer(localPath: String): MediaPlayer {
+    private suspend fun createConfiguredMediaPlayer(track: TrackModel, prepared: org.motlysuana.scl.core.PreparedTrack): MediaPlayer {
         var created: MediaPlayer? = null
         try {
             return withContext(Dispatchers.IO) {
-                val file = File(localPath)
-                if (!file.exists() || file.length() <= 0L) {
-                    throw IllegalStateException("Audio cache file missing")
-                }
                 val mp = MediaPlayer()
                 created = mp
                 mp.setAudioAttributes(audioAttributes)
-                FileInputStream(file).use { fis ->
-                    mp.setDataSource(fis.fd)
+                if (track.catalogSource != null) {
+                    mp.setDataSource(prepared.localPath)
+                } else {
+                    FileInputStream(File(prepared.localPath)).use { mp.setDataSource(it.fd) }
                 }
                 mp.prepare()
+                val durations = listOfNotNull(track.durationMs.takeIf { it > 0 }, prepared.resolvedDurationMs)
+                if (prepared.isPreview || durations.any { expected ->
+                        val tolerance = (expected / 50).coerceIn(500L, 5_000L)
+                        if (track.catalogSource != null) kotlin.math.abs(mp.duration.toLong() - expected) > tolerance
+                        else mp.duration in 1..34_000 && expected >= 45_000
+                    }) throw IllegalStateException("No verified full ad-free recording")
                 mp
             }
         } catch (t: Throwable) {
@@ -773,6 +777,7 @@ class MediaPlaybackService : Service() {
     private fun triggerSmartRadioAndPlayNext() {
         if (radioRefillJob?.isActive == true) return
         val snap = _state.value
+        if (snap.currentTrack?.catalogSource != null) { pausePlayback(); return }
         val generation = loadGeneration
         _state.value = snap.copy(isBuffering = true)
         radioRefillJob = serviceScope.launch {
@@ -805,7 +810,7 @@ class MediaPlaybackService : Service() {
         val generation = loadGeneration
 
         // Background Smart Radio queue refill ~18s before last track ends (works with screen OFF!)
-        if (config.autoplayRadio &&
+        if (config.autoplayRadio && snap.currentTrack?.catalogSource == null &&
             snap.repeatMode == PlaybackSnapshot.REPEAT_OFF &&
             snap.queueIndex >= snap.queue.lastIndex &&
             remainingMs <= 18_000L &&
@@ -847,8 +852,8 @@ class MediaPlaybackService : Service() {
         prebufferJob = serviceScope.launch {
             try {
                 val started = SystemClock.elapsedRealtime()
-                val prep = MotlyCore.prepareTrack(nextTrack.id, nextTrack.durationMs, config.preferHq)
-                val mp = createConfiguredMediaPlayer(prep.localPath)
+                val prep = MotlyCore.prepareTrack(nextTrack, config.preferHq)
+                val mp = createConfiguredMediaPlayer(nextTrack, prep)
                 val current = _state.value
                 val expectedIndex = computeNextQueueIndex(current, ignoreRepeatOne = false)
                 if (generation != loadGeneration || expectedIndex != nextIdx || current.queue.getOrNull(nextIdx)?.id != nextTrack.id) {

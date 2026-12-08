@@ -25,6 +25,7 @@ pub mod api;
 pub mod library;
 
 pub mod audio;
+mod catalog;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -392,30 +393,22 @@ async fn prepare_track_cached_or_stream(
 
     let outcome = state
         .client
-        .stream_track_from_offset(track_id, prefer_hq, 0.0, duration_secs, &sink)
+        .stream_track_from_offset(track_id, prefer_hq, 0.0, duration_secs, false, &sink)
         .await?;
 
     sync_client_id_if_updated(state, state.client.current_client_id().await);
 
     let is_preview = outcome.quality.is_preview() || guard.live.is_preview();
-    let target_path = if is_preview || !outcome.is_complete_from_zero {
-        cache.dir.join(format!("preview_{track_id}.tmp"))
-    } else {
-        cache.track_path(track_id)
-    };
-
     if is_preview || !outcome.is_complete_from_zero {
-        let _ = fs::remove_file(&target_path);
+        return Err("Full recording unavailable".into());
     }
-
+    let target_path = cache.track_path(track_id);
     sink.finalize_to(&target_path)?;
 
     guard.complete();
 
-    if !is_preview && outcome.is_complete_from_zero {
-        cache.write_quality(track_id, outcome.quality);
-        cache.enforce_limit(limit_mb, Some(track_id));
-    }
+    cache.write_quality(track_id, outcome.quality);
+    cache.enforce_limit(limit_mb, Some(track_id));
 
     let resolved_ms = outcome
         .resolved_duration_secs
@@ -497,6 +490,10 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
             Ok(json!({ "user": user }))
         }
 
+        "catalog_audio" => catalog::audio(&state.client, req["urn"].as_str().unwrap_or("")).await,
+        "search_catalog" => catalog::search(&state.client,
+            req["source"].as_str().unwrap_or(""), req["query"].as_str().unwrap_or(""),
+            req["hl"].as_str().unwrap_or("en")).await,
         "search_tracks" => {
             let query = req
                 .get("query")
@@ -615,6 +612,10 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 return Err("Empty URL".to_string());
             }
             let auto_save = req.get("auto_save").and_then(Value::as_bool).unwrap_or(true);
+            if crate::api::external_import::parse_external_music_url(&url).is_some_and(|l| !l.is_collection()) {
+                let catalog = catalog::search(&state.client, "", &url, "en").await?;
+                return Ok(json!({"kind": "track", "track": catalog["tracks"][0]}));
+            }
             let resolved = state.client.resolve_any_music_url(&url).await?;
             sync_client_id_if_updated(state, state.client.current_client_id().await);
 
@@ -1711,7 +1712,7 @@ pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeSubmit<'loca
     let req = serde_json::from_str::<Value>(&raw);
     let cancellable = matches!(
         req.as_ref().ok().and_then(|v| v["cmd"].as_str()),
-        Some("search_tracks" | "search_playlists" | "search_users" | "prepare_track" | "fetch_smart_radio"
+        Some("catalog_audio" | "search_catalog" | "search_tracks" | "search_playlists" | "search_users" | "prepare_track" | "fetch_smart_radio"
             | "fetch_lyrics" | "fetch_waveform" | "fetch_artist" | "fetch_playlist_tracks")
     );
     let (abort, registration) = AbortHandle::new_pair();

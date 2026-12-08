@@ -1213,6 +1213,7 @@ impl SoundCloudClient {
         prefer_hq: bool,
         start_offset_secs: f64,
         duration_hint_secs: f64,
+        allow_preview: bool,
         sink: &dyn StreamSink,
     ) -> Result<OffsetStreamOutcome, String> {
         let has_oauth_session =
@@ -1408,6 +1409,11 @@ impl SoundCloudClient {
             }
         }
 
+        if !allow_preview {
+            return Err(if track_is_snipped_or_go_plus {
+                "Full recording unavailable; preview playback is disabled".to_string()
+            } else { last_err });
+        }
         if let Some(preview_outcome) = self
             .try_stream_preview_fallback(
                 track_id,

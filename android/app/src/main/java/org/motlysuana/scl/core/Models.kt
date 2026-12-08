@@ -18,6 +18,12 @@ data class TrackModel(
     val isGoPlus: Boolean,
     val liked: Boolean
 ) {
+    val catalogSource: String? get() = when {
+        urn.startsWith("catalog:youtube:") -> "YouTube"
+        urn.startsWith("catalog:spotify:") -> "Spotify"
+        else -> null
+    }
+
     fun hdArtworkUrl(): String? {
         val raw = artworkUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         for (tok in listOf("-t200x200.", "-large.", "-t300x300.", "-badge.")) {

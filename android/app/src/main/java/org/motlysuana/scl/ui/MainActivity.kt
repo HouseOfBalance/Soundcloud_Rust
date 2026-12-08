@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity() {
     private var searchUsersList: List<UserProfileModel> = emptyList()
     private var searchHasMore = false
     private var searchLoading = false
+    private var searchJob: Job? = null
     private var searchNeedsRender = true
 
     // Library state
@@ -1339,6 +1340,7 @@ class MainActivity : AppCompatActivity() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
+                    searchQuery = s?.toString().orEmpty()
                     clearBtn?.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                 }
             })
@@ -1353,6 +1355,8 @@ class MainActivity : AppCompatActivity() {
             contentDesc = if (isVi) "Xóa từ khóa" else "Clear search"
         ) {
             searchQuery = ""
+            searchJob?.cancel()
+            searchLoading = false
             searchTracksList = emptyList()
             searchPlaylistsList = emptyList()
             searchUsersList = emptyList()
@@ -1395,6 +1399,10 @@ class MainActivity : AppCompatActivity() {
         val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         if (searchMode != 2) {
+            if (searchMode == 0) chipsRow.addView(makeChipTextView(this, "Spotify", searchSource == "spotify") {
+                searchSource = "spotify"
+                if (searchQuery.isNotBlank()) triggerSearchOrLink(reset = true) else renderSearchTab()
+            })
             chipsRow.addView(makeChipTextView(this, str.sourceYtm, searchSource == "yt_music") {
                 searchSource = "yt_music"
                 saveConfigPatchQuiet(JSONObject().put("search_source", "yt_music"))
@@ -1427,6 +1435,7 @@ class MainActivity : AppCompatActivity() {
         modeSpecs.forEachIndexed { idx, (lbl, ic) ->
             chipsRow.addView(makeChipTextView(this, lbl, searchMode == idx, leadingIcon = ic) {
                 searchMode = idx
+                if (idx != 0 && searchSource == "spotify") searchSource = "yt_music"
                 renderSearchTab()
                 if (searchQuery.isNotEmpty()) triggerSearchOrLink(reset = true)
             }.apply {
@@ -1438,6 +1447,17 @@ class MainActivity : AppCompatActivity() {
         }
         chipsScroll.addView(chipsRow)
         topBox.addView(chipsScroll)
+        if (searchMode == 0 && searchSource != "soundcloud") {
+            topBox.addView(TextView(this).apply {
+                text = when {
+                    searchSource == "spotify" && isVi -> "Tìm qua Wikidata hoặc dán link Spotify. Nguồn phát: bản tự do trên Wikimedia Commons."
+                    searchSource == "spotify" -> "Search the Wikidata index or paste a Spotify link. Audio source: free recordings on Wikimedia Commons."
+                    isVi -> "Tìm trên YouTube Music. Nguồn phát: bản tự do trên Wikimedia Commons."
+                    else -> "Search YouTube Music. Audio source: free recordings on Wikimedia Commons."
+                }
+                setTextColor(UiColors.TEXT_SECONDARY)
+            })
+        }
         searchRoot.addView(topBox)
 
         val isEmptyResult = when (searchMode) {
@@ -1493,6 +1513,10 @@ class MainActivity : AppCompatActivity() {
     private fun triggerSearchOrLink(reset: Boolean) {
         val q = searchQuery.trim()
         if (q.isEmpty()) return
+        if (reset) {
+            searchJob?.cancel()
+            searchLoading = false
+        }
         if (reset && MotlyCore.looksLikeMusicUrl(q)) {
             resolveAndOpenMusicLink(q)
             return
@@ -1507,10 +1531,15 @@ class MainActivity : AppCompatActivity() {
         }
         renderSearchTab()
 
-        uiScope.launch {
+        searchJob = uiScope.launch {
             try {
                 when (searchMode) {
                     0 -> {
+                        if (searchSource == "spotify" || searchSource == "yt_music") {
+                            searchTracksList = MotlyCore.searchCatalog(q, searchSource, isVi)
+                            searchHasMore = false
+                            return@launch
+                        }
                         val offset = if (reset) 0 else searchTracksList.size
                         val (tracks, hasMore, blocked) =
                             MotlyCore.searchTracks(q, searchSource, offset, 20)
@@ -1532,11 +1561,15 @@ class MainActivity : AppCompatActivity() {
                         searchHasMore = hasMore
                     }
                 }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
             } catch (e: Throwable) {
                 toast(e.message ?: "Search failed")
             } finally {
-                searchLoading = false
-                renderSearchTab()
+                if (isActive) {
+                    searchLoading = false
+                    renderSearchTab()
+                }
             }
         }
     }
@@ -2486,7 +2519,7 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
-        svc.playQueue(tracks, startIndex, prefillSmartRadioForSingle = singleSmartRadio)
+        svc.playQueue(tracks, startIndex, prefillSmartRadioForSingle = singleSmartRadio && tracks.firstOrNull()?.catalogSource == null)
     }
 
     private fun onPlaybackSnapshotChanged(snap: PlaybackSnapshot) {
@@ -2498,7 +2531,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             miniPlayerCard.visibility = View.VISIBLE
             if (miniTitle.text != cur.title) miniTitle.text = cur.title
-            val subtitle = if (snap.qualityBadge.isEmpty()) cur.artist else "${cur.artist} · ${snap.qualityBadge}"
+            val subtitle = when {
+                snap.lastError == "No verified full ad-free recording" -> if (isVi) "Chưa có bản đầy đủ được phép phát không quảng cáo" else snap.lastError
+                snap.lastError != null -> snap.lastError
+                snap.qualityBadge.isEmpty() -> cur.artist
+                else -> "${cur.artist} · ${snap.qualityBadge}"
+            }
             if (miniSub.text != subtitle) miniSub.text = subtitle
 
             if (lastMiniPlayingState != snap.isPlaying) {
@@ -2577,6 +2615,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openTrackMenu(track: TrackModel, removeFromPlaylistId: Long? = null) {
+        if (track.catalogSource != null) {
+            android.app.AlertDialog.Builder(this).setTitle(track.title)
+                .setMessage(if (isVi) "Danh mục: ${track.catalogSource}. MotlySCL chỉ phát khi tìm được bản thu đầy đủ, có quyền phát không quảng cáo trên Wikimedia Commons."
+                    else "Catalog: ${track.catalogSource}. Playback requires a verified full, freely playable recording on Wikimedia Commons.")
+                .setPositiveButton(android.R.string.ok, null).show()
+            return
+        }
         val isPinned = pinnedIds.contains(track.id)
         SheetsAndDialogs.showTrackOptionsSheet(
             context = this,
