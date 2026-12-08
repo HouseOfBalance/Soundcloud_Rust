@@ -490,7 +490,7 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
             Ok(json!({ "user": user }))
         }
 
-        "catalog_audio" => catalog::audio(&state.client, req["urn"].as_str().unwrap_or("")).await,
+        "catalog_audio" => catalog::audio(&state.client, &req).await,
         "search_catalog" => catalog::search(&state.client,
             req["source"].as_str().unwrap_or(""), req["query"].as_str().unwrap_or(""),
             req["hl"].as_str().unwrap_or("en")).await,

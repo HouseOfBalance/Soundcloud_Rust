@@ -276,8 +276,8 @@ object MotlyCore {
         preferHq: Boolean? = null
     ): PreparedTrack {
         if (track.catalogSource != null) {
-            val audio = invoke(JSONObject().put("cmd", "catalog_audio").put("urn", track.urn))
-            return PreparedTrack(audio.getString("url"), "Wikimedia Commons", false,
+            val audio = invoke(track.toJson().put("cmd", "catalog_audio"))
+            return PreparedTrack(audio.getString("url"), audio.getString("source"), false,
                 audio.getLong("duration_ms"), false, 0L)
         }
         val req = JSONObject()

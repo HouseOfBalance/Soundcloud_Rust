@@ -69,6 +69,7 @@ class NowPlayingDialog(
     private lateinit var hdCoverView: ImageView
     private lateinit var titleTv: TextView
     private lateinit var artistTv: TextView
+    private lateinit var playlistAction: View
 
     private lateinit var likeActionBox: LinearLayout
     private lateinit var likeActionIcon: ImageView
@@ -364,6 +365,7 @@ class NowPlayingDialog(
         val addTriple = buildActionCell(IconId.PLUS, "Playlist") {
             latestSnapshot.currentTrack?.let(onAddToPlaylist)
         }
+        playlistAction = addTriple.first
 
         val sleepTriple = buildActionCell(IconId.MOON, if (isVi) "Hẹn giờ" else "Sleep", isLast = true) {
             onOpenSleepTimer()
@@ -714,7 +716,7 @@ class NowPlayingDialog(
         updatePlaybackProgress(snap)
 
         if (controlsPinned != pinned || controlsInVietnamese != isVi ||
-            previous.currentTrack != track || previous.qualityBadge != snap.qualityBadge ||
+            previous.currentTrack != track || previous.qualityBadge != snap.qualityBadge || previous.lastError != snap.lastError ||
             previous.isBuffering != snap.isBuffering || previous.isPlaying != snap.isPlaying ||
             previous.shuffle != snap.shuffle || previous.repeatMode != snap.repeatMode ||
             previous.sleepEndOfTrack != snap.sleepEndOfTrack ||
@@ -742,8 +744,14 @@ class NowPlayingDialog(
         val ctx = context
 
         titleTv.text = track.title
-        artistTv.text = track.artist
+        artistTv.text = if (snap.lastError == "No verified full ad-free recording" && isVi)
+            "Chưa có bản đầy đủ được phép phát không quảng cáo" else snap.lastError ?: track.artist
+        val scActions = if (track.catalogSource == null) View.VISIBLE else View.GONE
+        likeActionBox.visibility = scActions
+        pinActionBox.visibility = scActions
+        playlistAction.visibility = scActions
         qualityBadgeTv.text = when {
+            snap.lastError != null -> if (isVi) "Chưa phát được" else "Unavailable"
             snap.isBuffering -> if (isVi) "ĐANG TẢI…" else "BUFFERING…"
             snap.qualityBadge.isNotEmpty() -> snap.qualityBadge
             pinned -> "OFFLINE"
@@ -875,7 +883,7 @@ class NowPlayingDialog(
         lyricsHintTv.visibility = View.GONE
         lyricsAdapter.submitPlain(emptyList())
 
-        scope.launch {
+        if (track.catalogSource == null) scope.launch {
             try {
                 val bars = MotlyCore.fetchWaveform(track.id)
                 if (lastLoadedTrackId == track.id && bars.isNotEmpty()) {

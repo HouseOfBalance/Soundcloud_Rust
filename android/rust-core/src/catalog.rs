@@ -87,8 +87,31 @@ fn commons_file(relation: &Value) -> Option<String> {
     Some(format!("File:{file}"))
 }
 
-// Use a recording-level link, never a work/title match (covers and excerpts can share a title).
-pub async fn audio(client: &SoundCloudClient, urn: &str) -> Result<Value, String> {
+fn recording_key(title: &str, artist: &str) -> (String, Vec<String>) {
+    let title = title.to_lowercase().replace("(ft. ", "(feat. ");
+    let (name, guests) = title.split_once(" (feat. ").unwrap_or((&title, ""));
+    let mut credits: Vec<_> = artist.split(',').chain(guests.trim_end_matches(')').split(','))
+        .map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    credits.sort_unstable();
+    credits.dedup();
+    (name.trim().to_owned(), credits)
+}
+
+fn public_recording(item: &Value, key: &(String, Vec<String>), expected_ms: u64) -> Option<Value> {
+    if item["is_streamable"] != true || item["is_stream_gated"] != false
+        || item["is_available"] != true || !item.pointer("/access/stream")?.as_bool()?
+        || !item.pointer("/user/is_verified")?.as_bool()? { return None; }
+    let candidate = recording_key(item["title"].as_str()?, item.pointer("/user/name")?.as_str()?);
+    let duration_ms = item["duration"].as_u64()?.checked_mul(1000)?;
+    let id = item["id"].as_str()?;
+    if candidate != *key || expected_ms == 0 || duration_ms.abs_diff(expected_ms) > 2000
+        || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) { return None; }
+    Some(json!({"source":"Audius", "duration_ms":duration_ms,
+        "url":format!("https://api.audius.co/v1/tracks/{id}/stream?app_name=MotlySCL")}))
+}
+
+pub async fn audio(client: &SoundCloudClient, req: &Value) -> Result<Value, String> {
+    let urn = req["urn"].as_str().unwrap_or("");
     let (source, id) = urn.strip_prefix("catalog:").and_then(|s| s.split_once(':')).ok_or("Invalid catalog ID")?;
     let url = match source {
         "spotify" if id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()) =>
@@ -97,7 +120,24 @@ pub async fn audio(client: &SoundCloudClient, urn: &str) -> Result<Value, String
             format!("https://www.youtube.com/watch?v={id}"),
         _ => return Err("Invalid catalog ID".into()),
     };
-    let linked = lookup(client,"https://musicbrainz.org/ws/2/url", &[("fmt","json"),("resource",&url),("inc","recording-rels")]).await?;
+    let mut track = req.clone();
+    if req["duration_ms"].as_u64().unwrap_or(0) == 0 {
+        if let Ok(result) = search(client, source, &url, "en").await {
+            track = result["tracks"][0].clone();
+        }
+    }
+    if let (Some(title), Some(artist), Some(ms)) = (track["title"].as_str(), track["artist"].as_str(), track["duration_ms"].as_u64().filter(|ms| *ms > 0)) {
+        let key = recording_key(title, artist);
+        let query = format!("{} {}",key.0, artist.split(',').next().unwrap_or(artist));
+        if let Ok(page) = lookup(client, "https://api.audius.co/v1/tracks/search",
+            &[("query",&query),("limit","12"),("app_name","MotlySCL")]).await {
+            let mut matches = page["data"].as_array().into_iter().flatten().filter_map(|t| public_recording(t, &key, ms));
+            if let Some(recording) = matches.next() {
+                if matches.next().is_none() { return Ok(recording); }
+            }
+        }
+    }
+    let linked = lookup(client,"https://musicbrainz.org/ws/2/url/", &[("fmt","json"),("resource",&url),("inc","recording-rels")]).await?;
     let mut recordings = linked["relations"].as_array().ok_or(UNAVAILABLE)?.iter()
         .filter_map(|r| r.pointer("/recording/id").and_then(Value::as_str));
     let mbid = recordings.next().ok_or(UNAVAILABLE)?;
@@ -118,12 +158,25 @@ pub async fn audio(client: &SoundCloudClient, urn: &str) -> Result<Value, String
     }
     let media = item["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok())
         .filter(|u| u.scheme() == "https" && u.host_str() == Some("upload.wikimedia.org")).ok_or(UNAVAILABLE)?;
-    Ok(json!({"url":media.as_str(),"duration_ms":duration}))
+    Ok(json!({"url":media.as_str(),"source":"Wikimedia Commons","duration_ms":duration}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verified_artist_full_audio_only() {
+        let mut item = json!({"title":"Next To You (ft. Emerson Leif)","user":{"name":"RAC","is_verified":true},
+            "id":"n1zqQ","duration":200,"is_available":true,"is_streamable":true,"is_stream_gated":false,"access":{"stream":true}});
+        let key = recording_key("Next To You", "RAC, Emerson Leif");
+        assert!(public_recording(&item,&key,199500).is_some());
+        assert!(public_recording(&item,&recording_key("Next To You (Live)", "RAC, Emerson Leif"),199500).is_none());
+        item["duration"] = json!(29);
+        assert!(public_recording(&item,&key,199500).is_none());
+        item["duration"] = json!(200);
+        item["is_stream_gated"] = json!(true);
+        assert!(public_recording(&item,&key,199500).is_none());
+    }
     #[test]
     fn only_accepts_recording_audio_links_on_commons() {
         let rel = |kind, url| json!({"type":kind, "url":{"resource":url}});

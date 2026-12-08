@@ -1450,10 +1450,10 @@ class MainActivity : AppCompatActivity() {
         if (searchMode == 0 && searchSource != "soundcloud") {
             topBox.addView(TextView(this).apply {
                 text = when {
-                    searchSource == "spotify" && isVi -> "Tìm qua Wikidata hoặc dán link Spotify. Nguồn phát: bản tự do trên Wikimedia Commons."
-                    searchSource == "spotify" -> "Search the Wikidata index or paste a Spotify link. Audio source: free recordings on Wikimedia Commons."
-                    isVi -> "Tìm trên YouTube Music. Nguồn phát: bản tự do trên Wikimedia Commons."
-                    else -> "Search YouTube Music. Audio source: free recordings on Wikimedia Commons."
+                    searchSource == "spotify" && isVi -> "Tìm qua Wikidata hoặc dán link Spotify. Bản đầy đủ phát từ Audius hoặc Wikimedia Commons."
+                    searchSource == "spotify" -> "Search the Wikidata index or paste a Spotify link. Full recordings play from Audius or Wikimedia Commons."
+                    isVi -> "Tìm trên YouTube Music. Bản đầy đủ phát từ Audius hoặc Wikimedia Commons."
+                    else -> "Search YouTube Music. Full recordings play from Audius or Wikimedia Commons."
                 }
                 setTextColor(UiColors.TEXT_SECONDARY)
             })
@@ -2617,8 +2617,8 @@ class MainActivity : AppCompatActivity() {
     private fun openTrackMenu(track: TrackModel, removeFromPlaylistId: Long? = null) {
         if (track.catalogSource != null) {
             android.app.AlertDialog.Builder(this).setTitle(track.title)
-                .setMessage(if (isVi) "Danh mục: ${track.catalogSource}. MotlySCL chỉ phát khi tìm được bản thu đầy đủ, có quyền phát không quảng cáo trên Wikimedia Commons."
-                    else "Catalog: ${track.catalogSource}. Playback requires a verified full, freely playable recording on Wikimedia Commons.")
+                .setMessage(if (isVi) "Tìm thấy trên ${track.catalogSource}. MotlySCL kiểm tra bản đầy đủ trên Audius và Wikimedia Commons khi bấm Phát."
+                    else "Found on ${track.catalogSource}. MotlySCL checks for a full recording on Audius and Wikimedia Commons when you press Play.")
                 .setPositiveButton(android.R.string.ok, null).show()
             return
         }
