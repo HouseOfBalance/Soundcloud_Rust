@@ -1450,8 +1450,8 @@ class MainActivity : AppCompatActivity() {
         if (searchMode == 0 && searchSource != "soundcloud") {
             topBox.addView(TextView(this).apply {
                 text = when {
-                    searchSource == "spotify" && isVi -> "Tìm qua Wikidata hoặc dán link Spotify. Bản đầy đủ phát từ Audius hoặc Wikimedia Commons."
-                    searchSource == "spotify" -> "Search the Wikidata index or paste a Spotify link. Full recordings play from Audius or Wikimedia Commons."
+                    searchSource == "spotify" && isVi -> "Tìm trang bài hát Spotify hoặc dán link bài. Nguồn phát: Audius hoặc Wikimedia Commons."
+                    searchSource == "spotify" -> "Search public Spotify track pages or paste a track link. Audio sources: Audius and Wikimedia Commons."
                     isVi -> "Tìm trên YouTube Music. Bản đầy đủ phát từ Audius hoặc Wikimedia Commons."
                     else -> "Search YouTube Music. Full recordings play from Audius or Wikimedia Commons."
                 }
@@ -2532,7 +2532,7 @@ class MainActivity : AppCompatActivity() {
             miniPlayerCard.visibility = View.VISIBLE
             if (miniTitle.text != cur.title) miniTitle.text = cur.title
             val subtitle = when {
-                snap.lastError == "No verified full ad-free recording" -> if (isVi) "Chưa có bản đầy đủ được phép phát không quảng cáo" else snap.lastError
+                snap.lastError == "No verified full ad-free recording" -> if (isVi) "Chưa tìm thấy bản đầy đủ không quảng cáo từ nguồn phát" else "Full ad-free copy unavailable from playback sources"
                 snap.lastError != null -> snap.lastError
                 snap.qualityBadge.isEmpty() -> cur.artist
                 else -> "${cur.artist} · ${snap.qualityBadge}"

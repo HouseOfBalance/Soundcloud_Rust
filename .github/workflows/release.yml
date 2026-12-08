@@ -80,6 +80,11 @@ jobs:
         working-directory: android/rust-core
         run: cargo test public_catalog_playback_smoke -- --ignored
 
+      - name: Probe Spotify discovery with a Vietnamese title and artist
+        if: github.event_name == 'push'
+        working-directory: android/rust-core
+        run: cargo test spotify_osad_search_smoke -- --ignored
+
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:

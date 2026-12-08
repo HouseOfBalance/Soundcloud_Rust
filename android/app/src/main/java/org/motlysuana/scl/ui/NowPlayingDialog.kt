@@ -744,8 +744,10 @@ class NowPlayingDialog(
         val ctx = context
 
         titleTv.text = track.title
-        artistTv.text = if (snap.lastError == "No verified full ad-free recording" && isVi)
-            "Chưa có bản đầy đủ được phép phát không quảng cáo" else snap.lastError ?: track.artist
+        artistTv.text = if (snap.lastError == "No verified full ad-free recording" && track.catalogSource != null)
+            if (isVi) "Tìm thấy trên ${track.catalogSource}. Chưa tìm được bản đầy đủ không quảng cáo trên Audius hoặc Wikimedia Commons."
+            else "Found on ${track.catalogSource}. No full ad-free copy found on Audius or Wikimedia Commons."
+        else snap.lastError ?: track.artist
         val scActions = if (track.catalogSource == null) View.VISIBLE else View.GONE
         likeActionBox.visibility = scActions
         pinActionBox.visibility = scActions

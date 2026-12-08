@@ -20,7 +20,7 @@ async fn wiki(client: &SoundCloudClient, params: &[(&str, &str)]) -> Result<Valu
 }
 
 // Wikidata indexes a subset of the Spotify catalog. Exact track links skip this index.
-async fn spotify_search(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, String> {
+async fn spotify_wikidata(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, String> {
     let search = format!("haswbstatement:P2207 {q}");
     let page = wiki(client, &[("action","query"), ("list","search"), ("srnamespace","0"),
         ("srprop",""), ("srlimit","12"), ("srsearch",&search)]).await?;
@@ -44,6 +44,60 @@ async fn spotify_search(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>
         }
     }
     Ok(results)
+}
+
+fn spotify_result_ids(html: &str) -> Vec<String> {
+    static HREF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r#"(?i)\bhref=["']([^"'<> ]+)["']"#).unwrap());
+    let mut ids = Vec::new();
+    for hit in HREF.captures_iter(html) {
+        let href = hit[1].replace("&amp;", "&");
+        let base = reqwest::Url::parse("https://html.duckduckgo.com").unwrap();
+        let Ok(url) = base.join(&href) else { continue };
+        let target = if matches!(url.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com")) && url.path() == "/l/" {
+            url.query_pairs().find(|(k, _)| k == "uddg").and_then(|(_,v)| reqwest::Url::parse(&v).ok())
+        } else { Some(url) };
+        let Some(target) = target.filter(|u| u.scheme() == "https" && u.host_str() == Some("open.spotify.com")) else { continue };
+        if let Some(ExternalMusicLink::Spotify { kind: SpotifyKind::Track, id }) = parse_external_music_url(target.as_str()) {
+            if id.len() == 22 && id.bytes().all(|c| c.is_ascii_alphanumeric()) && !ids.contains(&id) {
+                ids.push(id);
+                if ids.len() == 5 { break; }
+            }
+        }
+    }
+    ids
+}
+
+async fn spotify_web(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, String> {
+    use futures_util::{stream, StreamExt};
+    let response = client.media_http.get("https://html.duckduckgo.com/html/")
+        .query(&[("q", format!("site:open.spotify.com/track {q}"))])
+        .header("User-Agent", "MotlySCL/2.3 (https://github.com/HouseOfBalance/Soundcloud_Rust)")
+        .timeout(std::time::Duration::from_secs(8)).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+    let bytes = read_response_bytes_capped(response, 256 * 1024).await?;
+    let html = String::from_utf8_lossy(&bytes);
+    let ids = spotify_result_ids(&html);
+    if ids.is_empty() && !html.contains("no-results") { return Err("Spotify search index unavailable".into()); }
+    let mut pending = stream::iter(ids).map(|id| async move {
+        let entity = client.fetch_spotify_entity(SpotifyKind::Track, &id).await?;
+        let ExternalEntity::Track { platform, track } = entity else { return Err("Expected a Spotify track".to_owned()) };
+        Ok(row(platform, &id, &track.title, &track.artist, track.duration_ms.unwrap_or(0)))
+    }).buffered(2);
+    let mut rows = Vec::new();
+    let mut error = None;
+    while let Some(result) = pending.next().await {
+        match result { Ok(track) => rows.push(track), Err(e) => error = Some(e) }
+    }
+    if rows.is_empty() { if let Some(e) = error { return Err(e); } }
+    Ok(rows)
+}
+
+async fn spotify_search(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, String> {
+    let web = spotify_web(client, q).await;
+    if web.as_ref().is_ok_and(|v| !v.is_empty()) { return web; }
+    let wiki = spotify_wikidata(client, q).await?;
+    if wiki.is_empty() { web } else { Ok(wiki) }
 }
 
 pub async fn search(client: &SoundCloudClient, source: &str, query: &str, hl: &str) -> Result<Value, String> {
@@ -168,6 +222,23 @@ pub async fn audio(client: &SoundCloudClient, req: &Value) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spotify_public_results_preserve_rank_and_ignore_albums_and_foreign_hosts() {
+        let html = r#"<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F3vazRRgWcQXqWVmD0PJejS&amp;rut=foo">OSAD</a>
+         <a href="https://open.spotify.com/intl-vi/track/3vazRRgWcQXqWVmD0PJejS">same</a>
+         <a href="https://open.spotify.com/album/0eZwcNtXmJJ9fthH4TTx6N">album</a>
+         <a href="https://open.spotify.com.example/track/4HdDkPNPLRocuECtgCPFq1">wrong host</a>"#;
+        assert_eq!(spotify_result_ids(html), vec!["3vazRRgWcQXqWVmD0PJejS"]);
+    }
+    #[tokio::test]
+    #[ignore = "requires live search index and Spotify metadata"]
+    async fn spotify_osad_search_smoke() {
+        let client = SoundCloudClient::new(None, None).unwrap();
+        let tracks = spotify_search(&client, "Như một người dưng của OSAD").await.unwrap();
+        assert!(tracks.iter().any(|t| t["title"] == "Như Một Người Rưng"
+            && t["artist"].as_str().unwrap_or("").to_lowercase().contains("osad")
+            && t["duration_ms"].as_u64().unwrap_or(0) > 150_000));
+    }
     #[tokio::test]
     #[ignore = "requires the live YouTube Music and Audius catalogs"]
     async fn public_catalog_playback_smoke() {
