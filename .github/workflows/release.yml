@@ -74,6 +74,12 @@ jobs:
         working-directory: android/rust-core
         run: cargo test -- --test-threads=1
 
+      - name: Probe live YouTube Music search and full Audius stream
+        if: github.event_name == 'push'
+        continue-on-error: true
+        working-directory: android/rust-core
+        run: cargo test public_catalog_playback_smoke -- --ignored
+
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:

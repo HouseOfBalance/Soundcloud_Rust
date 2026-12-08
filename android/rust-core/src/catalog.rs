@@ -53,8 +53,12 @@ pub async fn search(client: &SoundCloudClient, source: &str, query: &str, hl: &s
         let (key, entity) = match &link {
             ExternalMusicLink::Spotify { kind: SpotifyKind::Track, id } =>
                 (id, client.fetch_spotify_entity(SpotifyKind::Track, id).await?),
-            ExternalMusicLink::YouTubeTrack { video_id, .. } =>
-                (video_id, client.fetch_youtube_entity(&link).await?),
+            ExternalMusicLink::YouTubeTrack { video_id, .. } => {
+                let song = ExternalMusicLink::YouTubeTrack {
+                    platform: ExternalPlatform::YouTubeMusic, video_id: video_id.clone(),
+                };
+                (video_id, client.fetch_youtube_entity(&song).await?)
+            }
             _ => return Err("Use a track link".into()),
         };
         let ExternalEntity::Track { platform, track } = entity else { return Err("Expected a track".into()) };
@@ -164,6 +168,22 @@ pub async fn audio(client: &SoundCloudClient, req: &Value) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires the live YouTube Music and Audius catalogs"]
+    async fn public_catalog_playback_smoke() {
+        let client = SoundCloudClient::new(None, None).unwrap();
+        let found = search(&client, "youtube", "RAC Emerson Leif Next To You", "en").await.unwrap();
+        let song = found["tracks"].as_array().unwrap().iter()
+            .find(|t| t["urn"] == "catalog:youtube:7m7egZYV__Q").expect("canonical search result");
+        let media = audio(&client, song).await.unwrap();
+        assert_eq!(media["source"], "Audius");
+        assert!(media["duration_ms"].as_u64().unwrap().abs_diff(200_000) < 3000);
+        let response = client.media_http.get(media["url"].as_str().unwrap())
+            .header("Range", "bytes=-128").send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert!(response.headers()["content-type"].to_str().unwrap().starts_with("audio/"));
+        assert_eq!(read_response_bytes_capped(response, 128).await.unwrap().len(), 128);
+    }
     #[test]
     fn verified_artist_full_audio_only() {
         let mut item = json!({"title":"Next To You (ft. Emerson Leif)","user":{"name":"RAC","is_verified":true},
