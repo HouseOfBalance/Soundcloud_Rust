@@ -550,6 +550,7 @@ pub fn url_encode(input: &str) -> String {
 }
 
 /// Pure-Rust RFC 3986 percent-decoder validating UTF-8 output.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn url_decode(input: &str) -> Result<String, std::string::FromUtf8Error> {
     #[inline]
     fn hex_val(b: u8) -> Option<u8> {

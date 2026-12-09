@@ -398,6 +398,7 @@ impl AppConfig {
         crate::api::adblock::apply_config(self.adblock_enabled, self.hide_preview_tracks);
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn sanitize(&mut self) {
         self.oauth_token = self
             .oauth_token

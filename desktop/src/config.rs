@@ -6,8 +6,7 @@ use directories::ProjectDirs;
 pub use crate::config_shared::{
     backup_corrupt_config_if_nonempty, extract_smart_token, is_dpapi_envelope,
     normalize_oauth_api_host, normalize_oauth_token, probe_dir_writable,
-    resolve_writable_cache_dir_with, AccentMode, AppConfig, BackdropStyle, DEFAULT_CACHE_LIMIT_MB,
-    MAX_CACHE_LIMIT_MB, MIN_CACHE_LIMIT_MB,
+    resolve_writable_cache_dir_with, AccentMode, AppConfig, BackdropStyle,
 };
 
 fn clear_readonly_if_needed(path: &Path) {
@@ -173,6 +172,7 @@ impl AppConfig {
         (cfg, explicit_low_spec)
     }
 
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Self {
         Self::load_with_low_spec_presence(path).0
     }
@@ -209,6 +209,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_shared::{DEFAULT_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB, MIN_CACHE_LIMIT_MB};
     use crate::i18n::Language;
     use std::sync::atomic::{AtomicU64, Ordering};
 

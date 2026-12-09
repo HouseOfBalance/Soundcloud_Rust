@@ -324,6 +324,7 @@ fn quality_for_transcoding(t: &Transcoding) -> StreamQuality {
 
 /// Parses an HLS `.m3u8` playlist preserving exact `#EXTINF` timestamps, `#EXT-X-MEDIA-SEQUENCE`,
 /// and per-segment `#EXT-X-KEY` encryption directives for instant segment seeking and AES-128 decrypt.
+#[cfg(test)]
 pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
     parse_m3u8_timed_with_raw(content, None, base_url)
 }
