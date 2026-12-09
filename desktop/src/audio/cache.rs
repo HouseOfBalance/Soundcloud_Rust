@@ -580,6 +580,12 @@ impl GrowingReader {
                 }
                 _ => {}
             }
+            // Slow path only: before blocking on Condvar, flush any <16 KB tail sitting in BufWriter.
+            let _ = self.live.flush_pending();
+            let have = self.live.written();
+            if have >= want {
+                return Ok(have);
+            }
             let stall_limit = self.live.read_timeout();
             if started.elapsed() >= stall_limit {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
@@ -679,10 +685,14 @@ impl Seek for GrowingReader {
         }
         let target_u64 = target as u64;
         if self.live.is_running() && target_u64 > self.live.written().saturating_add(64 * 1024) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "seek target beyond buffered prefix",
-            ));
+            let _ = self.live.flush_pending();
+            if self.live.is_running() && target_u64 > self.live.written().saturating_add(64 * 1024)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "seek target beyond buffered prefix",
+                ));
+            }
         }
         self.pos = target_u64;
         Ok(self.pos)

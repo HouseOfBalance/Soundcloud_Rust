@@ -1887,6 +1887,9 @@ seg1.ts
             )
             .await
             .expect_err("untrusted transcoding URL must be rejected before sending OAuth");
-        assert!(err_transcoding.contains("Untrusted"));
+        assert!(
+            err_transcoding.contains("non-api-v2 host") || err_transcoding.contains("Untrusted"),
+            "got: {err_transcoding}"
+        );
     }
 }

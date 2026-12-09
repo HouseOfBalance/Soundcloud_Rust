@@ -768,6 +768,13 @@ pub fn canonical_song_signature(title: &str, artist: &str) -> String {
     }
     let no_hash = strip_alphabetic_hashtags(&low);
     let artist_parts = extract_artist_collaborators(artist);
+    let raw_clauses = split_clause_segments(&no_hash);
+    let raw_tail_had_song_markers = raw_clauses.len() >= 2
+        && raw_clauses[1..].iter().any(|seg| {
+            let no_b = strip_version_and_credit_brackets(seg, &artist_parts);
+            let cleaned = strip_inline_feat_and_prod(&no_b);
+            cleaned.trim() != seg.trim() || is_version_or_promo_segment(&cleaned)
+        });
     let no_brackets = strip_version_and_credit_brackets(&no_hash, &artist_parts);
 
     let mut segments: Vec<String> = split_clause_segments(&no_brackets)
@@ -793,12 +800,15 @@ pub fn canonical_song_signature(title: &str, artist: &str) -> String {
         segments.remove(0);
     }
 
-    // Strip leading `{artist} - ...` or trailing `... - {artist}` (only when a clause actually matches the uploader/artist!).
+    // Strip leading `{artist} - ...` or trailing `... - {artist}` when matching `artist_parts`,
+    // or strip a short leading `{performer} - {title (Official MV / Live / ft. ...)}` prefix on repost channels.
     if segments.len() >= 2 {
         if segment_matches_artist(&segments[0], &artist_parts) {
             segments.remove(0);
         } else if segment_matches_artist(&segments[segments.len() - 1], &artist_parts) {
             segments.pop();
+        } else if raw_tail_had_song_markers && segments[0].split_whitespace().count() <= 6 {
+            segments.remove(0);
         }
     }
 
