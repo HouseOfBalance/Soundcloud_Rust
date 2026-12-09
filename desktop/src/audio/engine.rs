@@ -771,10 +771,10 @@ impl AudioEngine {
     fn replace_active_source(&self, next: Option<ActiveSource>) {
         let stale_temp = {
             let mut guard = lock_unpoisoned(&self.active);
-            let keep = next.as_ref().and_then(|n| n.temp_part_path.as_deref());
+            let keep = next.as_ref().and_then(|n| n.temp_part_path.clone());
             let old = std::mem::replace(&mut *guard, next);
             old.and_then(|prev| prev.temp_part_path)
-                .filter(|p| Some(p.as_path()) != keep)
+                .filter(|p| Some(p) != keep.as_ref())
         };
         if let Some(temp_path) = stale_temp {
             let _ = std::fs::remove_file(temp_path);

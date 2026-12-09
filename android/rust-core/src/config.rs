@@ -8,9 +8,8 @@ use std::sync::{OnceLock, RwLock};
 pub use crate::config_shared::{
     backup_corrupt_config_if_nonempty, extract_smart_token, is_dpapi_envelope,
     normalize_oauth_api_host, normalize_oauth_token, probe_dir_writable,
-    resolve_writable_cache_dir_with, AccentMode, AppConfig, BackdropStyle, ALLOWED_OAUTH_HOSTS,
-    DEFAULT_CACHE_LIMIT_MB, MAX_CACHE_LIMIT_MB, MAX_CROSSFADE_SECS, MAX_CUSTOM_PRESETS,
-    MIN_CACHE_LIMIT_MB,
+    resolve_writable_cache_dir_with, AccentMode, AppConfig, BackdropStyle, DEFAULT_CACHE_LIMIT_MB,
+    MAX_CACHE_LIMIT_MB, MAX_CROSSFADE_SECS, MIN_CACHE_LIMIT_MB,
 };
 
 static ANDROID_PATHS: OnceLock<RwLock<(PathBuf, PathBuf)>> = OnceLock::new();

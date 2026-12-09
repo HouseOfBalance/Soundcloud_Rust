@@ -53,6 +53,7 @@ pub enum BackdropStyle {
     SolidDark,
 }
 
+#[allow(dead_code)]
 impl BackdropStyle {
     pub const ALL: [Self; 4] = [
         Self::Kawarp,
@@ -89,6 +90,7 @@ pub enum AccentMode {
     Sky,
 }
 
+#[allow(dead_code)]
 impl AccentMode {
     pub const ALL: [Self; 6] = [
         Self::Dynamic,

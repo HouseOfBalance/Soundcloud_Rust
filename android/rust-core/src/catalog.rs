@@ -233,7 +233,7 @@ fn commons_file(relation: &Value) -> Option<String> {
     if !matches!(relation["type"].as_str()?, "download for free" | "free streaming") { return None; }
     let url = reqwest::Url::parse(relation.pointer("/url/resource")?.as_str()?).ok()?;
     if url.host_str() != Some("commons.wikimedia.org") || url.scheme() != "https" { return None; }
-    let file = crate::api::url_decode(url.path().strip_prefix("/wiki/File:")?)?;
+    let file = crate::api::url_decode(url.path().strip_prefix("/wiki/File:")?).ok()?;
     Some(format!("File:{file}"))
 }
 

@@ -35,16 +35,6 @@ jobs:
         with:
           workspaces: desktop -> target
 
-      - name: Generate refreshed desktop Cargo.lock
-        run: cargo generate-lockfile
-
-      - name: Upload refreshed desktop Cargo.lock
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-cargo-lock
-          path: desktop/Cargo.lock
-          if-no-files-found: error
-
       - name: Run unit tests
         run: cargo test --locked
 
@@ -78,17 +68,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: android/rust-core -> target
-
-      - name: Generate refreshed Android Cargo.lock
-        working-directory: android/rust-core
-        run: cargo generate-lockfile
-
-      - name: Upload refreshed Android Cargo.lock
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-cargo-lock
-          path: android/rust-core/Cargo.lock
-          if-no-files-found: error
 
       - name: Test & Clippy shared Rust core (motly_core)
         working-directory: android/rust-core
