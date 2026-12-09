@@ -123,7 +123,8 @@ jobs:
             -keypass motlyscl \
             -dname "CN=MotlySCL, OU=Mobile, O=MotlySuana, L=Hanoi, S=HN, C=VN"
 
-          gradle assembleRelease --no-daemon
+          gradle wrapper --gradle-version 8.9
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
           APK_DIR="app/build/outputs/apk/release"
           ls -lh "$APK_DIR"
@@ -134,5 +135,16 @@ jobs:
           for variant in universal arm64-v8a armeabi-v7a; do
             APK_FILE=$(ls "$APK_DIR"/*"$variant"*release.apk)
             test -f "$APK_FILE"
+            if [ "$variant" = arm64-v8a ]; then
+              bytes=$(stat -c %s "$APK_FILE")
+              echo "arm64-v8a APK: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+              test "$bytes" -lt 4500000
+            fi
             "$APKSIGNER" verify --verbose "$APK_FILE"
           done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

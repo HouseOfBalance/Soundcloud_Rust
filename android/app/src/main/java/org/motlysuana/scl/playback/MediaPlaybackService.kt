@@ -54,6 +54,7 @@ import org.motlysuana.scl.core.ConfigModel
 import org.motlysuana.scl.core.ImageLoader
 import org.motlysuana.scl.core.MotlyCore
 import org.motlysuana.scl.core.LiveMediaSource
+import org.motlysuana.scl.core.bufferedForForwardSeek
 import org.motlysuana.scl.core.PreparedTrack
 import org.motlysuana.scl.core.TrackModel
 import org.motlysuana.scl.ui.MainActivity
@@ -633,12 +634,14 @@ class MediaPlaybackService : Service() {
         if (mp != null) {
             pendingSeek?.cancel()
             val live = livePlayers[mp]
-            if (live != null && !live.download.isCompleted) {
-                // A time-to-byte estimate for VBR or HLS is unreliable. Finish the file
-                // asynchronously before out-of-prefix user seeks; never park the extractor.
+            if (live != null && !live.download.isCompleted && clamped > mp.currentPosition) {
                 pendingSeek = serviceScope.launch {
                     try {
-                        live.download.await()
+                        // Keep a margin for the extractor's next reads. Unknown-size HLS
+                        // has no byte/time mapping, so forward seeks wait off the audio thread.
+                        while (!live.download.isCompleted &&
+                            !bufferedForForwardSeek(clamped, dur, live.source.bufferedPermille())) delay(100)
+                        if (live.download.isCompleted) live.download.await()
                         if (primaryPlayer === mp) mp.seekTo(clamped.toInt())
                     } catch (_: Exception) { /* cancelled by a track change */ }
                 }

@@ -1,5 +1,5 @@
 //! JNI adapter for MediaDataSource. The registry lock never spans disk I/O.
-use crate::audio::cache::{get_live, GrowingReader};
+use crate::audio::cache::{get_live, GrowingReader, LiveDownload};
 use jni::objects::{JByteArray, JObject};
 use jni::sys::{jint, jlong};
 use jni::JNIEnv;
@@ -8,7 +8,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{atomic::{AtomicI64, Ordering}, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-type Session = Arc<Mutex<GrowingReader>>;
+struct Reader {
+    reader: Mutex<GrowingReader>,
+    live: Arc<LiveDownload>,
+}
+type Session = Arc<Reader>;
 fn sessions() -> &'static Mutex<HashMap<i64, Session>> {
     static SESSIONS: OnceLock<Mutex<HashMap<i64, Session>>> = OnceLock::new();
     SESSIONS.get_or_init(Default::default)
@@ -28,7 +32,7 @@ pub extern "system" fn Java_org_motlysuana_scl_core_LiveMediaSource_nativeOpenSt
         let reader = GrowingReader::open_playable_prefix(live.clone())?;
         live.set_read_timeout(Duration::from_secs(2));
         let id = ID.fetch_add(1, Ordering::Relaxed);
-        sessions().lock().ok()?.insert(id, Arc::new(Mutex::new(reader)));
+        sessions().lock().ok()?.insert(id, Arc::new(Reader {reader: Mutex::new(reader), live}));
         Some(id)
     }).ok().flatten().unwrap_or(0)
 }
@@ -43,7 +47,7 @@ pub extern "system" fn Java_org_motlysuana_scl_core_LiveMediaSource_nativeReadSt
         if count == 0 { return Some(0); }
         let mut buf = [0u8; 16 * 1024];
         let len = (count as usize).min(buf.len());
-        let n = session(id)?.lock().ok()?.read_at(pos as u64, &mut buf[..len]).ok()?;
+        let n = session(id)?.reader.lock().ok()?.read_at(pos as u64, &mut buf[..len]).ok()?;
         if n == 0 { return Some(-1); }
         // jbyte and u8 have identical size/alignment and all bit patterns are valid.
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<i8>(), n) };
@@ -56,8 +60,18 @@ pub extern "system" fn Java_org_motlysuana_scl_core_LiveMediaSource_nativeReadSt
 pub extern "system" fn Java_org_motlysuana_scl_core_LiveMediaSource_nativeGetStreamSize(
     _: JNIEnv, _: JObject, id: jlong,
 ) -> jlong {
-    catch_unwind(|| session(id)?.lock().ok()?.stream_size()?.try_into().ok())
+    catch_unwind(|| session(id)?.reader.lock().ok()?.stream_size()?.try_into().ok())
         .ok().flatten().unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_motlysuana_scl_core_LiveMediaSource_nativeBufferedPermille(
+    _: JNIEnv, _: JObject, id: jlong,
+) -> jint {
+    let Some(session) = session(id) else { return -1 };
+    let live = &session.live;
+    live.written().saturating_mul(1000).checked_div(live.total())
+        .map_or(-1, |p| p.min(1000) as jint)
 }
 
 #[no_mangle]

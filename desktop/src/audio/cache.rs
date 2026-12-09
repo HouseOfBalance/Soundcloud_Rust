@@ -259,6 +259,7 @@ pub fn is_valid_cached_file(path: &Path) -> bool {
 struct SinkWriterState {
     writer: Option<BufWriter<File>>,
     attached_reader: bool,
+    extractor_readers: usize,
     unflushed_bytes: usize,
     total_flushed: u64,
     sniff: Vec<u8>,
@@ -536,6 +537,7 @@ pub struct GrowingReader {
     pos: u64,
     cursor_pos: u64,
     live: Arc<LiveDownload>,
+    prefix_writer: Option<Weak<Mutex<SinkWriterState>>>,
     #[cfg(test)]
     seek_syscalls: usize,
 }
@@ -552,8 +554,9 @@ impl GrowingReader {
         {
             return None;
         }
-        let reader = Self::open(live).ok()?;
-        state.attached_reader = true;
+        let mut reader = Self::open(live).ok()?;
+        state.extractor_readers += 1;
+        reader.prefix_writer = Some(Arc::downgrade(&writer));
         Some(reader)
     }
 
@@ -582,6 +585,7 @@ impl GrowingReader {
             pos: 0,
             cursor_pos: 0,
             live,
+            prefix_writer: None,
             #[cfg(test)]
             seek_syscalls: 0,
         })
@@ -652,6 +656,15 @@ impl GrowingReader {
                 .cv
                 .wait_timeout(guard, wait_slice)
                 .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for GrowingReader {
+    fn drop(&mut self) {
+        if let Some(writer) = self.prefix_writer.take().and_then(|w| w.upgrade()) {
+            let mut state = writer.lock().unwrap_or_else(|e| e.into_inner());
+            state.extractor_readers -= 1;
         }
     }
 }
@@ -753,6 +766,7 @@ impl DiskStreamSink {
         let writer = Arc::new(Mutex::new(SinkWriterState {
             writer: Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, file)),
             attached_reader: false,
+            extractor_readers: 0,
             unflushed_bytes: 0,
             total_flushed: 0,
             sniff: Vec::with_capacity(AUDIO_SNIFF_LEN),
@@ -880,7 +894,7 @@ impl StreamSink for DiskStreamSink {
 
     fn on_reset(&self) -> Result<(), String> {
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.attached_reader || self.live.is_aborted() {
+        if guard.attached_reader || guard.extractor_readers != 0 || self.live.is_aborted() {
             return Err("Cannot replace audio during playback or after cancellation".to_string());
         }
         if let Some(writer) = guard.writer.take() {
