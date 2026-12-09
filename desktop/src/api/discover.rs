@@ -346,7 +346,7 @@ pub fn chart_url(kind: ChartKind, genre: usize) -> String {
             "{SC_API_V2}/charts?kind=trending&genre=soundcloud%3Agenres%3Aall-music&limit={limit}&linked_partitioning=1"
         ),
         ChartKind::Trending => {
-            let enc = urlencoding::encode(tag);
+            let enc = crate::api::url_encode(tag);
             format!(
                 "{SC_API_V2}/search/tracks?q=*&filter.genre_or_tag={enc}&sort=popular&limit={limit}&access=playable&linked_partitioning=1"
             )
@@ -564,7 +564,7 @@ impl SoundCloudClient {
         if trimmed.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let enc = urlencoding::encode(trimmed);
+        let enc = crate::api::url_encode(trimmed);
         let limit = PLAYLIST_SEARCH_PAGE;
         let pl_url = format!(
             "{SC_API_V2}/search/playlists_without_albums?q={enc}&limit={limit}&offset={offset}&linked_partitioning=1"
@@ -594,7 +594,7 @@ impl SoundCloudClient {
             ScLink::Canonical(url) => url.clone(),
             ScLink::Short(url) => self.expand_short_link(url).await?,
         };
-        let enc = urlencoding::encode(&target);
+        let enc = crate::api::url_encode(&target);
         let api = format!("{SC_API_V2}/resolve?url={enc}");
         let value: serde_json::Value = self.api_request_json(Method::GET, &api).await?;
         resolved_from_value(value).ok_or_else(|| "Unsupported SoundCloud link".to_string())
@@ -660,10 +660,7 @@ impl SoundCloudClient {
         if !status.is_success() {
             return Err(format!("HTTP {status}"));
         }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Network error: {e}"))?;
+        let body = crate::api::read_response_bytes_capped(resp, 256 * 1024).await?;
         parse_waveform_bars(&body, WAVEFORM_BARS).ok_or_else(|| "Invalid waveform".to_string())
     }
 }

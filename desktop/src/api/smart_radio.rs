@@ -37,7 +37,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::api::ytmusic::{
     global_resolve_semaphore, is_ytm_in_backoff, requested_derivative_mask, trip_ytm_backoff,
     unified_canonical_cache_key, unified_track_cache_get, unified_track_cache_put,
-    CANONICAL_CACHE_CAPACITY, DERIVATIVE_MASK_ANY, YTM_ORIGIN,
+    CANONICAL_CACHE_CAPACITY, DERIVATIVE_MASK_ANY, YTM_CLIENT_NAME, YTM_CLIENT_VERSION, YTM_ORIGIN,
+    YTM_SEARCH_URL,
 };
 use crate::api::SoundCloudClient;
 use crate::i18n::Language;
@@ -123,10 +124,7 @@ const YTM_SEED_LIST_CACHE_CAP: usize = 32;
 /// Maximum raw Automix panel items retained per seed to keep per-seed Vec memory slim.
 const MAX_RAW_YTM_PANEL_ITEMS: usize = 24;
 
-const YTM_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
-const YTM_CLIENT_NAME: &str = "WEB_REMIX";
-const YTM_CLIENT_VERSION: &str = "1.20250101.01.00";
 
 /// Listening under 20 seconds on a track `>= 45s` is treated as a Fast Skip.
 pub const FAST_SKIP_THRESHOLD_SECS: f64 = 20.0;
@@ -795,14 +793,12 @@ pub fn canonical_song_signature(title: &str, artist: &str) -> String {
         segments.remove(0);
     }
 
-    // Strip leading `{artist} - ...` or trailing `... - {artist}` (with SoundCloud `Artist - Title` fallback).
+    // Strip leading `{artist} - ...` or trailing `... - {artist}` (only when a clause actually matches the uploader/artist!).
     if segments.len() >= 2 {
         if segment_matches_artist(&segments[0], &artist_parts) {
             segments.remove(0);
         } else if segment_matches_artist(&segments[segments.len() - 1], &artist_parts) {
             segments.pop();
-        } else if segments[0].split_whitespace().count() <= 6 {
-            segments.remove(0);
         }
     }
 
@@ -2103,14 +2099,27 @@ impl SmartRadioRequest {
             })
             .map(|e| e.track.id)
             .collect();
+        let queue_window: &[Track] = if queue.len() > 160 {
+            let anchor = primary
+                .and_then(|p| queue.iter().position(|t| t.id == p.id))
+                .unwrap_or_else(|| queue.len().saturating_sub(1));
+            let start = anchor.saturating_sub(80);
+            let end = (start + 160).min(queue.len());
+            &queue[start..end]
+        } else {
+            queue
+        };
         let excluded_song_signatures = collect_excluded_song_signatures(
             &seeds,
             primary,
-            queue.iter(),
+            queue_window.iter(),
             hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES),
         );
         let excluded_recordings = Self::index_excluded_recordings(
-            queue.iter().chain(primary).chain(hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES)),
+            queue_window
+                .iter()
+                .chain(primary)
+                .chain(hist_tracks.iter().take(MAX_EXCLUDED_HISTORY_SIGNATURES)),
         );
         let primary_seed_is_derivative = primary
             .map(|t| is_cover_or_derivative(&t.title))
@@ -3312,14 +3321,26 @@ impl SoundCloudClient {
         if query.is_empty() {
             return None;
         }
-        let (results, _) = tokio::time::timeout(
+        let (mut results, _) = tokio::time::timeout(
             Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS),
-            self.search_tracks(&query, 10, 0),
+            self.search_tracks_with_access(&query, 12, 0, true),
         )
         .await
         .ok()?
         .ok()?;
-        let matched = pick_best_soundcloud_match(&results, item, allow_derivative)?;
+        let mut matched = pick_best_soundcloud_match(&results, item, allow_derivative);
+        if matched.is_none() && !crate::api::adblock::hide_previews_enabled() {
+            if let Ok(Ok((fallback, _))) = tokio::time::timeout(
+                Duration::from_secs(YTM_AUTOMIX_TIMEOUT_SECS),
+                self.search_tracks_with_access(&query, 8, 0, false),
+            )
+            .await
+            {
+                results = fallback;
+                matched = pick_best_soundcloud_match(&results, item, allow_derivative);
+            }
+        }
+        let matched = matched?;
         put_cached_automix_item(item, allow_derivative, matched.clone());
         Some(matched)
     }
@@ -3942,6 +3963,20 @@ mod tests {
             canonical_song_signature("T.I. - Live Your Life ft. Rihanna", "T.I."),
             "live your life"
         );
+
+        // Repost uploads (`Title - Original Artist` uploaded by a repost channel) must NOT strip the
+        // leading song title and collide two distinct songs by the same artist!
+        let sig_a = canonical_song_signature(
+            "Nơi Này Có Anh - Sơn Tùng M-TP",
+            "VPop Repost Station",
+        );
+        let sig_b = canonical_song_signature(
+            "Lạc Trôi - Sơn Tùng M-TP",
+            "VPop Repost Station",
+        );
+        assert_ne!(sig_a, sig_b);
+        assert!(sig_a.contains("nơi này có anh"));
+        assert!(sig_b.contains("lạc trôi"));
 
         // Cover / derivative detector distinguishes official tracks from covers/karaoke/beats/lofi
         assert!(!is_cover_or_derivative(

@@ -523,11 +523,7 @@ impl MotlyApp {
     }
 
     pub(super) fn on_library_restore(&mut self) {
-        if let Some(synced) = self.headless.take_ui_sync() {
-            self.queue_index = synced.queue_index;
-            self.active_load_gen = synced.active_load_gen;
-            self.is_buffering = synced.is_buffering;
-        }
+        self.apply_headless_sync();
         let snap = self.audio.snapshot();
         if (snap.is_playing || self.is_buffering)
             && self
@@ -545,11 +541,7 @@ impl MotlyApp {
             flush_pending_writes();
             return;
         }
-        if let Some(synced) = self.headless.take_ui_sync() {
-            self.queue_index = synced.queue_index;
-            self.active_load_gen = synced.active_load_gen;
-            self.is_buffering = synced.is_buffering;
-        }
+        self.apply_headless_sync();
         let snap = self.audio.snapshot();
         if (snap.is_playing || self.is_buffering)
             && self
@@ -935,14 +927,26 @@ impl MotlyApp {
                 tracks,
                 track_count,
             } => {
-                if !tracks.is_empty() && tracks.len() >= track_count {
+                let is_synth = crate::api::ytmusic::is_synthetic_playlist_id(playlist_id);
+                if !tracks.is_empty() && (tracks.len() >= track_count || is_synth) {
                     self.enqueue_offline_pins(ctx, tracks);
                 } else {
                     let client = self.client.clone();
                     let tx = self.event_tx.clone();
                     let wake = self.wake_ui_closure();
+                    let hl = match self.config.language {
+                        crate::i18n::Language::Vietnamese => "vi",
+                        crate::i18n::Language::English => "en",
+                    };
                     self.rt.spawn(async move {
-                        let ev = match client.fetch_playlist_tracks(playlist_id).await {
+                        let res = if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
+                            client
+                                .fetch_ytm_playlist_tracks_by_id(playlist_id, hl)
+                                .await
+                        } else {
+                            client.fetch_playlist_tracks(playlist_id).await
+                        };
+                        let ev = match res {
                             Ok(fetched) if !fetched.is_empty() => {
                                 LibraryEvent::PinTracksFetched(fetched)
                             }

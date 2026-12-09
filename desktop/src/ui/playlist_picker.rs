@@ -179,7 +179,7 @@ pub fn playlist_toolbar(ui: &mut Ui, pl: &Playlist, accent: Color32, lang: Langu
             track_count: pl.track_count,
         });
     }
-    if !signed_in {
+    if !signed_in || crate::api::ytmusic::is_synthetic_playlist_id(pl.id) {
         return;
     }
     if playlist_is_owned(pl) {
@@ -487,7 +487,7 @@ pub fn playlist_context_menu(ui: &mut Ui, pl: &Playlist, lang: Language) {
         });
     }
 
-    if signed_in {
+    if signed_in && !crate::api::ytmusic::is_synthetic_playlist_id(pl.id) {
         if pl.track_count > 0 || !pl.tracks.is_empty() {
             ui.separator();
         }

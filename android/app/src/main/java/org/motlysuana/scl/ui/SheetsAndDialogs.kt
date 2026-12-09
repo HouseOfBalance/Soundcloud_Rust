@@ -365,6 +365,8 @@ object SheetsAndDialogs {
         bodyContent: View,
         confirmLabel: String,
         cancelLabel: String,
+        confirmBgColor: Int = UiColors.ACCENT_ORANGE,
+        confirmIcon: IconId? = null,
         onConfirm: () -> Unit
     ): Dialog {
         val dlg = Dialog(context, R.style.Theme_MotlySCL_ModalDialog)
@@ -396,9 +398,14 @@ object SheetsAndDialogs {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = context.dp(10) }
         }
-        val okBtn = makePrimaryButton(context, confirmLabel) {
-            onConfirm()
+        val okBtn = makePrimaryButton(
+            context = context,
+            label = confirmLabel,
+            leadingIcon = confirmIcon,
+            bgColor = confirmBgColor
+        ) {
             dlg.dismiss()
+            onConfirm()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -428,6 +435,35 @@ object SheetsAndDialogs {
         )
         dlg.show()
         return dlg
+    }
+
+    fun showConfirmDialog(
+        context: Context,
+        title: String,
+        message: String,
+        confirmLabel: String,
+        cancelLabel: String,
+        destructive: Boolean = true,
+        confirmIcon: IconId? = if (destructive) IconId.TRASH else null,
+        onConfirm: () -> Unit
+    ): Dialog {
+        val messageView = TextView(context).apply {
+            text = message
+            typeface = UiFonts.regular
+            setTextColor(UiColors.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setLineSpacing(0f, 1.2f)
+        }
+        return showDarkModalDialog(
+            context = context,
+            title = title,
+            bodyContent = messageView,
+            confirmLabel = confirmLabel,
+            cancelLabel = cancelLabel,
+            confirmBgColor = if (destructive) UiColors.DANGER else UiColors.ACCENT_ORANGE,
+            confirmIcon = confirmIcon,
+            onConfirm = onConfirm
+        )
     }
 
     fun showCreateOrRenamePlaylistDialog(
@@ -562,13 +598,18 @@ object SheetsAndDialogs {
         pinnedIds: Set<Long>,
         onPlayTracks: (List<TrackModel>, Int, Boolean) -> Unit,
         onPinTracks: (List<TrackModel>) -> Unit,
-        onTrackMenu: (TrackModel, removeFromPlaylistId: Long?) -> Unit,
+        onTrackMenu: (
+            TrackModel,
+            removeFromPlaylistId: Long?,
+            onTrackRemoved: ((Long) -> Unit)?
+        ) -> Unit,
         onSaveImported: ((PlaylistModel) -> Unit)?,
         onRenamePlaylist: ((PlaylistModel) -> Unit)?,
         onDeletePlaylist: ((PlaylistModel) -> Unit)?
     ) {
         val str = StringsI18n.of(isVietnamese)
         val (sheet, root) = createStudioBottomSheet(context, expandImmediately = true)
+        val creatorLabel = playlist.creator.ifEmpty { "MotlySCL" }
 
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -598,7 +639,7 @@ object SheetsAndDialogs {
             ellipsize = TextUtils.TruncateAt.END
         }
         val subTv = TextView(context).apply {
-            text = "${playlist.creator.ifEmpty { "MotlySCL" }} · ${playlist.trackCount} tracks"
+            text = "$creatorLabel · ${playlist.trackCount} tracks"
             typeface = UiFonts.regular
             tabularNums()
             setTextColor(UiColors.TEXT_SECONDARY)
@@ -612,6 +653,7 @@ object SheetsAndDialogs {
         root.addView(topRow)
 
         var loadedTracks: List<TrackModel> = playlist.tracks
+        var currentTrackCount: Int = playlist.trackCount.coerceAtLeast(loadedTracks.size)
 
         val actionsScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
@@ -717,17 +759,36 @@ object SheetsAndDialogs {
         }
         root.addView(statusTv)
 
+        val canRemoveTracks = !playlist.isImported && (onRenamePlaylist != null || onDeletePlaylist != null)
+        var trackAdapter: TrackListAdapter? = null
+        val handleTrackRemoved: (Long) -> Unit = { removedTrackId ->
+            val prevSize = loadedTracks.size
+            loadedTracks = loadedTracks.filterNot { it.id == removedTrackId }
+            val removedCount = (prevSize - loadedTracks.size).coerceAtLeast(1)
+            currentTrackCount = maxOf(loadedTracks.size, (currentTrackCount - removedCount).coerceAtLeast(0))
+            subTv.text = "$creatorLabel · $currentTrackCount tracks"
+            if (loadedTracks.isEmpty()) {
+                statusTv.text = if (isVietnamese) "Chưa có bài hát nào trong playlist." else "No playable tracks found."
+                statusTv.visibility = View.VISIBLE
+            } else {
+                statusTv.visibility = View.GONE
+            }
+            trackAdapter?.submit(loadedTracks)
+        }
+
         val adapter = TrackListAdapter(
             onTrackClick = { _, pos ->
-                if (loadedTracks.isNotEmpty()) {
+                if (loadedTracks.isNotEmpty() && pos in loadedTracks.indices) {
                     sheet.dismiss()
                     onPlayTracks(loadedTracks, pos, false)
                 }
             },
             onMoreClick = { tr, _ ->
-                onTrackMenu(tr, if (!playlist.isImported) playlist.id else null)
+                val remId = if (canRemoveTracks) playlist.id else null
+                onTrackMenu(tr, remId, if (remId != null) handleTrackRemoved else null)
             }
         )
+        trackAdapter = adapter
         adapter.submit(loadedTracks, activeTrackId, pinnedIds)
 
         val rv = RecyclerView(context).apply {
@@ -748,9 +809,12 @@ object SheetsAndDialogs {
                 try {
                     val fetched = MotlyCore.fetchPlaylistTracks(playlist.id)
                     loadedTracks = fetched
+                    currentTrackCount = fetched.size
                     statusTv.visibility = if (fetched.isEmpty()) View.VISIBLE else View.GONE
-                    if (fetched.isEmpty()) statusTv.text = "No playable tracks found."
-                    subTv.text = "${playlist.creator.ifEmpty { "MotlySCL" }} · ${fetched.size} tracks"
+                    if (fetched.isEmpty()) {
+                        statusTv.text = if (isVietnamese) "Chưa có bài hát nào trong playlist." else "No playable tracks found."
+                    }
+                    subTv.text = "$creatorLabel · ${fetched.size} tracks"
                     adapter.submit(fetched, activeTrackId, pinnedIds)
                 } catch (e: Throwable) {
                     statusTv.visibility = View.VISIBLE

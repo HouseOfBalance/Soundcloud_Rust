@@ -1,16 +1,26 @@
+use std::collections::HashSet;
+
 use crate::api::external_import::{
     parse_external_music_url, synthetic_imported_playlist_id, ExternalEntity, ExternalMusicLink,
     ExternalPlatform, SpotifyKind,
 };
+use crate::api::ytmusic::CanonicalSong;
 use crate::api::{read_response_bytes_capped, SoundCloudClient};
 use serde_json::{json, Value};
 
-fn row(platform: ExternalPlatform, key: &str, title: &str, artist: &str, duration: u64) -> Value {
+fn row(
+    platform: ExternalPlatform,
+    key: &str,
+    title: &str,
+    artist: &str,
+    duration: u64,
+    artwork: Option<&str>,
+) -> Value {
     let provider = if platform == ExternalPlatform::Spotify { "spotify" } else { "youtube" };
     let urn = format!("catalog:{provider}:{key}");
     let namespace = if provider == "spotify" { ExternalPlatform::Spotify } else { ExternalPlatform::YouTubeMusic };
     json!({"id": synthetic_imported_playlist_id(namespace, &urn), "urn": urn,
-        "title": title, "artist": artist, "duration_ms": duration})
+        "title": title, "artist": artist, "duration_ms": duration, "artwork_url": artwork})
 }
 
 async fn wiki(client: &SoundCloudClient, params: &[(&str, &str)]) -> Result<Value, String> {
@@ -38,7 +48,7 @@ async fn spotify_wikidata(client: &SoundCloudClient, q: &str) -> Result<Vec<Valu
                 if let Some(key) = claim.pointer("/mainsnak/datavalue/value").and_then(Value::as_str)
                     .filter(|s| s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric())) {
                     results.push(row(ExternalPlatform::Spotify, key, title,
-                        entity.pointer("/descriptions/en/value").and_then(Value::as_str).unwrap_or("Spotify"), 0));
+                        entity.pointer("/descriptions/en/value").and_then(Value::as_str).unwrap_or("Spotify"), 0, None));
                 }
             }
         }
@@ -46,13 +56,40 @@ async fn spotify_wikidata(client: &SoundCloudClient, q: &str) -> Result<Vec<Valu
     Ok(results)
 }
 
+fn extract_html_hrefs(html: &str) -> Vec<&str> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 6 < bytes.len() {
+        let word_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if word_boundary && bytes[i..i + 4].eq_ignore_ascii_case(b"href") && bytes[i + 4] == b'=' {
+            let quote = bytes[i + 5];
+            if quote == b'"' || quote == b'\'' {
+                let start = i + 6;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote {
+                    end += 1;
+                }
+                if end < bytes.len() && end > start {
+                    let cand = &html[start..end];
+                    if !cand.bytes().any(|b| matches!(b, b'<' | b'>' | b' ')) {
+                        out.push(cand);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn spotify_result_ids(html: &str) -> Vec<String> {
-    static HREF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r#"(?i-u:\bhref)=["']([^"'<> ]+)["']"#).unwrap());
     let mut ids = Vec::new();
     let base = reqwest::Url::parse("https://html.duckduckgo.com").unwrap();
-    for hit in HREF.captures_iter(html) {
-        let href = hit[1].replace("&amp;", "&");
+    for raw_href in extract_html_hrefs(html) {
+        let href = raw_href.replace("&amp;", "&");
         let Ok(url) = base.join(&href) else { continue };
         let target = if matches!(url.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com")) && url.path() == "/l/" {
             url.query_pairs().find(|(k, _)| k == "uddg").and_then(|(_,v)| reqwest::Url::parse(&v).ok())
@@ -82,7 +119,7 @@ async fn spotify_web(client: &SoundCloudClient, q: &str) -> Result<Vec<Value>, S
     let mut pending = stream::iter(ids).map(|id| async move {
         let entity = client.fetch_spotify_entity(SpotifyKind::Track, &id).await?;
         let ExternalEntity::Track { platform, track } = entity else { return Err("Expected a Spotify track".to_owned()) };
-        Ok(row(platform, &id, &track.title, &track.artist, track.duration_ms.unwrap_or(0)))
+        Ok(row(platform, &id, &track.title, &track.artist, track.duration_ms.unwrap_or(0), track.artwork_url.as_deref()))
     }).buffered(2);
     let mut rows = Vec::new();
     let mut error = None;
@@ -116,12 +153,67 @@ pub async fn search(client: &SoundCloudClient, source: &str, query: &str, hl: &s
             _ => return Err("Use a track link".into()),
         };
         let ExternalEntity::Track { platform, track } = entity else { return Err("Expected a track".into()) };
-        vec![row(platform, key, &track.title, &track.artist, track.duration_ms.unwrap_or(0))]
+        vec![row(platform, key, &track.title, &track.artist, track.duration_ms.unwrap_or(0), track.artwork_url.as_deref())]
     } else if source == "spotify" {
-        spotify_search(client, query).await?
+        let rows = spotify_search(client, query).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        let mut seen_ids = HashSet::with_capacity(rows.len());
+        for fallback in rows {
+            let key = fallback["urn"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("catalog:spotify:"))
+                .unwrap_or("");
+            let title = fallback["title"].as_str().unwrap_or("").trim();
+            let raw_artist = fallback["artist"].as_str().unwrap_or("").trim();
+            let artist = if raw_artist.eq_ignore_ascii_case("spotify") {
+                ""
+            } else {
+                raw_artist
+            };
+            let duration_ms = fallback["duration_ms"].as_u64().unwrap_or(0);
+            let artwork_url = fallback["artwork_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let mut emitted_sc = false;
+            if !key.is_empty() && !title.is_empty() {
+                let song = CanonicalSong {
+                    video_id: format!("sp:{key}"),
+                    title: title.to_owned(),
+                    artist: artist.to_owned(),
+                    duration_ms,
+                    artwork_url,
+                };
+                let resolved = client
+                    .resolve_canonical_songs_to_tracks(std::slice::from_ref(&song), query, 1)
+                    .await;
+                if let Some(sc_track) = resolved
+                    .into_iter()
+                    .find(|t| !t.is_go_plus && t.duration_ms > 34_000)
+                {
+                    if seen_ids.insert(sc_track.id) {
+                        if let Ok(val) = serde_json::to_value(sc_track) {
+                            out.push(val);
+                            emitted_sc = true;
+                        }
+                    } else {
+                        emitted_sc = true;
+                    }
+                }
+            }
+            if !emitted_sc {
+                let fid = fallback["id"].as_u64().unwrap_or(0);
+                if fid == 0 || seen_ids.insert(fid) {
+                    out.push(fallback);
+                }
+            }
+        }
+        out
     } else {
         client.search_ytm_songs(query, hl).await?.into_iter().take(20)
-            .map(|s| row(ExternalPlatform::YouTubeMusic, &s.video_id, &s.title, &s.artist, s.duration_ms)).collect()
+            .map(|s| row(ExternalPlatform::YouTubeMusic, &s.video_id, &s.title, &s.artist, s.duration_ms, s.artwork_url.as_deref())).collect()
     };
     Ok(json!({"tracks":tracks}))
 }
@@ -141,7 +233,7 @@ fn commons_file(relation: &Value) -> Option<String> {
     if !matches!(relation["type"].as_str()?, "download for free" | "free streaming") { return None; }
     let url = reqwest::Url::parse(relation.pointer("/url/resource")?.as_str()?).ok()?;
     if url.host_str() != Some("commons.wikimedia.org") || url.scheme() != "https" { return None; }
-    let file = urlencoding::decode(url.path().strip_prefix("/wiki/File:")?).ok()?;
+    let file = crate::api::url_decode(url.path().strip_prefix("/wiki/File:")?)?;
     Some(format!("File:{file}"))
 }
 
@@ -181,7 +273,9 @@ pub async fn audio(client: &SoundCloudClient, req: &Value) -> Result<Value, Stri
     let mut track = req.clone();
     if req["duration_ms"].as_u64().unwrap_or(0) == 0 {
         if let Ok(result) = search(client, source, &url, "en").await {
-            track = result["tracks"][0].clone();
+            if let Some(first) = result["tracks"].get(0).cloned() {
+                track = first;
+            }
         }
     }
     if let (Some(title), Some(artist), Some(ms)) = (track["title"].as_str(), track["artist"].as_str(), track["duration_ms"].as_u64().filter(|ms| *ms > 0)) {

@@ -1,14 +1,24 @@
 //! Per-user encryption helpers for sensitive credentials persisted in `config.json`.
 //!
 //! On Windows, secrets are protected with Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`
-//! with `CRYPTPROTECT_UI_FORBIDDEN`) bound to the current Windows user account and encoded as
-//! `dpapi:v1:<base64>`.
+//! with `CRYPTPROTECT_UI_FORBIDDEN` and application-scoped entropy) bound to the current Windows
+//! user account and encoded as `dpapi:v2:<base64>`, while transparently decrypting legacy
+//! `dpapi:v1:<base64>` payloads.
 
-pub const DPAPI_PREFIX: &str = "dpapi:v1:";
+pub const DPAPI_V1_PREFIX: &str = "dpapi:v1:";
+pub const DPAPI_PREFIX: &str = "dpapi:v2:";
 
-/// Returns `true` when `value` already carries a Windows DPAPI envelope prefix.
+#[cfg(target_os = "windows")]
+const DPAPI_V2_ENTROPY: &[u8] = b"MotlySCL::DPAPI::Credential::v2";
+
+/// Returns `true` when `value` already carries a Windows DPAPI envelope prefix (`v1` or `v2`).
 pub fn is_protected_secret(value: &str) -> bool {
-    value.starts_with(DPAPI_PREFIX)
+    value.starts_with(DPAPI_PREFIX) || value.starts_with(DPAPI_V1_PREFIX)
+}
+
+/// Returns `true` when `value` carries the legacy `dpapi:v1:` envelope (eligible for upgrade to `v2`).
+pub fn is_legacy_v1_secret(value: &str) -> bool {
+    value.starts_with(DPAPI_V1_PREFIX)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -100,7 +110,17 @@ mod imp {
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
-    use super::{decode_base64, encode_base64, is_protected_secret, DPAPI_PREFIX};
+    use super::{
+        decode_base64, encode_base64, is_protected_secret, DPAPI_PREFIX, DPAPI_V1_PREFIX,
+        DPAPI_V2_ENTROPY,
+    };
+
+    fn entropy_blob_v2() -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: DPAPI_V2_ENTROPY.len() as u32,
+            pbData: DPAPI_V2_ENTROPY.as_ptr() as *mut u8,
+        }
+    }
 
     fn zeroize_and_free(ptr: *mut u8, len: usize) {
         if ptr.is_null() {
@@ -121,8 +141,12 @@ mod imp {
     }
 
     pub fn protect_secret(plaintext: &str) -> Result<String, String> {
-        if plaintext.is_empty() || is_protected_secret(plaintext) {
+        if plaintext.is_empty() || plaintext.starts_with(DPAPI_PREFIX) {
             return Ok(plaintext.to_string());
+        }
+        if is_protected_secret(plaintext) {
+            let plain = unprotect_secret(plaintext)?;
+            return protect_secret(&plain);
         }
         let cb_data = u32::try_from(plaintext.len())
             .map_err(|_| "Secret exceeds DPAPI maximum length".to_string())?;
@@ -130,6 +154,7 @@ mod imp {
             cbData: cb_data,
             pbData: plaintext.as_ptr() as *mut u8,
         };
+        let entropy = entropy_blob_v2();
         let mut out_blob = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: std::ptr::null_mut(),
@@ -139,7 +164,7 @@ mod imp {
             CryptProtectData(
                 &in_blob,
                 std::ptr::null(),
-                std::ptr::null(),
+                &entropy,
                 std::ptr::null(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -176,7 +201,11 @@ mod imp {
     }
 
     pub fn unprotect_secret(stored: &str) -> Result<String, String> {
-        let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) else {
+        let (b64, use_v2_entropy) = if let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) {
+            (b64, true)
+        } else if let Some(b64) = stored.strip_prefix(DPAPI_V1_PREFIX) {
+            (b64, false)
+        } else {
             return Ok(stored.to_string());
         };
         let mut cipher = decode_base64(b64)?;
@@ -189,6 +218,12 @@ mod imp {
             cbData: cb_data,
             pbData: cipher.as_mut_ptr(),
         };
+        let entropy = entropy_blob_v2();
+        let entropy_ptr: *const CRYPT_INTEGER_BLOB = if use_v2_entropy {
+            &entropy
+        } else {
+            std::ptr::null()
+        };
         let mut out_blob = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: std::ptr::null_mut(),
@@ -198,7 +233,7 @@ mod imp {
             CryptUnprotectData(
                 &in_blob,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                entropy_ptr,
                 std::ptr::null(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -287,8 +322,60 @@ mod tests {
     #[test]
     fn detects_dpapi_prefix_and_handles_legacy_plaintext() {
         assert!(is_protected_secret("dpapi:v1:AAAA"));
+        assert!(is_protected_secret("dpapi:v2:AAAA"));
+        assert!(is_legacy_v1_secret("dpapi:v1:AAAA"));
+        assert!(!is_legacy_v1_secret("dpapi:v2:AAAA"));
         assert!(!is_protected_secret("2-raw-token"));
         assert_eq!(unprotect_secret("2-legacy-token").as_deref(), Ok("2-legacy-token"));
         assert!(unprotect_secret("dpapi:v1:not-valid-cipher!!!").is_err());
+        assert!(unprotect_secret("dpapi:v2:not-valid-cipher!!!").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_v2_entropy_roundtrip_and_v1_legacy_upgrade() {
+        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows_sys::Win32::Security::Cryptography::{
+            CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+
+        let secret = "2-298612-123456-MotlyDpapiV2Roundtrip";
+        let protected = protect_secret(secret).expect("protect_secret v2");
+        assert!(protected.starts_with(DPAPI_PREFIX));
+        assert_eq!(unprotect_secret(&protected).as_deref(), Ok(secret));
+        assert_eq!(protect_secret(&protected).as_deref(), Ok(protected.as_str()));
+
+        // Build an authentic legacy v1 (null-entropy) ciphertext and verify transparent decrypt + v2 upgrade.
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: secret.len() as u32,
+            pbData: secret.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        assert_ne!(ok, 0);
+        let cipher =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pbData as HLOCAL);
+        }
+        let legacy_v1 = format!("{DPAPI_V1_PREFIX}{}", encode_base64(&cipher));
+        assert_eq!(unprotect_secret(&legacy_v1).as_deref(), Ok(secret));
+        let upgraded = protect_secret(&legacy_v1).expect("upgrade v1 -> v2");
+        assert!(upgraded.starts_with(DPAPI_PREFIX));
+        assert_eq!(unprotect_secret(&upgraded).as_deref(), Ok(secret));
     }
 }

@@ -87,7 +87,8 @@ mod win {
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+        IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+        WM_CLOSE,
     };
 
     const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
@@ -179,7 +180,7 @@ mod win {
                 } = event
                 {
                     if hid_click.load(Ordering::Acquire) {
-                        show_hwnd(hwnd, &hid_click);
+                        show_hwnd(hwnd);
                         let _ = tx_click.send(TrayAction::ShowRequested);
                         wake_click();
                     } else {
@@ -196,7 +197,7 @@ mod win {
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 if event.id == id_toggle {
                     if hid_menu.load(Ordering::Acquire) {
-                        show_hwnd(hwnd, &hid_menu);
+                        show_hwnd(hwnd);
                         let _ = action_tx.send(TrayAction::ShowRequested);
                         wake_menu();
                     } else {
@@ -344,11 +345,14 @@ mod win {
         }
     }
 
-    fn show_hwnd(hwnd: isize, hidden: &AtomicBool) {
-        hidden.store(false, Ordering::Release);
+    fn show_hwnd(hwnd: isize) {
         unsafe {
-            ShowWindow(hwnd as HWND, SW_SHOW);
-            ShowWindow(hwnd as HWND, SW_RESTORE);
+            let cmd = if IsIconic(hwnd as HWND) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd as HWND, cmd);
             SetForegroundWindow(hwnd as HWND);
         }
     }

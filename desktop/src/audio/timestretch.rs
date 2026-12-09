@@ -364,6 +364,9 @@ impl<S: Source> TimeStretchSource<S> {
         let rate = inner.sample_rate().get();
         let n = win_frames_for_rate(rate);
         let hs = n / 2;
+        // Pre-allocate off the real-time audio callback when pitch-locked speed != 1.0 is already active.
+        let wsola = ((params.tempo() - 1.0).abs() > UNITY_EPS)
+            .then(|| Box::new(WsolaState::new(ch, n)));
         Self {
             inner,
             params,
@@ -373,7 +376,7 @@ impl<S: Source> TimeStretchSource<S> {
             mode: Mode::Bypass,
             pass_samples: 0,
             finished: false,
-            wsola: None,
+            wsola,
         }
     }
 

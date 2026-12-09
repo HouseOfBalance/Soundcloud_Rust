@@ -25,7 +25,7 @@ use crate::api::discover::Resolved;
 use crate::api::ytmusic::{
     contains_whole_phrase, global_resolve_semaphore, requested_derivative_mask,
     unified_track_cache_get, unified_track_cache_put, upgrade_ytm_thumbnail_url,
-    CANONICAL_CACHE_CAPACITY, YTM_ORIGIN,
+    CANONICAL_CACHE_CAPACITY, YTM_CLIENT_VERSION, YTM_ORIGIN,
 };
 use crate::api::{
     read_html_head_bounded, read_response_bytes_capped, SoundCloudClient,
@@ -1958,7 +1958,7 @@ impl SoundCloudClient {
 
     async fn fetch_spotify_track_fallback(&self, id: &str) -> Result<ExternalTrackMeta, String> {
         let track_url = format!("https://open.spotify.com/track/{id}");
-        let enc_url = urlencoding::encode(&track_url);
+        let enc_url = crate::api::url_encode(&track_url);
         let oembed_url = format!("https://open.spotify.com/oembed?url={enc_url}");
 
         let (oembed_res, page_res) = tokio::join!(
@@ -2025,7 +2025,7 @@ impl SoundCloudClient {
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let oembed_url = format!(
             "https://www.youtube.com/oembed?url={}&format=json",
-            urlencoding::encode(&watch_url)
+            crate::api::url_encode(&watch_url)
         );
         let resp = self
             .media_http
@@ -2067,7 +2067,7 @@ impl SoundCloudClient {
             "context": {
                 "client": {
                     "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20250101.01.00",
+                    "clientVersion": YTM_CLIENT_VERSION,
                     "hl": "en",
                     "gl": "US"
                 }
@@ -2254,16 +2254,27 @@ impl SoundCloudClient {
         };
 
         let mut matched: Option<Track> = None;
-        if let Ok((candidates, _)) = self.search_tracks(&primary_query, 12, 0).await {
+        if let Ok((candidates, _)) = self
+            .search_tracks_with_access(&primary_query, 12, 0, true)
+            .await
+        {
             matched = pick_best_import_candidate(meta, candidates);
         }
 
         if matched.is_none() && !artist_q.is_empty() && !clean_title.is_empty() {
             matched = self
-                .search_tracks(&clean_title, 10, 0)
+                .search_tracks_with_access(&clean_title, 10, 0, true)
                 .await
                 .ok()
                 .and_then(|(fallback_cands, _)| pick_best_import_candidate(meta, fallback_cands));
+        }
+
+        if matched.is_none() && !crate::api::adblock::hide_previews_enabled() {
+            matched = self
+                .search_tracks_with_access(&primary_query, 10, 0, false)
+                .await
+                .ok()
+                .and_then(|(cands, _)| pick_best_import_candidate(meta, cands));
         }
 
         if let Some(ref found) = matched {

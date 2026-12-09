@@ -737,14 +737,14 @@ fn is_promoted_or_spam_track_pure(check: TrackAdCheck<'_>) -> bool {
         }
     }
 
-    // Ultra-short `< 22s` (`1..22_000` ms) promo/jingle spam filter.
+    // Ultra-short `< 22s` (`1..22_000` ms) search-result promo/jingle spam filter.
     // Note: `duration_ms == 0` represents unhydrated catalog stubs and is never dropped here.
     (1..22_000).contains(&check.duration_ms)
-        && (check.is_search_result
-            || SHORT_JINGLE_KEYWORDS.iter().any(|&kw| {
-                contains_ascii_case_insensitive(t, kw)
-                    || contains_ascii_case_insensitive(check.artist, kw)
-            }))
+        && check.is_search_result
+        && SHORT_JINGLE_KEYWORDS.iter().any(|&kw| {
+            contains_ascii_case_insensitive(t, kw)
+                || contains_ascii_case_insensitive(check.artist, kw)
+        })
 }
 
 #[cfg(test)]
@@ -921,9 +921,30 @@ https://cf-hls-media.sndcdn.com/real_audio.ts
             is_search_result: true,
             ..Default::default()
         }));
-        assert!(blocked_ads_count() >= before + 4);
+        assert!(is_promoted_or_spam_track(TrackAdCheck {
+            title: "Buy Beats Promo Out Now",
+            artist: "Producer",
+            duration_ms: 15_000,
+            is_search_result: true,
+            ..Default::default()
+        }));
+        assert!(blocked_ads_count() >= before + 5);
 
-        // Legitimate tracks (including words like "Bad" or unhydrated 0ms stubs) must pass.
+        // Legitimate tracks (including clean <22s songs, non-search tracks, words like "Bad", or unhydrated 0ms stubs) must pass.
+        assert!(!is_promoted_or_spam_track(TrackAdCheck {
+            title: "Album Intro",
+            artist: "Indie Band",
+            duration_ms: 15_000,
+            is_search_result: true,
+            ..Default::default()
+        }));
+        assert!(!is_promoted_or_spam_track(TrackAdCheck {
+            title: "Interlude (Out Now)",
+            artist: "Indie Band",
+            duration_ms: 15_000,
+            is_search_result: false,
+            ..Default::default()
+        }));
         assert!(!is_promoted_or_spam_track(TrackAdCheck {
             title: "Bad Guy",
             artist: "Billie Eilish",

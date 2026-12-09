@@ -25,8 +25,45 @@ struct IdOnlyDto {
 
 #[derive(Debug, Deserialize)]
 struct PlaylistIdsDto {
+    track_count: Option<usize>,
     #[serde(default)]
     tracks: Vec<IdOnlyDto>,
+}
+
+fn ensure_editable_sc_playlist_id(playlist_id: u64) -> Result<(), String> {
+    if crate::api::ytmusic::is_synthetic_playlist_id(playlist_id) {
+        return Err("External catalog playlists cannot be modified on SoundCloud".to_string());
+    }
+    Ok(())
+}
+
+/// Converts a SoundCloud pagination `next_href` URL (`https://api.soundcloud.com/playlists/...`
+/// or relative `/playlists/...`) into a safe gateway-relative `/playlists/...` path+query.
+pub(crate) fn session_next_rel_path(next_href: &str) -> Option<String> {
+    let trimmed = next_href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("/playlists/") {
+        return Some(trimmed.to_string());
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let allowed_host = host.eq_ignore_ascii_case("api.soundcloud.com")
+        || host.eq_ignore_ascii_case("api-v2.soundcloud.com")
+        || crate::config::normalize_oauth_api_host(&format!("https://{host}")).is_some();
+    if !allowed_host || !parsed.path().starts_with("/playlists/") {
+        return None;
+    }
+    let mut rel = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        rel.push('?');
+        rel.push_str(q);
+    }
+    Some(rel)
 }
 
 fn playlist_urn_path(playlist_id: u64) -> String {
@@ -147,6 +184,7 @@ impl SoundCloudClient {
         body: &Value,
         cid: &str,
     ) -> Result<Value, (Option<StatusCode>, String)> {
+        crate::api::ensure_trusted_sc_api_v2_url(url).map_err(|e| (None, e))?;
         let full_url = append_client_id(url, cid);
         let mut req = self.http.request(method, &full_url).json(body);
         if let Some(tok) = self.oauth_token.read().await.as_deref() {
@@ -157,7 +195,10 @@ impl SoundCloudClient {
             .await
             .map_err(|e| (None, format!("Network error: {e}")))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let bytes = crate::api::read_response_bytes_capped(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err((Some(status), http_error_detail(status, &text)));
         }
@@ -192,7 +233,7 @@ impl SoundCloudClient {
         for &host in self.active_oauth_hosts().await {
             let url = format!("{host}{path}");
             let mut req = self
-                .http
+                .no_redirect_http
                 .request(method.clone(), &url)
                 .header("x-session-id", &sid)
                 .timeout(Duration::from_secs(15));
@@ -202,7 +243,10 @@ impl SoundCloudClient {
             match req.send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
+                    let bytes = crate::api::read_response_bytes_capped(resp, 512 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes);
                     if status.is_success() {
                         return Ok(parse_optional_json(&text));
                     }
@@ -248,6 +292,7 @@ impl SoundCloudClient {
     }
 
     pub async fn rename_playlist(&self, playlist_id: u64, title: &str) -> Result<(), String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         let body = json!({ "playlist": { "title": title } });
         if self.playlist_edit_mode().await? {
             let url = format!("{SC_API_V2}/playlists/{playlist_id}");
@@ -260,6 +305,7 @@ impl SoundCloudClient {
     }
 
     pub async fn delete_playlist(&self, playlist_id: u64) -> Result<(), String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         if self.playlist_edit_mode().await? {
             let url = format!("{SC_API_V2}/playlists/{playlist_id}");
             self.api_send_empty(Method::DELETE, &url).await
@@ -270,29 +316,73 @@ impl SoundCloudClient {
         }
     }
 
-    /// Fresh ordered track ids of a playlist (never trusts possibly filtered local lists).
+    /// Fresh ordered track ids of a playlist (never trusts unauthenticated or unpaginated partial lists).
     pub async fn playlist_track_ids(&self, playlist_id: u64) -> Result<Vec<u64>, String> {
-        let url = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full");
+        ensure_editable_sc_playlist_id(playlist_id)?;
         let direct = self.playlist_edit_mode().await?;
-        match self.api_request_json::<PlaylistIdsDto>(Method::GET, &url).await {
-            Ok(dto) => return Ok(dto.tracks.into_iter().map(|t| t.id).collect()),
-            Err(e) if direct => return Err(e),
-            Err(_) => {}
+        if direct {
+            let url = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full");
+            let dto: PlaylistIdsDto = self.api_request_json(Method::GET, &url).await?;
+            if dto.track_count.is_some_and(|tc| tc > dto.tracks.len()) {
+                return Err(
+                    "Refusing to overwrite playlist: SoundCloud returned an incomplete track list"
+                        .to_string(),
+                );
+            }
+            return Ok(dto.tracks.into_iter().map(|t| t.id).collect());
         }
-        // Session mode + private playlist: ask the gateway (official API shapes).
+
+        // OAuth session mode: always read through the authenticated gateway (never unauthenticated
+        // api-v2, which silently hides private tracks inside public playlists!) and paginate all pages.
         let base = playlist_urn_path(playlist_id);
+        let mut all_ids = Vec::new();
+        let mut next_path = Some(format!("{base}/tracks?limit=200&linked_partitioning=true"));
+        let mut pages = 0usize;
         let mut last_err = String::new();
-        for path in [format!("{base}/tracks?limit=500&linked_partitioning=true"), base] {
+        while let Some(path) = next_path.take() {
+            if pages >= 50 {
+                return Err("Refusing to overwrite playlist exceeding 10,000 tracks".to_string());
+            }
+            pages += 1;
             match self.session_send(Method::GET, &path, None).await {
                 Ok(v) => {
-                    let ids = extract_track_ids(&v);
-                    if !ids.is_empty() || v.get("tracks").is_some() || v.get("collection").is_some() {
-                        return Ok(ids);
+                    let page_ids = extract_track_ids(&v);
+                    all_ids.extend(page_ids);
+                    if let Some(nh) = v.get("next_href").and_then(Value::as_str) {
+                        next_path = Some(session_next_rel_path(nh).ok_or_else(|| {
+                            "Refusing to overwrite playlist: invalid pagination cursor".to_string()
+                        })?);
+                    } else if pages > 1
+                        || !all_ids.is_empty()
+                        || v.get("collection").is_some()
+                        || v.get("tracks").is_some()
+                    {
+                        return Ok(all_ids);
                     }
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    last_err = e;
+                    break;
+                }
             }
         }
+
+        if pages <= 1 && all_ids.is_empty() {
+            if let Ok(v) = self.session_send(Method::GET, &base, None).await {
+                let ids = extract_track_ids(&v);
+                let expected = v.get("track_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if expected > ids.len() {
+                    return Err(
+                        "Refusing to overwrite playlist: incomplete track count from session gateway"
+                            .to_string(),
+                    );
+                }
+                if !ids.is_empty() || v.get("tracks").is_some() {
+                    return Ok(ids);
+                }
+            }
+        }
+
         Err(if last_err.is_empty() {
             "Could not read the playlist's tracks".to_string()
         } else {
@@ -302,6 +392,7 @@ impl SoundCloudClient {
 
     /// Replaces the full ordered track list of a playlist.
     pub async fn set_playlist_track_ids(&self, playlist_id: u64, ids: &[u64]) -> Result<(), String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         if self.playlist_edit_mode().await? {
             let url = format!("{SC_API_V2}/playlists/{playlist_id}");
             let body = json!({ "playlist": { "tracks": ids } });
@@ -320,6 +411,7 @@ impl SoundCloudClient {
         playlist_id: u64,
         add: &[u64],
     ) -> Result<(usize, usize), String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         let mut ids = self.playlist_track_ids(playlist_id).await?;
         let appended = merge_track_ids(&mut ids, add);
         if appended > 0 {
@@ -334,6 +426,7 @@ impl SoundCloudClient {
         playlist_id: u64,
         track_id: u64,
     ) -> Result<usize, String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         let mut ids = self.playlist_track_ids(playlist_id).await?;
         let before = ids.len();
         ids.retain(|&id| id != track_id);
@@ -349,6 +442,7 @@ impl SoundCloudClient {
         playlist_id: u64,
         liked: bool,
     ) -> Result<(), String> {
+        ensure_editable_sc_playlist_id(playlist_id)?;
         if self.playlist_edit_mode().await? {
             let url = format!("{SC_API_V2}/users/{user_id}/playlist_likes/{playlist_id}");
             let method = if liked { Method::PUT } else { Method::DELETE };
@@ -399,5 +493,36 @@ mod tests {
         assert!(playlist_from_response(Value::Null, "x", 0).is_none());
         assert_eq!(playlist_urn_path(3), "/playlists/soundcloud%3Aplaylists%3A3");
         assert_eq!(session_tracks_body(&[5])[0]["urn"], "soundcloud:tracks:5");
+    }
+
+    #[test]
+    fn synthetic_playlist_guard_and_session_next_rel_path_reject_untrusted_inputs() {
+        let ytm_id = crate::api::ytmusic::ytm_playlist_id("PL_synth_99");
+        assert!(ensure_editable_sc_playlist_id(ytm_id).is_err());
+        assert!(ensure_editable_sc_playlist_id(12_345_678).is_ok());
+
+        assert_eq!(
+            session_next_rel_path(
+                "https://api.soundcloud.com/playlists/soundcloud%3Aplaylists%3A9/tracks?cursor=abc&limit=200"
+            )
+            .as_deref(),
+            Some("/playlists/soundcloud%3Aplaylists%3A9/tracks?cursor=abc&limit=200")
+        );
+        assert_eq!(
+            session_next_rel_path("/playlists/soundcloud%3Aplaylists%3A9/tracks?page=2").as_deref(),
+            Some("/playlists/soundcloud%3Aplaylists%3A9/tracks?page=2")
+        );
+        assert_eq!(
+            session_next_rel_path("https://evil.example.com/playlists/1/tracks"),
+            None
+        );
+        assert_eq!(
+            session_next_rel_path("http://api.soundcloud.com/playlists/1/tracks"),
+            None
+        );
+        assert_eq!(
+            session_next_rel_path("https://api.soundcloud.com/users/1/tracks"),
+            None
+        );
     }
 }

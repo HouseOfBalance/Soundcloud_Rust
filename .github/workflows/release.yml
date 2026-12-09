@@ -1,12 +1,10 @@
 name: Release Windows & Android Binaries
 
 on:
-  push:
-    branches: ['codex/build-*']
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.2.0)"
+        description: "Release tag (e.g. v2.3.3)"
         required: true
         type: string
 
@@ -38,6 +36,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
+
+      - name: Run Windows MSVC unit tests
+        working-directory: desktop
+        run: cargo test --locked --target x86_64-pc-windows-msvc
 
       - name: Build Windows MSVC release binary
         working-directory: desktop
@@ -72,18 +74,19 @@ jobs:
 
       - name: Test Android Rust core
         working-directory: android/rust-core
-        run: cargo test -- --test-threads=1
+        run: cargo test --locked -- --test-threads=1
 
       - name: Probe live YouTube Music search and full Audius stream
         if: github.event_name == 'push'
         continue-on-error: true
         working-directory: android/rust-core
-        run: cargo test public_catalog_playback_smoke -- --ignored
+        run: cargo test --locked public_catalog_playback_smoke -- --ignored
 
       - name: Probe Spotify discovery with a Vietnamese title and artist
         if: github.event_name == 'push'
+        continue-on-error: true
         working-directory: android/rust-core
-        run: cargo test spotify_osad_search_smoke -- --ignored
+        run: cargo test --locked spotify_osad_search_smoke -- --ignored
 
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
@@ -106,7 +109,7 @@ jobs:
             fi
           fi
           echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release --locked
           ls -lh ../app/src/main/jniLibs/*/libmotly_core.so
 
       - name: Setup Java 17
@@ -122,8 +125,24 @@ jobs:
 
       - name: Generate release keystore
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MOTLY_KEYSTORE_B64: ${{ secrets.MOTLY_KEYSTORE_B64 }}
+          MOTLY_KEYSTORE_PASS: ${{ secrets.MOTLY_KEYSTORE_PASS }}
         run: |
-          if [ ! -f android/app/release-keystore.jks ]; then
+          set -euo pipefail
+          KEYSTORE_B64_CLEAN="$(printf '%s' "${MOTLY_KEYSTORE_B64:-}" | tr -d '[:space:]')"
+          if [ -n "$KEYSTORE_B64_CLEAN" ]; then
+            if [ -z "${MOTLY_KEYSTORE_PASS:-}" ]; then
+              echo "Error: MOTLY_KEYSTORE_B64 is set, but MOTLY_KEYSTORE_PASS is missing." >&2
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_B64_CLEAN" | base64 -d > android/app/release-keystore.jks
+            chmod 600 android/app/release-keystore.jks
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Error: MOTLY_KEYSTORE_B64 secret is required for official workflow_dispatch releases; refusing to generate a throwaway signing key." >&2
+            exit 1
+          elif [ ! -f android/app/release-keystore.jks ]; then
             keytool -genkeypair -v \
               -keystore android/app/release-keystore.jks \
               -storetype PKCS12 \
@@ -140,9 +159,9 @@ jobs:
         working-directory: android
         env:
           MOTLY_KEYSTORE_PATH: ${{ github.workspace }}/android/app/release-keystore.jks
-          MOTLY_KEYSTORE_PASS: motlyscl
-          MOTLY_KEY_ALIAS: motly
-          MOTLY_KEY_PASS: motlyscl
+          MOTLY_KEYSTORE_PASS: ${{ secrets.MOTLY_KEYSTORE_B64 == '' && 'motlyscl' || secrets.MOTLY_KEYSTORE_PASS }}
+          MOTLY_KEY_ALIAS: ${{ secrets.MOTLY_KEYSTORE_B64 == '' && 'motly' || (secrets.MOTLY_KEY_ALIAS || 'motly') }}
+          MOTLY_KEY_PASS: ${{ secrets.MOTLY_KEYSTORE_B64 == '' && 'motlyscl' || (secrets.MOTLY_KEY_PASS || secrets.MOTLY_KEYSTORE_PASS) }}
         run: gradle assembleRelease --no-daemon
 
       - name: Stage & rename signed Android APKs
@@ -246,6 +265,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid release tag format '$RELEASE_TAG' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-dist/* --clobber
           else

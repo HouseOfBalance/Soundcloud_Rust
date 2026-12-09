@@ -264,17 +264,38 @@ pub fn segment_iv(explicit_iv: Option<[u8; 16]>, media_sequence: u64, seg_index:
     seq.to_be_bytes()
 }
 
-fn parse_attr(attrs: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    let pos = attrs.find(&prefix)?;
-    let rest = &attrs[pos + prefix.len()..];
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        Some(quoted[..end].to_string())
-    } else {
-        let end = rest.find(',').unwrap_or(rest.len());
-        Some(rest[..end].trim().to_string())
+fn parse_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
     }
+    let mut in_quotes = false;
+    let mut prev_delim = true;
+
+    for (idx, ch) in attrs.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            prev_delim = false;
+            continue;
+        }
+        let can_match = !in_quotes && prev_delim;
+        prev_delim = ch == ',' || ch.is_ascii_whitespace();
+        if !can_match {
+            continue;
+        }
+        if let Some(rest) = attrs
+            .get(idx..)
+            .and_then(|s| s.strip_prefix(key))
+            .and_then(|s| s.strip_prefix('='))
+        {
+            return if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split_once('"').map(|(val, _)| val)
+            } else {
+                let val = rest.split_once(',').map_or(rest, |(v, _)| v);
+                Some(val.trim())
+            };
+        }
+    }
+    None
 }
 
 fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
@@ -305,14 +326,14 @@ pub fn parse_ext_x_key(line: &str, base_url: &Url) -> Option<HlsKeyDirective> {
         return Some(HlsKeyDirective::UnsupportedDrm("FairPlay".to_string()));
     }
     let resolved = if uri_raw.starts_with("http://") || uri_raw.starts_with("https://") {
-        uri_raw
+        uri_raw.to_string()
     } else {
         base_url
-            .join(&uri_raw)
+            .join(uri_raw)
             .map(|u| u.to_string())
-            .unwrap_or(uri_raw)
+            .unwrap_or_else(|_| uri_raw.to_string())
     };
-    let iv = parse_attr(attrs, "IV").and_then(|s| parse_hex_iv(&s));
+    let iv = parse_attr(attrs, "IV").and_then(parse_hex_iv);
     Some(HlsKeyDirective::Aes128 { uri: resolved, iv })
 }
 
@@ -1157,6 +1178,41 @@ high/playlist.m3u8
 ";
         let picked = resolve_master_m3u8_variant(master, "https://sc.example/abr/master.m3u8");
         assert_eq!(picked.as_deref(), Some("https://sc.example/abr/high/playlist.m3u8"));
+    }
+
+    #[test]
+    fn parse_attr_respects_rfc8216_delimiters_and_quoted_strings() {
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=64000,BANDWIDTH=256000,CODECS=\"mp4a.40.2\"
+high/playlist.m3u8
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=220000,BANDWIDTH=128000,CODECS=\"mp4a.40.2\"
+mid/playlist.m3u8
+";
+        let picked = resolve_master_m3u8_variant(master, "https://sc.example/abr/master.m3u8");
+        assert_eq!(
+            picked.as_deref(),
+            Some("https://sc.example/abr/high/playlist.m3u8")
+        );
+
+        let base = Url::parse("https://cdn.example.com/hls/playlist.m3u8").unwrap();
+        let key_line = r#"#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/k?IV=1&METHOD=NONE,IV=0x99",IV=0x0000000000000000000000000000007B"#;
+        let dir = parse_ext_x_key(key_line, &base).unwrap();
+        let mut expected_iv = [0u8; 16];
+        expected_iv[15] = 0x7B;
+        assert_eq!(
+            dir,
+            HlsKeyDirective::Aes128 {
+                uri: "https://keys.example.com/k?IV=1&METHOD=NONE,IV=0x99".to_string(),
+                iv: Some(expected_iv),
+            }
+        );
+
+        assert_eq!(
+            parse_attr("AVERAGE-BANDWIDTH=64000, BANDWIDTH=256000", "BANDWIDTH"),
+            Some("256000")
+        );
+        assert_eq!(parse_attr("AVERAGE-BANDWIDTH=64000", "BANDWIDTH"), None);
     }
 
     #[test]

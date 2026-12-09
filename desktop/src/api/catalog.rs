@@ -677,24 +677,40 @@ impl SoundCloudClient {
         }
     }
 
+    pub async fn search_tracks_with_access(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        playable_only: bool,
+    ) -> Result<(Vec<Track>, bool), String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let encoded_q = crate::api::url_encode(trimmed);
+        let access = if playable_only {
+            "playable"
+        } else {
+            "playable,preview,blocked"
+        };
+        let url = format!(
+            "{SC_API_V2}/search/tracks?q={encoded_q}&limit={limit}&offset={offset}&access={access}&linked_partitioning=1"
+        );
+        let resp: SearchTracksResponse = self.api_request_json(Method::GET, &url).await?;
+        let has_more = resp.next_href.is_some();
+        let tracks = process_search_tracks_page(trimmed, resp.collection);
+        Ok((tracks, has_more))
+    }
+
     pub async fn search_tracks(
         &self,
         query: &str,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<Track>, bool), String> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok((Vec::new(), false));
-        }
-        let encoded_q = urlencoding::encode(trimmed);
-        let url = format!(
-            "{SC_API_V2}/search/tracks?q={encoded_q}&limit={limit}&offset={offset}&access=playable,preview,blocked&linked_partitioning=1"
-        );
-        let resp: SearchTracksResponse = self.api_request_json(Method::GET, &url).await?;
-        let has_more = resp.next_href.is_some();
-        let tracks = process_search_tracks_page(trimmed, resp.collection);
-        Ok((tracks, has_more))
+        self.search_tracks_with_access(query, limit, offset, false)
+            .await
     }
 
     pub async fn fetch_likes(
@@ -743,17 +759,21 @@ impl SoundCloudClient {
         track_id: u64,
         liked: bool,
     ) -> Result<(), String> {
-        if self.has_direct_token().await {
+        let res = if self.has_direct_token().await {
             let url = format!("{SC_API_V2}/users/{user_id}/track_likes/{track_id}");
             let method = if liked { Method::PUT } else { Method::DELETE };
-            return self.api_send_empty(method, &url).await;
-        }
-        if self.current_session_id().await.is_some() {
+            self.api_send_empty(method, &url).await
+        } else if self.current_session_id().await.is_some() {
             let path = format!("/likes/tracks/soundcloud%3Atracks%3A{track_id}");
             let method = if liked { Method::POST } else { Method::DELETE };
-            return self.scnative_send_empty(method, &path).await;
+            self.scnative_send_empty(method, &path).await
+        } else {
+            return Err("Sign in to like tracks".to_string());
+        };
+        if res.is_ok() {
+            crate::api::ytmusic::unified_track_cache_set_liked(track_id, liked);
         }
-        Err("Sign in to like tracks".to_string())
+        res
     }
 
     pub async fn fetch_playlists(&self, user_id: u64) -> Result<Vec<Playlist>, String> {
@@ -815,8 +835,48 @@ impl SoundCloudClient {
         if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
             return self.fetch_ytm_playlist_tracks_by_id(playlist_id, "en").await;
         }
+        if crate::api::external_import::is_imported_playlist_id(playlist_id) {
+            return Err("Imported playlist tracks are stored locally".to_string());
+        }
         let url = format!("{SC_API_V2}/playlists/{playlist_id}?representation=full&access=playable,preview,blocked");
-        let raw: RawPlaylistDto = self.api_request_json(Method::GET, &url).await?;
+        let raw: RawPlaylistDto = match self.api_request_json(Method::GET, &url).await {
+            Ok(dto) => dto,
+            Err(api_err) => {
+                if !self.has_direct_token().await && self.current_session_id().await.is_some() {
+                    let mut out = Vec::new();
+                    let mut seen = HashSet::new();
+                    let mut next_path = Some(format!(
+                        "/playlists/soundcloud%3Aplaylists%3A{playlist_id}/tracks?limit=200&linked_partitioning=true"
+                    ));
+                    let mut pages = 0usize;
+                    while let Some(path) = next_path.take() {
+                        if pages >= 10 {
+                            break;
+                        }
+                        pages += 1;
+                        let page: serde_json::Value =
+                            self.scnative_request_json(Method::GET, &path, None).await?;
+                        if let Some(items) = page.get("collection").and_then(serde_json::Value::as_array) {
+                            for item in items {
+                                if let Ok(raw_t) = serde_json::from_value::<RawTrackDto>(item.clone()) {
+                                    if let Some(t) = map_raw_track(raw_t, false) {
+                                        if seen.insert(t.id) {
+                                            out.push(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        next_path = page
+                            .get("next_href")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(crate::api::playlists_edit::session_next_rel_path);
+                    }
+                    return Ok(out);
+                }
+                return Err(api_err);
+            }
+        };
 
         let ordered_ids: Vec<u64> = raw.tracks.iter().map(|t| t.id).collect();
         let mut by_id: HashMap<u64, Track> = HashMap::with_capacity(ordered_ids.len());

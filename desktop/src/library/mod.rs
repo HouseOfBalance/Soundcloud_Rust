@@ -156,6 +156,9 @@ pub fn playlist_is_owned(pl: &Playlist) -> bool {
 
 /// Ownership rule shared by the UI context and the app glue.
 pub fn is_owned_by(pl: &Playlist, user_id: Option<u64>, user_name: &str) -> bool {
+    if crate::api::ytmusic::is_synthetic_playlist_id(pl.id) {
+        return false;
+    }
     match (user_id, pl.creator_id) {
         (Some(uid), Some(cid)) => uid == cid,
         (Some(_), None) => !user_name.is_empty() && pl.creator == user_name,
@@ -201,14 +204,12 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const PERSIST_WORKER_STACK_BYTES: usize = 256 * 1024;
 
 enum PersistJob {
-    Bytes(Vec<u8>),
     Deferred(DeferredWriteFn),
 }
 
 impl PersistJob {
     fn resolve(self) -> Option<Vec<u8>> {
         match self {
-            Self::Bytes(bytes) => Some(bytes),
             Self::Deferred(build) => build(),
         }
     }
@@ -296,12 +297,6 @@ fn enqueue_persist_job(path: PathBuf, job: PersistJob) {
     hub.work_cv.notify_one();
 }
 
-/// Enqueues pre-serialized `bytes` for coalesced background atomic disk write on `motly-persist`.
-#[allow(dead_code)]
-pub fn enqueue_write_atomic(path: PathBuf, bytes: Vec<u8>) {
-    enqueue_persist_job(path, PersistJob::Bytes(bytes));
-}
-
 /// Enqueues a deferred builder closure so heavy serialization (or DPAPI encryption) and atomic
 /// disk I/O both run off the UI thread on `motly-persist`, coalesced by target `path`.
 pub fn enqueue_write_deferred(
@@ -311,9 +306,10 @@ pub fn enqueue_write_deferred(
     enqueue_persist_job(path, PersistJob::Deferred(Box::new(build)));
 }
 
-/// Blocks until all queued and in-flight background writes have been committed to disk.
-/// Call on application exit (and in unit tests) so zero state is lost on shutdown.
+/// Blocks until all queued and in-flight background writes (including offline manifest I/O)
+/// have been committed to disk. Call on application exit (and in unit tests).
 pub fn flush_pending_writes() {
+    offline::flush_pending_io();
     let hub = persist_hub();
     let mut guard = hub.mu.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.worker_started {
@@ -332,6 +328,17 @@ pub fn flush_pending_writes() {
     }
 }
 
+fn clear_readonly_if_needed(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `path` (unique `.tmp` + rename) so crashes never corrupt it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -343,6 +350,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("Write failed: {e}"))?;
     if std::fs::rename(&tmp, path).is_err() {
+        clear_readonly_if_needed(path);
         let _ = std::fs::remove_file(path);
         if let Err(e) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
@@ -384,6 +392,9 @@ mod tests {
         assert!(is_owned_by(&pl(None, "me"), Some(7), "me"));
         assert!(!is_owned_by(&pl(None, ""), Some(7), ""));
         assert!(!is_owned_by(&pl(Some(7), "me"), None, "me"));
+        let mut ytm_pl = pl(Some(7), "me");
+        ytm_pl.id = crate::api::ytmusic::ytm_playlist_id("PL_synth_test");
+        assert!(!is_owned_by(&ytm_pl, Some(7), "me"));
     }
 
     #[test]
@@ -398,10 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn write_atomic_replaces_existing_file() {
+    fn write_atomic_replaces_existing_and_readonly_file() {
         let dir = std::env::temp_dir().join(format!("motly_lib_atomic_{}", std::process::id()));
         let path = dir.join("state.json");
         write_atomic(&path, b"one").unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
 
@@ -432,7 +446,6 @@ mod tests {
         ));
         let gate_path = dir.join("gate.json");
         let deferred_path = dir.join("session.json");
-        let atomic_path = dir.join("raw.json");
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -455,7 +468,6 @@ mod tests {
                 runs.fetch_add(1, Ordering::SeqCst);
                 Some(format!("deferred-{i}").into_bytes())
             });
-            enqueue_write_atomic(atomic_path.clone(), format!("raw-{i}").into_bytes());
         }
 
         let _ = release_tx.send(());
@@ -467,7 +479,6 @@ mod tests {
             "10 rapid deferred writes to the same path must coalesce into 1 build+write"
         );
         assert_eq!(std::fs::read(&deferred_path).unwrap(), b"deferred-9");
-        assert_eq!(std::fs::read(&atomic_path).unwrap(), b"raw-9");
         assert_eq!(std::fs::read(&gate_path).unwrap(), b"gate-ok");
 
         let _ = std::fs::remove_dir_all(&dir);

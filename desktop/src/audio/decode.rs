@@ -1037,4 +1037,49 @@ mod tests {
         assert_eq!(safe.next(), Some(250.0));
         assert_eq!(safe.next(), Some(251.0));
     }
+
+    #[test]
+    fn opus_source_decodes_valid_toc_packet_and_honors_preskip() {
+        use ogg::writing::{PacketWriteEndInfo, PacketWriter};
+        use std::io::Cursor;
+
+        let mut ogg_bytes = Vec::new();
+        {
+            let mut pw = PacketWriter::new(&mut ogg_bytes);
+            // 19-byte RFC 7845 OpusHead: 2 channels, pre_skip = 312 frames (624 stereo samples), 48 kHz
+            let mut head = Vec::with_capacity(19);
+            head.extend_from_slice(b"OpusHead");
+            head.push(1); // version
+            head.push(2); // channels = 2
+            head.extend_from_slice(&312u16.to_le_bytes()); // pre_skip = 312 frames
+            head.extend_from_slice(&48_000u32.to_le_bytes());
+            head.extend_from_slice(&0i16.to_le_bytes());
+            head.push(0); // mapping family 0
+            pw.write_packet(head, 42, PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+
+            let mut tags = Vec::new();
+            tags.extend_from_slice(b"OpusTags");
+            tags.extend_from_slice(&5u32.to_le_bytes());
+            tags.extend_from_slice(b"motly");
+            tags.extend_from_slice(&0u32.to_le_bytes());
+            pw.write_packet(tags, 42, PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+
+            // Two 20 ms CELT FB stereo TOC packets (`0xFC` = config 31, stereo=1, code 0 -> 960 frames each = 1920 frames total).
+            pw.write_packet(vec![0xFC, 0x00, 0x00], 42, PacketWriteEndInfo::NormalPacket, 960)
+                .unwrap();
+            pw.write_packet(vec![0xFC, 0x00, 0x00], 42, PacketWriteEndInfo::EndStream, 1920)
+                .unwrap();
+        }
+
+        assert!(is_ogg_opus(&ogg_bytes));
+        let mut src = OpusSource::from_reader(Cursor::new(ogg_bytes)).expect("valid Ogg Opus");
+        assert_eq!(src.channels().get(), 2);
+        assert_eq!(src.sample_rate().get(), 48_000);
+        let pcm: Vec<f32> = (&mut src).collect();
+        // 1920 decoded stereo frames minus 312 pre-skip frames = 1608 stereo frames = 3216 f32 samples.
+        assert_eq!(pcm.len(), (1920 - 312) * 2);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+    }
 }

@@ -16,6 +16,9 @@ pub mod i18n;
 #[path = "../../../desktop/src/models.rs"]
 pub mod models;
 
+#[path = "../../../desktop/src/config_shared.rs"]
+pub mod config_shared;
+
 pub mod config;
 
 #[path = "../../../desktop/src/api/mod.rs"]
@@ -390,25 +393,49 @@ async fn prepare_track_cached_or_stream(
     } else {
         0.0
     };
+    let allow_preview = !crate::api::adblock::hide_previews_enabled();
 
-    let outcome = state
+    let outcome = match state
         .client
-        .stream_track_from_offset(track_id, prefer_hq, 0.0, duration_secs, false, &sink)
-        .await?;
+        .stream_track_from_offset(track_id, prefer_hq, 0.0, duration_secs, allow_preview, &sink)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            drop(sink);
+            let _ = fs::remove_file(&part_path);
+            return Err(e);
+        }
+    };
 
     sync_client_id_if_updated(state, state.client.current_client_id().await);
 
     let is_preview = outcome.quality.is_preview() || guard.live.is_preview();
-    if is_preview || !outcome.is_complete_from_zero {
-        return Err("Full recording unavailable".into());
-    }
-    let target_path = cache.track_path(track_id);
-    sink.finalize_to(&target_path)?;
-
-    guard.complete();
-
-    cache.write_quality(track_id, outcome.quality);
-    cache.enforce_limit(limit_mb, Some(track_id));
+    let target_path = if is_preview || !outcome.is_complete_from_zero {
+        if is_preview && !allow_preview {
+            drop(sink);
+            let _ = fs::remove_file(&part_path);
+            return Err("Full recording unavailable".into());
+        }
+        let preview_path = cache.dir.join(format!("preview_{track_id}.tmp"));
+        let _ = fs::remove_file(&preview_path);
+        if let Err(e) = sink.finalize_to(&preview_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(e);
+        }
+        guard.complete();
+        preview_path
+    } else {
+        let track_path = cache.track_path(track_id);
+        if let Err(e) = sink.finalize_to(&track_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(e);
+        }
+        guard.complete();
+        cache.write_quality(track_id, outcome.quality);
+        cache.enforce_limit(limit_mb, Some(track_id));
+        track_path
+    };
 
     let resolved_ms = outcome
         .resolved_duration_secs
@@ -612,10 +639,6 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 return Err("Empty URL".to_string());
             }
             let auto_save = req.get("auto_save").and_then(Value::as_bool).unwrap_or(true);
-            if crate::api::external_import::parse_external_music_url(&url).is_some_and(|l| !l.is_collection()) {
-                let catalog = catalog::search(&state.client, "", &url, "en").await?;
-                return Ok(json!({"kind": "track", "track": catalog["tracks"][0]}));
-            }
             let resolved = state.client.resolve_any_music_url(&url).await?;
             sync_client_id_if_updated(state, state.client.current_client_id().await);
 
@@ -1110,6 +1133,23 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                 return Ok(json!({ "playlist_id": playlist_id, "tracks": tracks }));
             }
 
+            if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
+                let (lang, liked_ids) = {
+                    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.config.language, guard.liked_ids.clone())
+                };
+                let hl = match lang {
+                    Language::Vietnamese => "vi",
+                    Language::English => "en",
+                };
+                let mut tracks = state
+                    .client
+                    .fetch_ytm_playlist_tracks_by_id(playlist_id, hl)
+                    .await?;
+                sync_liked_flags(&mut tracks, &liked_ids);
+                return Ok(json!({ "playlist_id": playlist_id, "tracks": tracks }));
+            }
+
             let mut tracks = state.client.fetch_playlist_tracks(playlist_id).await?;
             {
                 let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1451,11 +1491,21 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
                     Ok(resp) if resp.status().is_success() => {
                         match resp.json::<StartOAuthDto>().await {
                             Ok(parsed) => {
-                                return Ok(json!({
-                                    "auth_url": parsed.url,
-                                    "login_request_id": parsed.login_request_id,
-                                    "api_host": host,
-                                }));
+                                match crate::api::oauth_login::validate_oauth_authorize_url(
+                                    &parsed.url,
+                                ) {
+                                    Ok(valid_url) => {
+                                        return Ok(json!({
+                                            "auth_url": valid_url,
+                                            "login_request_id": parsed.login_request_id,
+                                            "api_host": host,
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        last_err =
+                                            format!("Login endpoint returned disallowed URL: {e}");
+                                    }
+                                }
                             }
                             Err(e) => {
                                 last_err = format!("Login JSON decode error: {e}");
@@ -1492,7 +1542,7 @@ async fn dispatch_async(state: &'static CoreState, req: Value) -> Result<Value, 
 
             let status_url = format!(
                 "{host}/auth/login/status?id={}",
-                urlencoding::encode(login_request_id)
+                crate::api::url_encode(login_request_id)
             );
             let http = state.client.http_client();
             let resp = http
@@ -1712,8 +1762,23 @@ pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeSubmit<'loca
     let req = serde_json::from_str::<Value>(&raw);
     let cancellable = matches!(
         req.as_ref().ok().and_then(|v| v["cmd"].as_str()),
-        Some("catalog_audio" | "search_catalog" | "search_tracks" | "search_playlists" | "search_users" | "prepare_track" | "fetch_smart_radio"
-            | "fetch_lyrics" | "fetch_waveform" | "fetch_artist" | "fetch_playlist_tracks")
+        Some(
+            "catalog_audio"
+                | "search_catalog"
+                | "search_tracks"
+                | "search_playlists"
+                | "search_users"
+                | "prepare_track"
+                | "fetch_smart_radio"
+                | "fetch_lyrics"
+                | "fetch_waveform"
+                | "fetch_artist"
+                | "fetch_playlist_tracks"
+                | "resolve_url"
+                | "fetch_home"
+                | "start_smart_mix"
+                | "fetch_likes"
+        )
     );
     let (abort, registration) = AbortHandle::new_pair();
     if cancellable {
@@ -1739,6 +1804,9 @@ pub extern "system" fn Java_org_motlysuana_scl_core_MotlyCore_nativeSubmit<'loca
                 let _ = env.call_method(callback.as_obj(), "onComplete", "(Ljava/lang/String;)V", &[
                     JValue::Object(message.as_ref()),
                 ]);
+            }
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
             }
         }
     });

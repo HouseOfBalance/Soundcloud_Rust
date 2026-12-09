@@ -433,6 +433,38 @@ fn norm_cmp(s: &str) -> String {
         .join(" ")
 }
 
+/// Zero-allocation check verifying whether `raw` contains at least one valid `[mm:ss]` LRC line
+/// with non-empty lyric text, avoiding full `Vec<LyricLine>` allocations during candidate scoring.
+fn has_lrc_timestamp(raw: &str) -> bool {
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut saw_stamp = false;
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let inside = &after_open[..close_idx];
+            if inside.starts_with("offset:") || inside.starts_with("OFFSET:") {
+                rest = &after_open[close_idx + 1..];
+                continue;
+            }
+            if parse_lrc_tag_secs(inside).is_some() {
+                saw_stamp = true;
+                rest = &after_open[close_idx + 1..];
+            } else {
+                break;
+            }
+        }
+        if saw_stamp && !rest.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scores `/api/search` candidates, preferring synced lyrics + close title/artist/duration match.
 pub fn pick_best_record(
     records: Vec<LrcLibRecord>,
@@ -449,7 +481,7 @@ pub fn pick_best_record(
         let has_synced = rec
             .synced_lyrics
             .as_deref()
-            .is_some_and(|s| !parse_lrc(s).is_empty());
+            .is_some_and(has_lrc_timestamp);
         let has_plain = rec
             .plain_lyrics
             .as_deref()
@@ -550,13 +582,15 @@ pub async fn fetch_lyrics_for_track(
     let mut last_net_err: Option<String> = None;
     let mut any_http_ok = false;
 
+    const MAX_LRCLIB_JSON_BYTES: usize = 512 * 1024;
+
     // 1. Exact lookup on primary candidate via `/api/get`
     let primary = &candidates[0];
     if !primary.artist.is_empty() && !primary.title.is_empty() {
         let mut get_url = format!(
             "{LRCLIB_BASE_URL}/api/get?artist_name={}&track_name={}",
-            urlencoding::encode(&primary.artist),
-            urlencoding::encode(&primary.title),
+            crate::api::url_encode(&primary.artist),
+            crate::api::url_encode(&primary.title),
         );
         if let Some(d) = full_dur_secs {
             get_url.push_str(&format!("&duration={}", d.round() as u64));
@@ -564,9 +598,13 @@ pub async fn fetch_lyrics_for_track(
         match lrclib_get(http, &get_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
-                if let Ok(rec) = resp.json::<LrcLibRecord>().await {
-                    if let Some(payload) = record_to_payload(rec) {
-                        return Ok(payload);
+                if let Ok(bytes) =
+                    crate::api::read_response_bytes_capped(resp, MAX_LRCLIB_JSON_BYTES).await
+                {
+                    if let Ok(rec) = serde_json::from_slice::<LrcLibRecord>(&bytes) {
+                        if let Some(payload) = record_to_payload(rec) {
+                            return Ok(payload);
+                        }
                     }
                 }
             }
@@ -598,21 +636,25 @@ pub async fn fetch_lyrics_for_track(
         let search_url = if !cand.artist.is_empty() {
             format!(
                 "{LRCLIB_BASE_URL}/api/search?artist_name={}&track_name={}",
-                urlencoding::encode(&cand.artist),
-                urlencoding::encode(&cand.title),
+                crate::api::url_encode(&cand.artist),
+                crate::api::url_encode(&cand.title),
             )
         } else {
             format!(
                 "{LRCLIB_BASE_URL}/api/search?q={}",
-                urlencoding::encode(&cand.title),
+                crate::api::url_encode(&cand.title),
             )
         };
         match lrclib_get(http, &search_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
-                if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
-                    if let Some(payload) = pick_best_record(list, cand, full_dur_secs) {
-                        return Ok(payload);
+                if let Ok(bytes) =
+                    crate::api::read_response_bytes_capped(resp, MAX_LRCLIB_JSON_BYTES).await
+                {
+                    if let Ok(list) = serde_json::from_slice::<Vec<LrcLibRecord>>(&bytes) {
+                        if let Some(payload) = pick_best_record(list, cand, full_dur_secs) {
+                            return Ok(payload);
+                        }
                     }
                 }
             }
@@ -637,14 +679,18 @@ pub async fn fetch_lyrics_for_track(
     for (broad_q, ref_cand) in broad_queries {
         let broad_url = format!(
             "{LRCLIB_BASE_URL}/api/search?q={}",
-            urlencoding::encode(&broad_q),
+            crate::api::url_encode(&broad_q),
         );
         match lrclib_get(http, &broad_url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 any_http_ok = true;
-                if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
-                    if let Some(payload) = pick_best_record(list, ref_cand, full_dur_secs) {
-                        return Ok(payload);
+                if let Ok(bytes) =
+                    crate::api::read_response_bytes_capped(resp, MAX_LRCLIB_JSON_BYTES).await
+                {
+                    if let Ok(list) = serde_json::from_slice::<Vec<LrcLibRecord>>(&bytes) {
+                        if let Some(payload) = pick_best_record(list, ref_cand, full_dur_secs) {
+                            return Ok(payload);
+                        }
                     }
                 }
             }

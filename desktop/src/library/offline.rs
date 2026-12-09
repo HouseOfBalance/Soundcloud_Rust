@@ -416,6 +416,14 @@ pub fn unpin_all() -> usize {
     count
 }
 
+/// Blocks until all in-flight background offline manifest/unlink jobs complete.
+pub fn flush_pending_io() {
+    while BG_IO_INFLIGHT.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let _io = manifest_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+}
+
 /// Syncs `liked` state on a pinned offline track if present.
 pub fn apply_like(track_id: u64, liked: bool) {
     let target_dir = {

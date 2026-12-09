@@ -81,6 +81,7 @@ pub struct PlayTrackRequest {
 struct ActiveSource {
     track_id: u64,
     cached_path: Option<PathBuf>,
+    temp_part_path: Option<PathBuf>,
     duration_secs: f64,
     base_offset_secs: f64,
     last_wall_pos_secs: f64,
@@ -184,7 +185,6 @@ pub struct AudioEngine {
     mixer: Arc<Mutex<Mixer>>,
     volume: Arc<Mutex<f32>>,
     speed: Arc<Mutex<f32>>,
-    selected_device: Arc<Mutex<Option<String>>>,
     eq_params: Arc<EqParams>,
     active: Arc<Mutex<Option<ActiveSource>>>,
     position_secs: Arc<Mutex<f64>>,
@@ -411,7 +411,7 @@ impl AudioEngine {
         let err_thread = device_error.clone();
         let reconn_thread = device_reconnected.clone();
         let tx_thread = cmd_tx.clone();
-        let dev_thread = selected_device.clone();
+        let dev_thread = selected_device;
 
         let _ = std::thread::Builder::new()
             .name("audio-output".into())
@@ -533,7 +533,6 @@ impl AudioEngine {
             mixer: shared_mixer,
             volume: Arc::new(Mutex::new(initial_volume.clamp(0.0, 1.0))),
             speed: Arc::new(Mutex::new(initial_speed.clamp(0.5, 2.0))),
-            selected_device,
             eq_params,
             active: Arc::new(Mutex::new(None)),
             position_secs: Arc::new(Mutex::new(0.0)),
@@ -769,6 +768,45 @@ impl AudioEngine {
             .compare_exchange(generation, 0, Ordering::Release, Ordering::Relaxed);
     }
 
+    fn replace_active_source(&self, next: Option<ActiveSource>) {
+        let stale_temp = {
+            let mut guard = lock_unpoisoned(&self.active);
+            let keep = next.as_ref().and_then(|n| n.temp_part_path.as_deref());
+            let old = std::mem::replace(&mut *guard, next);
+            old.and_then(|prev| prev.temp_part_path)
+                .filter(|p| Some(p.as_path()) != keep)
+        };
+        if let Some(temp_path) = stale_temp {
+            let _ = std::fs::remove_file(temp_path);
+        }
+    }
+
+    fn reset_transition_for_player(&self, track_id: u64, bass_duck: Arc<BassDuckControl>) {
+        let (stale_next, prev_xf) = {
+            let mut tr = lock_unpoisoned(&self.transition);
+            tr.auto_advanced = None;
+            tr.active_bass_duck = Some(bass_duck);
+            let stale = match std::mem::take(&mut tr.next) {
+                NextState::Idle => NextState::Idle,
+                NextState::Appended { for_track, next, .. } if for_track == track_id => {
+                    tr.next = NextState::Ready { for_track, next };
+                    NextState::Idle
+                }
+                other if other.for_track() == Some(track_id) => {
+                    tr.next = other;
+                    NextState::Idle
+                }
+                other => other,
+            };
+            (stale, tr.crossfade.take())
+        };
+        Self::abort_next_state(stale_next);
+        if let Some(xf) = prev_xf {
+            xf.outgoing_bass_duck.reset();
+            xf.outgoing.stop();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn commit_player(
         &self,
@@ -783,29 +821,7 @@ impl AudioEngine {
         self.abort_active_live();
         self.clear_loading_if(generation);
         // [audio] clean up any active crossfade and stale/appended next-track state
-        let (stale_next, prev_xf) = {
-            let mut tr = lock_unpoisoned(&self.transition);
-            tr.auto_advanced = None;
-            tr.active_bass_duck = Some(bass_duck);
-            let stale = match std::mem::take(&mut tr.next) {
-                NextState::Idle => NextState::Idle,
-                NextState::Appended { for_track, next, .. } if for_track == meta.track_id => {
-                    tr.next = NextState::Ready { for_track, next };
-                    NextState::Idle
-                }
-                other if other.for_track() == Some(meta.track_id) => {
-                    tr.next = other;
-                    NextState::Idle
-                }
-                other => other,
-            };
-            (stale, tr.crossfade.take())
-        };
-        Self::abort_next_state(stale_next);
-        if let Some(xf) = prev_xf {
-            xf.outgoing_bass_duck.reset();
-            xf.outgoing.stop();
-        }
+        self.reset_transition_for_player(track_id, bass_duck);
         let initial_playing = !new_player.is_paused() && !new_player.empty();
         let dur_secs = meta.duration_secs;
         {
@@ -815,7 +831,7 @@ impl AudioEngine {
             }
             *guard = Some(new_player);
         }
-        *lock_unpoisoned(&self.active) = Some(meta);
+        self.replace_active_source(Some(meta));
         *lock_unpoisoned(&self.position_secs) = initial_pos_secs;
         self.store_snap_pos(initial_pos_secs);
         self.store_snap_dur(dur_secs);
@@ -846,19 +862,23 @@ impl AudioEngine {
                 self.build_player_from_file_at_offset(path, was_paused, speed, resume_pos)
             {
                 self.suppress_ended();
+                self.reset_transition_for_player(src_snapshot.track_id, bp.bass_duck);
                 if let Some(ref mut act) = *lock_unpoisoned(&self.active) {
                     act.base_offset_secs = bp.applied_seek_secs;
                     act.last_wall_pos_secs = 0.0;
                 }
                 *lock_unpoisoned(&self.position_secs) = bp.applied_seek_secs;
                 let now_playing = !bp.player.is_paused() && !bp.player.empty();
-                lock_unpoisoned(&self.transition).active_bass_duck = Some(bp.bass_duck);
                 {
                     let mut guard = lock_unpoisoned(&self.player);
                     if let Some(old) = guard.take() {
                         old.stop();
                     }
                     *guard = Some(bp.player);
+                }
+                let base_vol = *lock_unpoisoned(&self.volume);
+                if let Some(ref p) = *lock_unpoisoned(&self.player) {
+                    p.set_volume(base_vol);
                 }
                 self.store_snap_pos(bp.applied_seek_secs);
                 self.snap_is_playing.store(now_playing, Ordering::Release);
@@ -870,6 +890,7 @@ impl AudioEngine {
         let Some(client) = src_snapshot.client.clone() else {
             return;
         };
+        self.reset_transition_for_player(src_snapshot.track_id, Arc::default());
         let generation = self.load_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.loading_gen.store(generation, Ordering::Release);
         self.abort_active_live();
@@ -997,11 +1018,6 @@ impl AudioEngine {
         self.cache.clear(self.active_track_id())
     }
 
-    #[allow(dead_code)]
-    pub fn selected_device(&self) -> Option<String> {
-        lock_unpoisoned(&self.selected_device).clone()
-    }
-
     /// Plays a track by ID cleanly from `0.0s` (cached file first, else streaming `.part`).
     pub fn play_track(&self, client: SoundCloudClient, req: PlayTrackRequest) -> u64 {
         if let Some(claimed_gen) = self.try_claim_auto_advance(&client, &req) {
@@ -1045,8 +1061,7 @@ impl AudioEngine {
                     Ok(bp) => {
                         if is_poisoned_preview_cache(fallback_duration, bp.duration_secs) {
                             bp.player.stop();
-                            let _ = std::fs::remove_file(&cached);
-                            let _ = std::fs::remove_file(engine.cache.quality_path(req.track_id));
+                            engine.cache.purge_corrupt_file(&cached, req.track_id);
                         } else {
                             let dur = bp
                                 .duration_secs
@@ -1060,6 +1075,7 @@ impl AudioEngine {
                                 ActiveSource {
                                     track_id: req.track_id,
                                     cached_path: Some(cached),
+                                    temp_part_path: None,
                                     duration_secs: dur,
                                     base_offset_secs: 0.0,
                                     last_wall_pos_secs: 0.0,
@@ -1080,8 +1096,7 @@ impl AudioEngine {
                         }
                     }
                     Err(_) => {
-                        let _ = std::fs::remove_file(&cached);
-                        let _ = std::fs::remove_file(engine.cache.quality_path(req.track_id));
+                        engine.cache.purge_corrupt_file(&cached, req.track_id);
                     }
                 }
             }
@@ -1173,6 +1188,7 @@ impl AudioEngine {
                         ActiveSource {
                             track_id: src.track_id,
                             cached_path: Some(path),
+                            temp_part_path: None,
                             duration_secs: src.duration_secs,
                             base_offset_secs: bp.applied_seek_secs,
                             last_wall_pos_secs: 0.0,
@@ -1408,6 +1424,7 @@ impl AudioEngine {
                                     ActiveSource {
                                         track_id,
                                         cached_path: None,
+                                        temp_part_path: seeking_mid.then(|| part_path.clone()),
                                         duration_secs: dur,
                                         base_offset_secs: origin_secs,
                                         last_wall_pos_secs: 0.0,
@@ -1550,6 +1567,7 @@ impl AudioEngine {
                                 ActiveSource {
                                     track_id,
                                     cached_path: outcome.is_complete_from_zero.then_some(final_path),
+                                    temp_part_path: (!outcome.is_complete_from_zero).then(|| part_path.clone()),
                                     duration_secs: dur,
                                     base_offset_secs: origin,
                                     last_wall_pos_secs: 0.0,
@@ -1575,7 +1593,7 @@ impl AudioEngine {
                             });
                         }
                     }
-                    if !outcome.is_complete_from_zero {
+                    if !outcome.is_complete_from_zero && lock_unpoisoned(&self.active).as_ref().and_then(|a| a.temp_part_path.as_ref()) != Some(&part_path) {
                         let _ = std::fs::remove_file(&part_path);
                     }
                     (self.repaint_notify)();
@@ -1676,7 +1694,7 @@ impl AudioEngine {
         if let Some(old) = lock_unpoisoned(&self.player).take() {
             old.stop();
         }
-        *lock_unpoisoned(&self.active) = None;
+        self.replace_active_source(None);
         *lock_unpoisoned(&self.position_secs) = 0.0;
     }
 
@@ -2078,9 +2096,10 @@ impl AudioEngine {
         let now_playing = lock_unpoisoned(&self.player)
             .as_ref()
             .is_some_and(|p| !p.is_paused() && !p.empty());
-        *lock_unpoisoned(&self.active) = Some(ActiveSource {
+        self.replace_active_source(Some(ActiveSource {
             track_id,
             cached_path: Some(next.path),
+            temp_part_path: None,
             duration_secs: dur,
             base_offset_secs: applied_seek_secs,
             last_wall_pos_secs: wall_secs,
@@ -2090,7 +2109,7 @@ impl AudioEngine {
             live: None,
             outro_trim_secs: 0.0,
             outro_analyzed: false,
-        });
+        }));
         *lock_unpoisoned(&self.position_secs) = song_pos;
         self.store_snap_pos(song_pos);
         self.store_snap_dur(dur);
@@ -2372,6 +2391,7 @@ impl AudioEngine {
                     engine.finish_crossfade_stream(&live_ref, &final_path, outcome.quality);
                     let cache = engine.cache.clone();
                     let limit_mb = hint.cache_limit_mb;
+                    let next_track_id = hint.track_id;
                     let scan_path = final_path.clone();
                     let expected_gen = engine.load_gen.load(Ordering::Acquire);
                     let smart_xf = engine.eq_params.dsp().smart_crossfade();
@@ -2392,7 +2412,7 @@ impl AudioEngine {
                         } else {
                             0.0
                         };
-                        cache.enforce_limit(limit_mb, Some(for_track));
+                        cache.enforce_limit_preserving(limit_mb, &[for_track, next_track_id]);
                         skip
                     })
                     .await
@@ -2519,8 +2539,7 @@ impl AudioEngine {
         };
         let built = build_cached_source(&next.path, self.eq_params.clone(), intro_skip);
         let Ok(built_src) = built else {
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             lock_unpoisoned(&self.transition).next = NextState::Failed {
                 for_track,
                 next_id: next.hint.track_id,
@@ -2536,8 +2555,7 @@ impl AudioEngine {
         );
         if is_poisoned_preview_cache(fallback_dur, decoded_secs) {
             drop(source);
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             lock_unpoisoned(&self.transition).next = NextState::Failed {
                 for_track,
                 next_id: next.hint.track_id,
@@ -2630,8 +2648,7 @@ impl AudioEngine {
             (None, self.build_player_from_file_for_crossfade(&next.path, speed, 0.0, intro_skip))
         };
         let Ok(bp) = built else {
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             lock_unpoisoned(&self.transition).next = NextState::Failed {
                 for_track,
                 next_id: next.hint.track_id,
@@ -2647,8 +2664,7 @@ impl AudioEngine {
         );
         if live.is_none() && is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             incoming.stop();
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             lock_unpoisoned(&self.transition).next = NextState::Failed {
                 for_track,
                 next_id: next.hint.track_id,
@@ -2717,16 +2733,16 @@ impl AudioEngine {
             xf.outgoing.stop();
         }
 
-        let mut active = lock_unpoisoned(&self.active);
         let cached_path = match &live {
             Some(live) if !live.is_running() => self.cache.resolve_valid_cached(next_track_id),
             Some(_) => None,
             None => Some(next.path),
         };
         let live = if cached_path.is_some() { None } else { live };
-        *active = Some(ActiveSource {
+        self.replace_active_source(Some(ActiveSource {
             track_id: next_track_id,
             cached_path,
+            temp_part_path: None,
             duration_secs: dur,
             base_offset_secs: applied_seek,
             last_wall_pos_secs: 0.0,
@@ -2736,8 +2752,7 @@ impl AudioEngine {
             live,
             outro_trim_secs: 0.0,
             outro_analyzed: false,
-        });
-        drop(active);
+        }));
         *lock_unpoisoned(&self.position_secs) = applied_seek;
         self.store_snap_pos(applied_seek);
         self.store_snap_dur(dur);
@@ -2838,8 +2853,7 @@ impl AudioEngine {
         let Ok(bp) =
             self.build_player_from_file_for_crossfade(&next.path, speed, vol, intro_skip)
         else {
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             return false;
         };
         let (player, decoded_dur, applied_seek, fmt, bass_duck) = (
@@ -2851,8 +2865,7 @@ impl AudioEngine {
         );
         if is_poisoned_preview_cache(fallback_dur, decoded_dur) {
             player.stop();
-            let _ = std::fs::remove_file(&next.path);
-            let _ = std::fs::remove_file(self.cache.quality_path(next.hint.track_id));
+            self.cache.purge_corrupt_file(&next.path, next.hint.track_id);
             return false;
         }
 
@@ -2872,6 +2885,7 @@ impl AudioEngine {
             ActiveSource {
                 track_id: next.hint.track_id,
                 cached_path: Some(next.path),
+                temp_part_path: None,
                 duration_secs: dur,
                 base_offset_secs: applied_seek,
                 last_wall_pos_secs: 0.0,
@@ -2982,6 +2996,7 @@ impl AudioEngine {
                             ActiveSource {
                                 track_id: req.track_id,
                                 cached_path: Some(cached),
+                                temp_part_path: None,
                                 duration_secs: dur,
                                 base_offset_secs: bp.applied_seek_secs,
                                 last_wall_pos_secs: 0.0,
@@ -3061,7 +3076,6 @@ mod tests {
             mixer: Arc::new(Mutex::new(silent_mixer)),
             volume: Arc::new(Mutex::new(0.8)),
             speed: Arc::new(Mutex::new(1.0)),
-            selected_device: Arc::new(Mutex::new(None)),
             eq_params,
             active: Arc::new(Mutex::new(None)),
             position_secs: Arc::new(Mutex::new(0.0)),
@@ -3130,6 +3144,7 @@ mod tests {
             ActiveSource {
                 track_id: 42,
                 cached_path: Some(mp3_path.clone()),
+                temp_part_path: None,
                 duration_secs: 200.0,
                 base_offset_secs: 199.55,
                 last_wall_pos_secs: 0.0,
@@ -3222,6 +3237,7 @@ mod tests {
             ActiveSource {
                 track_id: 77,
                 cached_path: Some(mp3_path.clone()),
+                temp_part_path: None,
                 duration_secs: 180.5,
                 base_offset_secs: 12.25,
                 last_wall_pos_secs: 0.0,
@@ -3430,6 +3446,86 @@ mod tests {
         }
         assert!(!engine.snapshot().is_playing);
         assert_eq!(engine.loading_gen.load(Ordering::Acquire), 0);
+
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn reload_on_current_device_rewinds_appended_gapless_state_and_cleans_seek_temp_part() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "motly_reconn_{}_{}",
+            std::process::id(),
+            now_ms().wrapping_add(19)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mp3_a = tmp_dir.join("a.mp3");
+        let mp3_b = tmp_dir.join("b.mp3");
+        let seek_temp = tmp_dir.join("track_1.seek.part");
+        write_silent_mp3(&mp3_a);
+        write_silent_mp3(&mp3_b);
+        std::fs::write(&seek_temp, b"temp_seek_bytes").unwrap();
+
+        let engine = make_test_engine(rt.handle().clone(), tmp_dir.join("cache"));
+        let bp = engine
+            .build_player_from_file_at_offset(&mp3_a, false, 1.0, 0.0)
+            .unwrap();
+        engine.commit_player(
+            1,
+            bp.player,
+            bp.bass_duck,
+            ActiveSource {
+                track_id: 1,
+                cached_path: Some(mp3_a.clone()),
+                temp_part_path: Some(seek_temp.clone()),
+                duration_secs: 180.0,
+                base_offset_secs: 0.0,
+                last_wall_pos_secs: 0.0,
+                prefer_hq: false,
+                cache_limit_mb: 250,
+                client: None,
+                live: None,
+                outro_trim_secs: 0.0,
+                outro_analyzed: true,
+            },
+            0.0,
+        );
+        assert!(seek_temp.exists());
+
+        // Simulate `NextState::Appended` queued onto the old output sink before device reconnect.
+        lock_unpoisoned(&engine.transition).next = NextState::Appended {
+            for_track: 1,
+            next: PreparedNext {
+                hint: NextTrackHint {
+                    track_id: 2,
+                    duration_ms: 180_000,
+                    prefer_hq: false,
+                    cache_limit_mb: 250,
+                },
+                path: mp3_b.clone(),
+                quality: StreamQuality::Standard,
+                intro_skip_secs: 0.0,
+            },
+            decoded_secs: Some(180.0),
+            applied_seek_secs: 0.0,
+            bass_duck: Arc::default(),
+        };
+
+        engine.reload_on_current_device();
+        assert!(
+            matches!(
+                lock_unpoisoned(&engine.transition).next,
+                NextState::Ready { for_track: 1, .. }
+            ),
+            "Appended gapless track must rewind to Ready when rebuilding player on reconnected device"
+        );
+
+        // Stopping or replacing ActiveSource removes temporary `.seek.part` automatically.
+        engine.stop();
+        assert!(!seek_temp.exists());
 
         let _ = std::fs::remove_dir_all(tmp_dir);
     }

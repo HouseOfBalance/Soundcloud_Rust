@@ -300,17 +300,7 @@ impl MotlyApp {
     }
 
     fn discover_update_listen_tracker(&mut self, snap: &PlaybackSnapshot) {
-        let tray_signals = self.headless.take_smart_radio_signals();
-        if !tray_signals.is_empty() {
-            for sig in tray_signals {
-                self.discover.taste.record_listen(
-                    &sig.track,
-                    sig.listened_secs,
-                    sig.ended_naturally,
-                    sig.at_unix,
-                );
-            }
-            self.discover_save_taste();
+        if self.drain_tray_listen_signals() {
             self.discover.active_listen = self.current_track().cloned().map(|t| ActiveListenSession {
                 track: t,
                 listened_secs: 0.0,
@@ -600,6 +590,9 @@ impl MotlyApp {
         if !pl.tracks.is_empty() && (is_imported_playlist_id(pl.id) || pl.tracks.len() >= pl.track_count) {
             self.queue = pl.tracks;
             self.play_queue_at(0);
+            if self.shuffle {
+                self.shuffle_upcoming_queue();
+            }
         } else {
             self.discover.pending_play_playlist = Some(pl.id);
             self.discover_fetch_playlist_tracks(pl.id);
@@ -608,8 +601,17 @@ impl MotlyApp {
 
     fn discover_fetch_playlist_tracks(&mut self, playlist_id: u64) {
         let client = self.client.clone();
+        let hl = match self.config.language {
+            crate::i18n::Language::Vietnamese => "vi",
+            crate::i18n::Language::English => "en",
+        };
         self.discover_spawn(async move {
-            match client.fetch_playlist_tracks(playlist_id).await {
+            let res = if crate::api::ytmusic::is_ytm_playlist_id(playlist_id) {
+                client.fetch_ytm_playlist_tracks_by_id(playlist_id, hl).await
+            } else {
+                client.fetch_playlist_tracks(playlist_id).await
+            };
+            match res {
                 Ok(tracks) => DiscoverEvent::PlaylistTracksLoaded {
                     playlist_id,
                     tracks,

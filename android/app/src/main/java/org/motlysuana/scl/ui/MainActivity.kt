@@ -1447,13 +1447,12 @@ class MainActivity : AppCompatActivity() {
         }
         chipsScroll.addView(chipsRow)
         topBox.addView(chipsScroll)
-        if (searchMode == 0 && searchSource != "soundcloud") {
+        if (searchMode == 0 && searchSource == "spotify") {
             topBox.addView(TextView(this).apply {
-                text = when {
-                    searchSource == "spotify" && isVi -> "Tìm trang bài hát Spotify hoặc dán link bài. Nguồn phát: Audius hoặc Wikimedia Commons."
-                    searchSource == "spotify" -> "Search public Spotify track pages or paste a track link. Audio sources: Audius and Wikimedia Commons."
-                    isVi -> "Tìm trên YouTube Music. Bản đầy đủ phát từ Audius hoặc Wikimedia Commons."
-                    else -> "Search YouTube Music. Full recordings play from Audius or Wikimedia Commons."
+                text = if (isVi) {
+                    "Tìm bài hát Spotify hoặc dán link bài. Tự động phát bản đầy đủ qua SoundCloud (dự phòng Audius / Wikimedia Commons)."
+                } else {
+                    "Search Spotify tracks or paste a track link. Resolves full recordings via SoundCloud (with Audius / Wikimedia Commons fallback)."
                 }
                 setTextColor(UiColors.TEXT_SECONDARY)
             })
@@ -1535,7 +1534,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 when (searchMode) {
                     0 -> {
-                        if (searchSource == "spotify" || searchSource == "yt_music") {
+                        if (searchSource == "spotify") {
                             searchTracksList = MotlyCore.searchCatalog(q, searchSource, isVi)
                             searchHasMore = false
                             return@launch
@@ -1800,7 +1799,12 @@ class MainActivity : AppCompatActivity() {
                     SheetsAndDialogs.showCreateOrRenamePlaylistDialog(this, isVi) { title, priv ->
                         uiScope.launch {
                             try {
-                                val created = MotlyCore.createPlaylist(title, emptyList(), priv)
+                                val created = MotlyCore.createPlaylist(title, emptyList(), priv).let { pl ->
+                                    val u = user
+                                    if (pl.creatorId == null && u != null) {
+                                        pl.copy(creatorId = u.id, creator = pl.creator.ifEmpty { u.username })
+                                    } else pl
+                                }
                                 playlistsList = listOf(created) + playlistsList
                                 renderLibraryTab()
                             } catch (e: Throwable) {
@@ -2614,15 +2618,13 @@ class MainActivity : AppCompatActivity() {
         nowPlayingDialog = dlg
     }
 
-    private fun openTrackMenu(track: TrackModel, removeFromPlaylistId: Long? = null) {
-        if (track.catalogSource != null) {
-            android.app.AlertDialog.Builder(this).setTitle(track.title)
-                .setMessage(if (isVi) "Tìm thấy trên ${track.catalogSource}. MotlySCL kiểm tra bản đầy đủ trên Audius và Wikimedia Commons khi bấm Phát."
-                    else "Found on ${track.catalogSource}. MotlySCL checks for a full recording on Audius and Wikimedia Commons when you press Play.")
-                .setPositiveButton(android.R.string.ok, null).show()
-            return
-        }
-        val isPinned = pinnedIds.contains(track.id)
+    private fun openTrackMenu(
+        track: TrackModel,
+        removeFromPlaylistId: Long? = null,
+        onTrackRemoved: ((Long) -> Unit)? = null
+    ) {
+        val isCatalog = track.catalogSource != null
+        val isPinned = !isCatalog && pinnedIds.contains(track.id)
         SheetsAndDialogs.showTrackOptionsSheet(
             context = this,
             track = track,
@@ -2631,9 +2633,27 @@ class MainActivity : AppCompatActivity() {
             removableLabel = if (removeFromPlaylistId != null) StringsI18n.of(isVi).removeTrackAction else null,
             onPlayNext = { playbackService?.playNext(track) },
             onAddToQueue = { playbackService?.addToQueue(track) },
-            onToggleLike = { toggleTrackLike(track) },
-            onTogglePin = { toggleTrackPin(track) },
-            onAddToPlaylist = { openAddToPlaylistDialog(track) },
+            onToggleLike = {
+                if (isCatalog) {
+                    toast(if (isVi) "Bản ghi danh mục ngoài không hỗ trợ Like SoundCloud" else "External catalog item cannot be liked on SoundCloud")
+                } else {
+                    toggleTrackLike(track)
+                }
+            },
+            onTogglePin = {
+                if (isCatalog) {
+                    toast(if (isVi) "Bản ghi danh mục ngoài phát trực tiếp, không tải offline" else "External catalog item streams directly")
+                } else {
+                    toggleTrackPin(track)
+                }
+            },
+            onAddToPlaylist = {
+                if (isCatalog) {
+                    toast(if (isVi) "Chỉ thêm được bài SoundCloud vào playlist" else "Only SoundCloud tracks can be added to playlists")
+                } else {
+                    openAddToPlaylistDialog(track)
+                }
+            },
             onRadioFeedback = { more ->
                 uiScope.launch {
                     try {
@@ -2649,11 +2669,21 @@ class MainActivity : AppCompatActivity() {
                 {
                     uiScope.launch {
                         try {
-                            MotlyCore.removeFromPlaylist(removeFromPlaylistId, track.id)
+                            val newCount = MotlyCore.removeFromPlaylist(removeFromPlaylistId, track.id)
+                            playlistsList = playlistsList.map { pl ->
+                                if (pl.id == removeFromPlaylistId) {
+                                    pl.copy(
+                                        tracks = pl.tracks.filterNot { it.id == track.id },
+                                        trackCount = newCount.coerceAtLeast(0)
+                                    )
+                                } else pl
+                            }
+                            if (currentTab == 2) renderLibraryTab()
+                            onTrackRemoved?.invoke(track.id)
                             syncLibraryFromCloud(quiet = true)
-                            toast("Removed from playlist")
+                            toast(if (isVi) "Đã xóa khỏi playlist" else "Removed from playlist")
                         } catch (e: Throwable) {
-                            toast(e.message ?: "Remove failed")
+                            toast(e.message ?: if (isVi) "Xóa bài thất bại" else "Remove failed")
                         }
                     }
                 }
@@ -2780,7 +2810,12 @@ class MainActivity : AppCompatActivity() {
                 SheetsAndDialogs.showCreateOrRenamePlaylistDialog(this, isVi) { title, priv ->
                     uiScope.launch {
                         try {
-                            val created = MotlyCore.createPlaylist(title, listOf(track.id), priv)
+                            val created = MotlyCore.createPlaylist(title, listOf(track.id), priv).let { pl ->
+                                val u = user
+                                if (pl.creatorId == null && u != null) {
+                                    pl.copy(creatorId = u.id, creator = pl.creator.ifEmpty { u.username })
+                                } else pl
+                            }
                             playlistsList = listOf(created) + playlistsList
                             if (currentTab == 2) renderLibraryTab()
                             toast("Created ${created.title}")
@@ -2794,7 +2829,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openPlaylistDetail(playlist: PlaylistModel) {
-        val canEdit = playlist.isImported || user != null
+        val canEdit = playlist.isImported || (user != null && playlist.creatorId != null && playlist.creatorId == user?.id)
         SheetsAndDialogs.showPlaylistDetailSheet(
             context = this,
             scope = uiScope,
@@ -2804,7 +2839,13 @@ class MainActivity : AppCompatActivity() {
             pinnedIds = pinnedIds,
             onPlayTracks = { tracks, pos, single -> playTrackBatch(tracks, pos, single) },
             onPinTracks = { tracks -> pinTracksOffline(tracks) },
-            onTrackMenu = { tr, remPlId -> openTrackMenu(tr, remPlId) },
+            onTrackMenu = { tr, remPlId, onTrackRemoved ->
+                openTrackMenu(
+                    track = tr,
+                    removeFromPlaylistId = if (canEdit && !playlist.isImported) remPlId else null,
+                    onTrackRemoved = onTrackRemoved
+                )
+            },
             onSaveImported = if (playlist.isImported) {
                 { plToSave ->
                     uiScope.launch {
@@ -2851,19 +2892,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deletePlaylistWithConfirm(pl: PlaylistModel) {
-        uiScope.launch {
-            try {
-                val updatedImports = MotlyCore.deletePlaylist(pl.id)
-                if (updatedImports != null) {
-                    importedPlaylists = updatedImports
-                } else {
-                    playlistsList = playlistsList.filterNot { it.id == pl.id }
+        if (isFinishing || isDestroyed) return
+        val canDelete = pl.isImported || (user != null && pl.creatorId != null && pl.creatorId == user?.id)
+        if (!canDelete) {
+            toast(
+                if (isVi) "Không thể xóa playlist của người khác"
+                else "Cannot delete another user's playlist"
+            )
+            return
+        }
+        val str = StringsI18n.of(isVi)
+        val title = if (isVi) "Xóa playlist?" else "Delete playlist?"
+        val message = if (pl.isImported) {
+            if (isVi) {
+                "Bạn có chắc muốn xóa playlist đã nhập \"${pl.title}\"? Hành động này không thể hoàn tác."
+            } else {
+                "Remove imported playlist \"${pl.title}\"? This action cannot be undone."
+            }
+        } else {
+            if (isVi) {
+                "Bạn có chắc muốn xóa vĩnh viễn \"${pl.title}\" khỏi tài khoản SoundCloud của bạn? Hành động này không thể hoàn tác."
+            } else {
+                "Permanently delete \"${pl.title}\" from your SoundCloud account? This action cannot be undone."
+            }
+        }
+        SheetsAndDialogs.showConfirmDialog(
+            context = this,
+            title = title,
+            message = message,
+            confirmLabel = str.delete,
+            cancelLabel = str.cancel,
+            destructive = true
+        ) {
+            uiScope.launch {
+                try {
+                    val updatedImports = MotlyCore.deletePlaylist(pl.id)
+                    if (updatedImports != null) {
+                        importedPlaylists = updatedImports
+                    } else {
+                        playlistsList = playlistsList.filterNot { it.id == pl.id }
+                    }
+                    if (currentTab == 0) renderHomeTab()
+                    if (currentTab == 2) renderLibraryTab()
+                    toast(if (isVi) "Đã xóa ${pl.title}" else "Deleted ${pl.title}")
+                } catch (e: Throwable) {
+                    toast(e.message ?: if (isVi) "Xóa playlist thất bại" else "Delete failed")
                 }
-                if (currentTab == 0) renderHomeTab()
-                if (currentTab == 2) renderLibraryTab()
-                toast("Deleted ${pl.title}")
-            } catch (e: Throwable) {
-                toast(e.message ?: "Delete failed")
             }
         }
     }

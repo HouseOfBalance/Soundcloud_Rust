@@ -1,9 +1,9 @@
 [package]
 name = "motly_core"
-version = "2.3.2"
+version = "2.3.3"
 edition = "2021"
 license = "GPL-3.0"
-repository = "https://github.com/motly-suana/MotlySCL"
+repository = "https://github.com/HouseOfBalance/Soundcloud_Rust"
 homepage = "https://motlysuana.org"
 description = "Shared pure-Rust core engine and JNI bridge for MotlySCL Android"
 
@@ -17,8 +17,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
 futures-util = "0.3"
 url = "2"
-urlencoding = "2"
-regex = { version = "1", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"
 lru = "0.16"
 crossbeam-channel = "0.5"

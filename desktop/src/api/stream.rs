@@ -78,6 +78,7 @@ struct TranscodingResolveResponse {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsSegment {
     pub url: String,
+    pub seq: u64,
     pub start_secs: f64,
     pub duration_secs: f64,
     pub key: HlsKeyDirective,
@@ -324,7 +325,28 @@ fn quality_for_transcoding(t: &Transcoding) -> StreamQuality {
 /// Parses an HLS `.m3u8` playlist preserving exact `#EXTINF` timestamps, `#EXT-X-MEDIA-SEQUENCE`,
 /// and per-segment `#EXT-X-KEY` encryption directives for instant segment seeking and AES-128 decrypt.
 pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
+    parse_m3u8_timed_with_raw(content, None, base_url)
+}
+
+/// Parses a (possibly ad-stripped) HLS `.m3u8` playlist while mapping surviving segments back to
+/// their original pre-strip 0-based index in `raw_content` so implicit RFC 8216 AES-128 IVs
+/// (`#EXT-X-MEDIA-SEQUENCE + raw_segment_index`) never shift after ad removal.
+pub fn parse_m3u8_timed_with_raw(
+    content: &str,
+    raw_content: Option<&str>,
+    base_url: &str,
+) -> HlsPlaylist {
     let base = Url::parse(base_url).unwrap_or_else(|_| Url::parse("https://localhost").unwrap());
+    let raw_uris: Option<Vec<String>> = raw_content.map(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| resolve_url(l, &base))
+            .collect()
+    });
+    let mut raw_cursor = 0usize;
+    let mut unmapped_idx = 0u64;
+
     let mut init_url = None;
     let mut init_key = HlsKeyDirective::None;
     let mut media_sequence = 0u64;
@@ -367,6 +389,24 @@ pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
             continue;
         }
         let resolved_seg = resolve_url(line, &base);
+        let seg_raw_idx = if let Some(ref raw_list) = raw_uris {
+            if let Some(rel) = raw_list
+                .get(raw_cursor..)
+                .and_then(|s| s.iter().position(|u| u == &resolved_seg))
+            {
+                let matched = raw_cursor + rel;
+                raw_cursor = matched + 1;
+                matched as u64
+            } else {
+                let fallback = raw_cursor as u64;
+                raw_cursor = raw_cursor.saturating_add(1);
+                fallback
+            }
+        } else {
+            let idx = unmapped_idx;
+            unmapped_idx += 1;
+            idx
+        };
         if crate::api::adblock::is_enabled()
             && crate::api::adblock::is_blocked_ad_url(&resolved_seg)
         {
@@ -377,6 +417,7 @@ pub fn parse_m3u8_timed(content: &str, base_url: &str) -> HlsPlaylist {
         let dur = next_dur.take().unwrap_or(10.0);
         segments.push(HlsSegment {
             url: resolved_seg,
+            seq: media_sequence.saturating_add(seg_raw_idx),
             start_secs: elapsed,
             duration_secs: dur,
             key: current_key.clone(),
@@ -463,6 +504,7 @@ fn resolve_url(url: &str, base: &Url) -> String {
 }
 
 async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, String> {
+    crate::api::ensure_safe_external_media_url(url)?;
     let resp = client
         .get(url)
         .send()
@@ -476,6 +518,7 @@ async fn send_media_ok(client: &Client, url: &str) -> Result<reqwest::Response, 
 }
 
 async fn fetch_hls_body(client: &Client, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    crate::api::ensure_safe_external_media_url(url)?;
     for delay in HLS_RETRY_DELAYS_MS.into_iter().map(Some).chain([None]) {
         let result = match client.get(url).timeout(HLS_FETCH_TIMEOUT).send().await {
             Ok(resp) if resp.status().is_success() => read_response_bytes_capped(resp, max_bytes).await,
@@ -505,12 +548,26 @@ async fn fetch_hls_aes_key(
     sc: &SoundCloudClient,
     key_url: &str,
 ) -> Result<ExpandedAes128Key, String> {
-    let parsed = Url::parse(key_url).ok();
+    let parsed = crate::api::ensure_safe_external_media_url(key_url)?;
     let host = parsed
-        .as_ref()
-        .and_then(|u| u.host_str())
+        .host_str()
         .unwrap_or("")
+        .trim_end_matches('.')
         .to_ascii_lowercase();
+
+    #[cfg(test)]
+    let is_loopback_test = parsed.scheme() == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost");
+    #[cfg(not(test))]
+    let is_loopback_test = false;
+
+    let is_api_v2 = host == "api-v2.soundcloud.com" || is_loopback_test;
+    let is_trusted_cdn = host == "soundcloud.com"
+        || host.ends_with(".soundcloud.com")
+        || host.ends_with(".sndcdn.com")
+        || host.ends_with(".soundcloud.cloud");
+    if !is_api_v2 && !is_trusted_cdn {
+        return Err(format!("Untrusted HLS AES key host: {host}"));
+    }
 
     let mut target = key_url.to_string();
     if host == "api-v2.soundcloud.com" && !target.contains("client_id=") {
@@ -520,13 +577,12 @@ async fn fetch_hls_aes_key(
         }
     }
 
-    let is_sc_host = host.ends_with("soundcloud.com") || host.ends_with("soundcloud.cloud");
-    let mut req = if is_sc_host {
-        sc.http.get(&target)
+    let mut req = if is_api_v2 {
+        sc.no_redirect_http.get(&target)
     } else {
         sc.media_http.get(&target)
     };
-    if is_sc_host {
+    if is_api_v2 {
         if let Some(tok) = sc.oauth_token_value().await {
             req = req.header(AUTHORIZATION, format!("OAuth {tok}"));
         }
@@ -815,7 +871,7 @@ async fn stream_hls_from_offset_inner(
     } else {
         std::borrow::Cow::Borrowed(m3u8_text.as_str())
     };
-    let playlist = parse_m3u8_timed(&cleaned_m3u8, &playlist_url);
+    let playlist = parse_m3u8_timed_with_raw(&cleaned_m3u8, Some(&m3u8_text), &playlist_url);
     if playlist.segments.is_empty() {
         return Err("No HLS segments found in playlist".to_string());
     }
@@ -886,7 +942,7 @@ async fn stream_hls_from_offset_inner(
                 key_cache.insert(uri.clone(), k);
                 k
             };
-            let computed_iv = segment_iv(*iv, playlist.media_sequence, 0);
+            let computed_iv = segment_iv(*iv, playlist.segments[0].seq, 0);
             seg0 = decrypt_and_unwrap_segment(seg0, Some((round_keys, computed_iv)), false).await?;
         }
         if seg0.starts_with(b"OggS") {
@@ -935,7 +991,8 @@ async fn stream_hls_from_offset_inner(
         };
         pending_secs = (pending_secs - cost).max(0.0);
         let segment = segment.map_err(|e| format!("HLS segment {orig_idx} failed: {e}"))?;
-        let aes_params = match &playlist.segments[orig_idx].key {
+        let seg = &playlist.segments[orig_idx];
+        let aes_params = match &seg.key {
             HlsKeyDirective::Aes128 { uri, iv } => {
                 let round_keys = if let Some(&key) = key_cache.get(uri) {
                     key
@@ -947,7 +1004,7 @@ async fn stream_hls_from_offset_inner(
                     key_cache.insert(uri.clone(), key);
                     key
                 };
-                Some((round_keys, segment_iv(*iv, playlist.media_sequence, orig_idx)))
+                Some((round_keys, segment_iv(*iv, seg.seq, 0)))
             }
             _ => None,
         };
@@ -983,6 +1040,7 @@ impl SoundCloudClient {
         track_auth: Option<&str>,
         send_auth: bool,
     ) -> Result<String, String> {
+        crate::api::ensure_trusted_sc_api_v2_url(transcoding_url)?;
         let cid = self.get_or_fetch_client_id().await?;
         let target = build_transcoding_target(transcoding_url, &cid, track_auth);
         let mut req = self.http.get(&target);
@@ -1592,6 +1650,9 @@ seg2.m4s
             Some("https://cf-hls-media.sndcdn.com/init.mp4")
         );
         assert_eq!(pl.segments.len(), 3);
+        assert_eq!(pl.segments[0].seq, 0);
+        assert_eq!(pl.segments[1].seq, 1);
+        assert_eq!(pl.segments[2].seq, 2);
         assert!((pl.segments[0].start_secs - 0.0).abs() < 1e-6);
         assert!((pl.segments[1].start_secs - 9.5).abs() < 1e-6);
         assert!((pl.segments[2].start_secs - 19.5).abs() < 1e-6);
@@ -1736,12 +1797,96 @@ https://cf-hls-media.sndcdn.com/seg1.m4s
 #EXT-X-ENDLIST
 ";
         let cleaned = crate::api::adblock::strip_hls_ad_segments(m3u8);
-        let pl = parse_m3u8_timed(&cleaned, "https://cf-hls-media.sndcdn.com/playlist.m3u8");
+        let pl = parse_m3u8_timed_with_raw(
+            &cleaned,
+            Some(m3u8),
+            "https://cf-hls-media.sndcdn.com/playlist.m3u8",
+        );
         assert_eq!(pl.segments.len(), 2);
         assert_eq!(pl.segments[0].url, "https://cf-hls-media.sndcdn.com/seg0.m4s");
+        assert_eq!(pl.segments[0].seq, 1);
         assert!((pl.segments[0].start_secs - 0.0).abs() < 1e-6);
         assert_eq!(pl.segments[1].url, "https://cf-hls-media.sndcdn.com/seg1.m4s");
+        assert_eq!(pl.segments[1].seq, 3);
         assert!((pl.segments[1].start_secs - 10.0).abs() < 1e-6);
         assert!((pl.total_duration_secs() - 21.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encrypted_hls_ad_strip_preserves_rfc8216_implicit_segment_iv_sequence() {
+        crate::api::adblock::set_enabled(true);
+        let raw_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-MEDIA-SEQUENCE:100
+#EXT-X-KEY:METHOD=AES-128,URI=\"https://api-v2.soundcloud.com/key/1\"
+#EXT-X-CUE-OUT:15.0
+#EXTINF:15.0,
+https://ads.adswizz.com/preroll.ts
+#EXT-X-CUE-IN
+#EXTINF:10.0,
+seg0.ts
+#EXTINF:6.0,
+https://pubads.g.doubleclick.net/gampad/ads/midroll.ts
+#EXTINF:9.5,
+seg1.ts
+#EXT-X-ENDLIST
+";
+        let cleaned = crate::api::adblock::strip_hls_ad_segments(raw_m3u8);
+        let pl = parse_m3u8_timed_with_raw(
+            &cleaned,
+            Some(raw_m3u8),
+            "https://cf-hls-media.sndcdn.com/playlist.m3u8",
+        );
+        assert_eq!(pl.media_sequence, 100);
+        assert_eq!(pl.segments.len(), 2);
+        assert_eq!(pl.segments[0].seq, 101);
+        assert_eq!(pl.segments[1].seq, 103);
+        assert_eq!(
+            segment_iv(None, pl.segments[0].seq, 0),
+            101u128.to_be_bytes()
+        );
+        assert_eq!(
+            segment_iv(None, pl.segments[1].seq, 0),
+            103u128.to_be_bytes()
+        );
+
+        // Also verify inline adblock fallback inside `parse_m3u8_timed` without pre-stripping.
+        let unstripped_pl = parse_m3u8_timed(
+            raw_m3u8,
+            "https://cf-hls-media.sndcdn.com/playlist.m3u8",
+        );
+        assert_eq!(unstripped_pl.segments.len(), 2);
+        assert_eq!(unstripped_pl.segments[0].seq, 101);
+        assert_eq!(unstripped_pl.segments[1].seq, 103);
+    }
+
+    #[tokio::test]
+    async fn fetch_hls_aes_key_and_transcoding_resolver_reject_untrusted_hosts_before_network() {
+        let sc = SoundCloudClient::new(
+            Some("2-111-222-SecretToken".to_string()),
+            Some("cid_fixed_1234567890123456".to_string()),
+        )
+        .unwrap();
+
+        let err_key = fetch_hls_aes_key(&sc, "https://evil.example.com/aes.key")
+            .await
+            .expect_err("untrusted AES key host must be rejected");
+        assert!(err_key.contains("Untrusted HLS AES key host"));
+
+        let err_http_key = fetch_hls_aes_key(&sc, "http://api-v2.soundcloud.com/aes.key")
+            .await
+            .expect_err("cleartext HTTP AES key URL must be rejected");
+        assert!(err_http_key.contains("HTTPS") || err_http_key.contains("Unsupported"));
+
+        let err_transcoding = sc
+            .resolve_transcoding_media_url_inner(
+                "https://evil.example.com/media/transcoding",
+                None,
+                true,
+            )
+            .await
+            .expect_err("untrusted transcoding URL must be rejected before sending OAuth");
+        assert!(err_transcoding.contains("Untrusted"));
     }
 }

@@ -155,6 +155,7 @@ class MediaPlaybackService : Service() {
         }
     private var primaryEqualizer: Equalizer? = null
     private var nextSlot: PreparedSlot? = null
+    private var unshuffledQueueBackup: List<TrackModel>? = null
 
     private var loadJob: Job? = null
     private var prebufferJob: Job? = null
@@ -247,7 +248,22 @@ class MediaPlaybackService : Service() {
             ACTION_PAUSE -> pausePlayback()
             ACTION_NEXT -> skipToNext(userInitiated = true)
             ACTION_PREV -> skipToPrevious()
-            ACTION_STOP -> stopServiceCleanly()
+            ACTION_STOP -> {
+                if (!foregroundStarted) {
+                    promoteToForeground(buildNotification(_state.value.currentTrack, false))
+                }
+                stopServiceCleanly()
+                return START_NOT_STICKY
+            }
+        }
+        // Guarantee Android 8-14 startForeground() contract within 5s even on denied focus or idle media keys
+        if (!foregroundStarted) {
+            val snap = _state.value
+            promoteToForeground(buildNotification(snap.currentTrack, snap.isPlaying))
+            if (snap.currentTrack == null && loadJob?.isActive != true) {
+                stopServiceCleanly()
+                return START_NOT_STICKY
+            }
         }
         return START_STICKY
     }
@@ -290,6 +306,7 @@ class MediaPlaybackService : Service() {
         if (_state.value.currentTrack != null || queue.isEmpty()) return
         val safeIdx = index.coerceIn(0, queue.lastIndex)
         val cur = queue[safeIdx]
+        unshuffledQueueBackup = null
         _state.value = _state.value.copy(
             queue = queue,
             queueIndex = safeIdx,
@@ -311,15 +328,32 @@ class MediaPlaybackService : Service() {
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
         recordCurrentListenOutcome(completed = false)
         releaseNextSlot()
-        _state.value = _state.value.copy(
-            queue = tracks.toList(),
-            queueIndex = idx,
-            currentTrack = tracks[idx],
+        val prevSnap = _state.value
+        val activeQueue: List<TrackModel>
+        val activeIdx: Int
+        if (prevSnap.shuffle && tracks.size > 1) {
+            if (tracks !== prevSnap.queue || unshuffledQueueBackup == null) {
+                unshuffledQueueBackup = tracks.toList()
+            }
+            val chosen = tracks[idx]
+            val remainder = tracks.filterIndexed { i, _ -> i != idx }.shuffled()
+            activeQueue = listOf(chosen) + remainder
+            activeIdx = 0
+        } else {
+            unshuffledQueueBackup = null
+            activeQueue = tracks.toList()
+            activeIdx = idx
+        }
+        val activeTrack = activeQueue[activeIdx]
+        _state.value = prevSnap.copy(
+            queue = activeQueue,
+            queueIndex = activeIdx,
+            currentTrack = activeTrack,
             positionMs = 0L,
-            durationMs = tracks[idx].durationMs,
+            durationMs = activeTrack.durationMs,
             lastError = null
         )
-        loadAndPlayIndex(idx, startPositionMs = 0L)
+        loadAndPlayIndex(activeIdx, startPositionMs = 0L)
 
         if (prefillSmartRadioForSingle && tracks.size == 1) {
             val seed = tracks[0]
@@ -331,6 +365,7 @@ class MediaPlaybackService : Service() {
                         val existingIds = _state.value.queue.map { it.id }.toHashSet()
                         val fresh = radio.filter { existingIds.add(it.id) }
                         if (fresh.isNotEmpty()) {
+                            appendUniqueToBackup(fresh)
                             _state.value = _state.value.copy(queue = _state.value.queue + fresh)
                             persistSessionSnapshot()
                         }
@@ -351,6 +386,14 @@ class MediaPlaybackService : Service() {
         val mutable = snap.queue.toMutableList()
         val insertAt = (snap.queueIndex + 1).coerceAtMost(mutable.size)
         mutable.add(insertAt, track)
+        unshuffledQueueBackup = unshuffledQueueBackup?.let { backup ->
+            val m = backup.toMutableList()
+            val curId = snap.currentTrack?.id
+            val curIdx = if (curId != null) m.indexOfFirst { it.id == curId } else -1
+            val backupInsertAt = if (curIdx >= 0) (curIdx + 1).coerceAtMost(m.size) else m.size
+            m.add(backupInsertAt, track)
+            m
+        }
         _state.value = snap.copy(queue = mutable)
         persistSessionSnapshot()
     }
@@ -361,6 +404,10 @@ class MediaPlaybackService : Service() {
             playQueue(listOf(track), 0, prefillSmartRadioForSingle = false)
             return
         }
+        if (snap.queueIndex >= snap.queue.lastIndex) {
+            releaseNextSlot()
+        }
+        unshuffledQueueBackup = unshuffledQueueBackup?.plus(track)
         _state.value = snap.copy(queue = snap.queue + track)
         persistSessionSnapshot()
     }
@@ -370,7 +417,13 @@ class MediaPlaybackService : Service() {
         if (index !in snap.queue.indices || index == snap.queueIndex) return
         releaseNextSlot()
         val mutable = snap.queue.toMutableList()
-        mutable.removeAt(index)
+        val removed = mutable.removeAt(index)
+        unshuffledQueueBackup = unshuffledQueueBackup?.let { backup ->
+            val m = backup.toMutableList()
+            val bIdx = m.indexOfFirst { it.id == removed.id }
+            if (bIdx >= 0) m.removeAt(bIdx)
+            m
+        }
         val newCurIdx = if (index < snap.queueIndex) snap.queueIndex - 1 else snap.queueIndex
         _state.value = snap.copy(queue = mutable, queueIndex = newCurIdx)
         persistSessionSnapshot()
@@ -380,32 +433,104 @@ class MediaPlaybackService : Service() {
         val snap = _state.value
         val cur = snap.currentTrack ?: return
         releaseNextSlot()
+        unshuffledQueueBackup = null
         _state.value = snap.copy(queue = listOf(cur), queueIndex = 0)
         persistSessionSnapshot()
     }
 
     fun shuffleUpcomingQueue() {
         val snap = _state.value
-        if (snap.queue.size <= snap.queueIndex + 2) return
+        if (snap.queueIndex < 0 || snap.queue.size <= snap.queueIndex + 2) return
         releaseNextSlot()
+        if (!snap.shuffle && unshuffledQueueBackup == null) {
+            unshuffledQueueBackup = snap.queue.toList()
+        }
         val head = snap.queue.subList(0, snap.queueIndex + 1)
         val tail = snap.queue.subList(snap.queueIndex + 1, snap.queue.size).shuffled()
-        _state.value = snap.copy(queue = head + tail)
+        _state.value = snap.copy(queue = head + tail, shuffle = true)
         persistSessionSnapshot()
     }
 
     fun updateTrackLikedInQueue(trackId: Long, liked: Boolean) {
         val snap = _state.value
+        unshuffledQueueBackup = unshuffledQueueBackup?.map { if (it.id == trackId) it.copy(liked = liked) else it }
         val updatedQueue = snap.queue.map { if (it.id == trackId) it.copy(liked = liked) else it }
         val updatedCur = snap.currentTrack?.let { if (it.id == trackId) it.copy(liked = liked) else it }
         _state.value = snap.copy(queue = updatedQueue, currentTrack = updatedCur)
     }
 
     fun toggleShuffle() {
-        val nextShuffle = !_state.value.shuffle
+        val snap = _state.value
+        val nextShuffle = !snap.shuffle
         releaseNextSlot()
-        _state.value = _state.value.copy(shuffle = nextShuffle)
+        if (nextShuffle) {
+            if (snap.queue.isNotEmpty()) {
+                unshuffledQueueBackup = snap.queue.toList()
+                val safeIdx = if (snap.queueIndex in snap.queue.indices) {
+                    snap.queueIndex
+                } else {
+                    val curId = snap.currentTrack?.id
+                    snap.queue.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: 0
+                }
+                val cur = snap.currentTrack?.takeIf { it.id == snap.queue[safeIdx].id } ?: snap.queue[safeIdx]
+                val remainder = snap.queue.filterIndexed { i, _ -> i != safeIdx }.shuffled()
+                val shuffledQueue = listOf(cur) + remainder
+                _state.value = snap.copy(
+                    queue = shuffledQueue,
+                    queueIndex = 0,
+                    currentTrack = cur,
+                    shuffle = true
+                )
+            } else {
+                unshuffledQueueBackup = null
+                _state.value = snap.copy(shuffle = true)
+            }
+        } else {
+            val backup = unshuffledQueueBackup
+            unshuffledQueueBackup = null
+            if (backup != null && backup.isNotEmpty()) {
+                val likedById = HashMap<Long, Boolean>(snap.queue.size + 1)
+                for (t in snap.queue) likedById[t.id] = t.liked
+                snap.currentTrack?.let { likedById[it.id] = it.liked }
+                val restored = backup.map { tr ->
+                    val latestLiked = likedById[tr.id]
+                    if (latestLiked != null && latestLiked != tr.liked) tr.copy(liked = latestLiked) else tr
+                }
+                val cur = snap.currentTrack
+                val foundIdx = if (cur != null) restored.indexOfFirst { it.id == cur.id } else -1
+                val finalQueue: List<TrackModel>
+                val finalIdx: Int
+                if (foundIdx >= 0) {
+                    finalQueue = restored
+                    finalIdx = foundIdx
+                } else if (cur != null) {
+                    finalQueue = listOf(cur) + restored
+                    finalIdx = 0
+                } else {
+                    finalQueue = restored
+                    finalIdx = 0
+                }
+                _state.value = snap.copy(
+                    queue = finalQueue,
+                    queueIndex = finalIdx,
+                    currentTrack = finalQueue[finalIdx],
+                    shuffle = false
+                )
+            } else {
+                _state.value = snap.copy(shuffle = false)
+            }
+        }
         persistSessionSnapshot()
+    }
+
+    private fun appendUniqueToBackup(tracks: List<TrackModel>) {
+        val backup = unshuffledQueueBackup ?: return
+        if (tracks.isEmpty()) return
+        val existingIds = backup.map { it.id }.toHashSet()
+        val additions = tracks.filter { existingIds.add(it.id) }
+        if (additions.isNotEmpty()) {
+            unshuffledQueueBackup = backup + additions
+        }
     }
 
     fun cycleRepeatMode() {
@@ -451,13 +576,14 @@ class MediaPlaybackService : Service() {
     fun resumePlayback() {
         val snap = _state.value
         if (snap.currentTrack == null) return
-        ensureServiceStarted()
         val mp = primaryPlayer
         if (mp == null) {
+            ensureServiceStarted()
             loadAndPlayIndex(snap.queueIndex.coerceAtLeast(0), snap.positionMs)
             return
         }
         if (!requestAudioFocus()) return
+        ensureServiceStarted()
         try {
             mp.start()
             applyPlaybackParamsSafe(mp)
@@ -552,10 +678,6 @@ class MediaPlaybackService : Service() {
         if (snap.queue.isEmpty()) return null
         if (!ignoreRepeatOne && snap.repeatMode == PlaybackSnapshot.REPEAT_ONE) {
             return snap.queueIndex.coerceIn(0, snap.queue.lastIndex)
-        }
-        if (snap.shuffle && snap.queue.size > 1) {
-            val candidates = snap.queue.indices.filter { it != snap.queueIndex }
-            return candidates.randomOrNull()
         }
         val cand = snap.queueIndex + 1
         return when {
@@ -671,10 +793,10 @@ class MediaPlaybackService : Service() {
                 }
                 mp.prepare()
                 val durations = listOfNotNull(track.durationMs.takeIf { it > 0 }, prepared.resolvedDurationMs)
-                if (prepared.isPreview || durations.any { expected ->
-                        val tolerance = (expected / 50).coerceIn(500L, 5_000L)
+                if (durations.any { expected ->
+                        val tolerance = maxOf(8_000L, expected / 20)
                         if (track.catalogSource != null) kotlin.math.abs(mp.duration.toLong() - expected) > tolerance
-                        else mp.duration in 1..34_000 && expected >= 45_000
+                        else !prepared.isPreview && mp.duration in 1..34_000 && expected >= 45_000
                     }) throw IllegalStateException("No verified full ad-free recording")
                 mp
             }
@@ -792,6 +914,7 @@ class MediaPlaybackService : Service() {
                 val unique = fresh.filter { existingIds.add(it.id) }
                 if (unique.isNotEmpty()) {
                     val startIdx = _state.value.queue.size
+                    appendUniqueToBackup(unique)
                     _state.value = _state.value.copy(queue = _state.value.queue + unique)
                     loadAndPlayIndex(startIdx, 0L)
                 } else {
@@ -829,6 +952,7 @@ class MediaPlaybackService : Service() {
                     val existingIds = _state.value.queue.map { it.id }.toHashSet()
                     val unique = fresh.filter { existingIds.add(it.id) }
                     if (unique.isNotEmpty()) {
+                        appendUniqueToBackup(unique)
                         _state.value = _state.value.copy(queue = _state.value.queue + unique)
                         persistSessionSnapshot()
                     }
@@ -856,7 +980,7 @@ class MediaPlaybackService : Service() {
                 val mp = createConfiguredMediaPlayer(nextTrack, prep)
                 val current = _state.value
                 val expectedIndex = computeNextQueueIndex(current, ignoreRepeatOne = false)
-                if (generation != loadGeneration || expectedIndex != nextIdx || current.queue.getOrNull(nextIdx)?.id != nextTrack.id) {
+                if (generation != loadGeneration || !isActive || expectedIndex != nextIdx || current.queue.getOrNull(nextIdx)?.id != nextTrack.id) {
                     mp.releaseSafe()
                     return@launch
                 }
@@ -1220,7 +1344,7 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun buildNotification(track: TrackModel, playing: Boolean): Notification {
+    private fun buildNotification(track: TrackModel?, playing: Boolean): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -1249,11 +1373,12 @@ class MediaPlaybackService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(track.title)
-            .setContentText(track.artist)
+            .setContentTitle(track?.title ?: getString(R.string.app_name))
+            .setContentText(track?.artist ?: "MotlySCL")
             .setSubText(_state.value.qualityBadge.ifEmpty { "MotlySCL" })
             .setLargeIcon(currentArtBitmap?.takeIf { !it.isRecycled })
             .setContentIntent(contentPi)
+            .setDeleteIntent(serviceActionPendingIntent(ACTION_STOP, 104))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(playing)
             .setOnlyAlertOnce(true)

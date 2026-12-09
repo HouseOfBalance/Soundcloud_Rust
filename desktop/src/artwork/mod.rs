@@ -1,11 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
 use tokio::sync::Semaphore;
 
 use crate::api::catalog::compact_artwork_url;
@@ -16,6 +19,11 @@ const LOW_SPEC_THUMB_SIZE_PX: u32 = 72;
 pub const HERO_SIZE_PX: u32 = 500;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const MAX_FAILED_CACHE: usize = 96;
+const FAILED_RETRY_TTL: Duration = Duration::from_secs(30);
+const ARTWORK_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ARTWORK_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_DECODE_DIM: u32 = 4096;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ACCENT_CACHE: usize = 160;
 const MAX_PALETTE_CACHE: usize = 160;
 
@@ -58,7 +66,7 @@ pub struct ArtworkCache {
     hero: Option<(String, TextureHandle)>,
     hero_inflight: Option<String>,
     inflight: HashSet<String>,
-    failed: HashSet<String>,
+    failed: HashMap<String, Instant>,
     tx: Sender<LoadedArtwork>,
     rx: Receiver<LoadedArtwork>,
     http: reqwest::Client,
@@ -95,7 +103,7 @@ impl ArtworkCache {
             hero: None,
             hero_inflight: None,
             inflight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             tx,
             rx,
             http: shared_http,
@@ -116,7 +124,28 @@ impl ArtworkCache {
         self.hero = None;
         self.hero_inflight = None;
         self.inflight.clear();
+        self.failed.clear();
         while self.rx.try_recv().is_ok() {}
+    }
+
+    fn record_failure(&mut self, url: String) {
+        if self.failed.len() >= MAX_FAILED_CACHE {
+            self.failed.retain(|_, ts| ts.elapsed() < FAILED_RETRY_TTL);
+            if self.failed.len() >= MAX_FAILED_CACHE {
+                self.failed.clear();
+            }
+        }
+        self.failed.insert(url, Instant::now());
+    }
+
+    fn is_recently_failed(&mut self, url: &str) -> bool {
+        if let Some(&ts) = self.failed.get(url) {
+            if ts.elapsed() < FAILED_RETRY_TTL {
+                return true;
+            }
+            self.failed.remove(url);
+        }
+        false
     }
 
     /// Uploads newly decoded images onto GPU textures; evicted LRU entries drop immediately.
@@ -132,6 +161,7 @@ impl ArtworkCache {
                     self.hero_inflight = None;
                 }
                 if let Some(color_img) = item.image {
+                    self.failed.remove(&item.url);
                     self.record_color_meta(&item.url, item.accent, item.palette);
                     if still_wanted {
                         let handle = ctx.load_texture(
@@ -142,24 +172,19 @@ impl ArtworkCache {
                         self.hero = Some((item.url, handle));
                     }
                 } else {
-                    if self.failed.len() >= MAX_FAILED_CACHE {
-                        self.failed.clear();
-                    }
-                    self.failed.insert(item.url);
+                    self.record_failure(item.url);
                 }
                 continue;
             }
 
             self.inflight.remove(&item.url);
             if let Some(color_img) = item.image {
+                self.failed.remove(&item.url);
                 let handle = ctx.load_texture(&item.url, color_img, TextureOptions::LINEAR);
                 self.textures.put(item.url.clone(), handle);
                 self.record_color_meta(&item.url, item.accent, item.palette);
             } else {
-                if self.failed.len() >= MAX_FAILED_CACHE {
-                    self.failed.clear();
-                }
-                self.failed.insert(item.url);
+                self.record_failure(item.url);
             }
         }
     }
@@ -184,7 +209,7 @@ impl ArtworkCache {
         if self.textures.contains(&url) {
             return self.textures.get(&url);
         }
-        if self.failed.contains(&url) || self.inflight.contains(&url) {
+        if self.is_recently_failed(&url) || self.inflight.contains(&url) {
             return None;
         }
 
@@ -215,9 +240,15 @@ impl ArtworkCache {
     /// previous track's HD texture immediately), falling back to the `200px` thumbnail while
     /// loading or on HTTP 404.
     pub fn get_or_request_hero(&mut self, ctx: &Context, raw_url: &str) -> Option<&TextureHandle> {
-        let hero_url = hero_artwork_url(raw_url);
+        let trimmed = raw_url.trim();
+        let hero_url = hero_artwork_url(trimmed);
         if hero_url.is_empty() {
             return None;
+        }
+        if hero_url == trimmed {
+            self.hero = None;
+            self.hero_inflight = None;
+            return self.get_or_request(ctx, raw_url);
         }
         if self.hero.as_ref().is_some_and(|(u, _)| u != &hero_url) {
             self.hero = None;
@@ -226,7 +257,7 @@ impl ArtworkCache {
             return self.hero.as_ref().map(|(_, h)| h);
         }
         if self.hero_inflight.as_deref() != Some(hero_url.as_str())
-            && !self.failed.contains(&hero_url)
+            && !self.is_recently_failed(&hero_url)
         {
             self.hero_inflight = Some(hero_url.clone());
             self.spawn_fetch(ctx.clone(), hero_url, HERO_SIZE_PX, true);
@@ -283,33 +314,37 @@ impl ArtworkCache {
             if epoch.load(Ordering::Acquire) != fetch_epoch {
                 return;
             }
-            let decoded = match http.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) => {
-                        if epoch.load(Ordering::Acquire) != fetch_epoch {
-                            return;
-                        }
-                        let epoch_decode = epoch.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
-                                return None;
-                            }
-                            let color = decode_bytes_low_ram(&bytes, size_px);
-                            drop(bytes);
-                            let color = color?;
-                            if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
-                                return None;
-                            }
-                            let accent = extract_accent_color(&color);
-                            let palette = extract_artwork_palette(&color);
-                            Some((color, accent, palette))
-                        })
+            let decoded = match http.get(&url).timeout(ARTWORK_FETCH_TIMEOUT).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match crate::api::read_response_bytes_capped(resp, MAX_ARTWORK_DOWNLOAD_BYTES)
                         .await
-                        .ok()
-                        .flatten()
+                    {
+                        Ok(bytes) => {
+                            if epoch.load(Ordering::Acquire) != fetch_epoch {
+                                return;
+                            }
+                            let epoch_decode = epoch.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
+                                    return None;
+                                }
+                                let color = decode_bytes_low_ram(&bytes, size_px);
+                                drop(bytes);
+                                let color = color?;
+                                if epoch_decode.load(Ordering::Acquire) != fetch_epoch {
+                                    return None;
+                                }
+                                let accent = extract_accent_color(&color);
+                                let palette = extract_artwork_palette(&color);
+                                Some((color, accent, palette))
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
-                },
+                }
                 _ => None,
             };
             if epoch.load(Ordering::Acquire) != fetch_epoch {
@@ -331,11 +366,6 @@ impl ArtworkCache {
                 ctx.request_repaint();
             }
         });
-    }
-
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.textures.len()
     }
 
     /// Injects a synthetic high-resolution demo cover directly into the GPU cache for
@@ -366,12 +396,46 @@ impl ArtworkCache {
     }
 }
 
-/// Rewrites SoundCloud thumbnail URLs (`-t200x200`, `-large`, etc.) to `-t500x500` for the
-/// single active Now Playing hero texture.
+/// Rewrites SoundCloud thumbnail URLs (`-t200x200`, `-large`, etc.) to `-t500x500` and upgrades
+/// YouTube Music `googleusercontent.com` thumbnails (`=w226-h226` / `=s226`, etc.) to `544px`
+/// for the single active Now Playing hero texture.
 pub fn hero_artwork_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+    if trimmed.contains("googleusercontent.com/") {
+        let slash = trimmed.rfind('/').unwrap_or(0);
+        let tail = &trimmed[slash..];
+        if let Some(eq_rel) = tail.rfind('=') {
+            let eq_pos = slash + eq_rel;
+            let param = &trimmed[eq_pos + 1..];
+            if let Some(after_w) = param.strip_prefix('w') {
+                let w_digits = after_w.chars().take_while(char::is_ascii_digit).count();
+                if w_digits > 0 {
+                    let rest_w = &after_w[w_digits..];
+                    if let Some(after_h) = rest_w.strip_prefix("-h") {
+                        let h_digits = after_h.chars().take_while(char::is_ascii_digit).count();
+                        if h_digits > 0 {
+                            let w_ok = after_w[..w_digits].parse::<u32>().is_ok_and(|w| w < 544);
+                            let h_ok = after_h[..h_digits].parse::<u32>().is_ok_and(|h| h < 544);
+                            if w_ok || h_ok {
+                                let suffix = &after_h[h_digits..];
+                                return format!("{}w544-h544{}", &trimmed[..=eq_pos], suffix);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(after_s) = param.strip_prefix('s') {
+                let s_digits = after_s.chars().take_while(char::is_ascii_digit).count();
+                if s_digits > 0 && after_s[..s_digits].parse::<u32>().is_ok_and(|s| s < 544) {
+                    let suffix = &after_s[s_digits..];
+                    return format!("{}s544{}", &trimmed[..=eq_pos], suffix);
+                }
+            }
+        }
+        return trimmed.to_string();
     }
     for pat in [
         "-t200x200.",
@@ -397,10 +461,19 @@ pub fn hero_artwork_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Decodes and resizes cover bytes while dropping intermediate `DynamicImage` buffers immediately
-/// before converting `RgbaImage::into_raw()` -> `ColorImage`, minimizing peak decode RAM.
+/// Decodes and resizes cover bytes with strict `4096×4096` / `32 MiB` decode limits while dropping
+/// intermediate `DynamicImage` buffers immediately before converting `RgbaImage::into_raw()` ->
+/// `ColorImage`, preventing multi-hundred-MB RAM spikes on malformed or oversized images.
 fn decode_bytes_low_ram(bytes: &[u8], size_px: u32) -> Option<ColorImage> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
     let rgba = if dyn_img.width() == size_px && dyn_img.height() == size_px {
         dyn_img.into_rgba8()
     } else {
@@ -698,7 +771,38 @@ mod tests {
             hero_artwork_url("https://i1.sndcdn.com/artworks-abc-t500x500.jpg"),
             "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
         );
+        assert_eq!(
+            hero_artwork_url("https://lh3.googleusercontent.com/abcDEF=w226-h226-l90-rj"),
+            "https://lh3.googleusercontent.com/abcDEF=w544-h544-l90-rj"
+        );
+        assert_eq!(
+            hero_artwork_url("https://lh3.googleusercontent.com/abcDEF=w120-h120-s-l90-rj"),
+            "https://lh3.googleusercontent.com/abcDEF=w544-h544-s-l90-rj"
+        );
+        assert_eq!(
+            hero_artwork_url("https://yt3.googleusercontent.com/xyz=w60-h60"),
+            "https://yt3.googleusercontent.com/xyz=w544-h544"
+        );
+        assert_eq!(
+            hero_artwork_url("https://yt3.googleusercontent.com/collage=s226"),
+            "https://yt3.googleusercontent.com/collage=s544"
+        );
+        assert_eq!(
+            hero_artwork_url("https://lh3.googleusercontent.com/hd=w800-h800-l90-rj"),
+            "https://lh3.googleusercontent.com/hd=w800-h800-l90-rj"
+        );
         assert_eq!(hero_artwork_url("   "), "");
+    }
+
+    #[test]
+    fn decode_rejects_oversized_image_exceeding_4096_dim_limit() {
+        let oversized: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(4100, 16, Rgba([20, 80, 160, 255]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        oversized
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_and_resize_rgba(encoded.get_ref()).is_none());
     }
 
     #[test]
@@ -761,8 +865,24 @@ mod tests {
             })
             .unwrap();
         cache.drain_ready(&ctx);
-        assert!(cache.failed.contains(&hero_b));
+        assert!(cache.failed.contains_key(&hero_b));
         assert!(cache.hero.is_none());
+
+        // Expired failed entry (> 30s TTL) is cleared automatically so transient Wi-Fi drops recover
+        cache
+            .failed
+            .insert(hero_b.clone(), Instant::now() - Duration::from_secs(31));
+        assert!(!cache.is_recently_failed(&hero_b));
+        assert!(!cache.failed.contains_key(&hero_b));
+
+        // Identical hero_url == raw_url (e.g., Spotify CDN URL) reuses thumbnail cache without
+        // spawning a duplicate 500x500 hero download.
+        let spotify_url = "https://i.scdn.co/image/ab67616d00001e02abcdef";
+        let thumb = ColorImage::new([96, 96], vec![Color32::from_rgb(80, 200, 120); 96 * 96]);
+        let tex = ctx.load_texture(spotify_url, thumb, TextureOptions::LINEAR);
+        cache.textures.put(spotify_url.to_string(), tex);
+        assert!(cache.get_or_request_hero(&ctx, spotify_url).is_some());
+        assert!(cache.hero_inflight.is_none());
     }
 
     #[test]
@@ -834,11 +954,13 @@ mod tests {
         assert!(!cache.rx.is_empty());
 
         // Hiding to System Tray immediately drains queued 1 MB ColorImages & bumps epoch.
+        cache.record_failure("https://i1.sndcdn.com/artworks-temp-fail-t200x200.jpg".into());
         cache.release_gpu_textures();
         assert_eq!(cache.epoch.load(Ordering::Acquire), 1);
         assert!(cache.rx.is_empty());
         assert!(cache.hero_inflight.is_none());
         assert!(cache.inflight.is_empty());
+        assert!(cache.failed.is_empty());
 
         // Even if a pre-hide message with stale epoch 0 arrived late, drain_ready ignores it.
         cache.hero_inflight = Some(hero_url.clone());

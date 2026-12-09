@@ -1298,13 +1298,46 @@ impl MotlyApp {
         self.on_library_like_changed(track_id, liked);
     }
 
-    fn drain_events(&mut self, ctx: &egui::Context) {
+    pub(crate) fn drain_tray_listen_signals(&mut self) -> bool {
+        let tray_signals = self.headless.take_smart_radio_signals();
+        if tray_signals.is_empty() {
+            return false;
+        }
+        let mut history_changed = false;
+        for sig in tray_signals {
+            self.discover.taste.record_listen(
+                &sig.track,
+                sig.listened_secs,
+                sig.ended_naturally,
+                sig.at_unix,
+            );
+            if sig.ended_naturally || sig.listened_secs >= 2.0 {
+                self.library.history.record(&sig.track, sig.at_unix);
+                self.library.last_recorded_id = Some(sig.track.id);
+                history_changed = true;
+            }
+        }
+        if history_changed && !self.library.history_path.as_os_str().is_empty() {
+            let path = self.library.history_path.clone();
+            let history = self.library.history.clone();
+            crate::library::enqueue_write_deferred(path, move || history.to_json().ok());
+        }
+        self.discover_save_taste();
+        true
+    }
+
+    pub(crate) fn apply_headless_sync(&mut self) {
         if let Some(synced) = self.headless.take_ui_sync() {
             self.queue_index = synced.queue_index;
             self.active_load_gen = synced.active_load_gen;
             self.is_buffering = synced.is_buffering;
             self.queue.extend(synced.radio_appended); // [discover] tray Autoplay Radio
         }
+        let _ = self.drain_tray_listen_signals();
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        self.apply_headless_sync();
 
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
@@ -2443,6 +2476,9 @@ impl NativeApp for MotlyApp {
         {
             self.queue = list;
             self.play_queue_at(idx);
+            if self.shuffle {
+                self.shuffle_upcoming_queue();
+            }
         }
         if let Some(list) = main_action
             .play_shuffled_list

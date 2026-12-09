@@ -4,6 +4,7 @@ mod api;
 mod artwork;
 mod audio;
 mod config;
+mod config_shared;
 mod i18n;
 mod models;
 mod platform;
@@ -120,12 +121,7 @@ fn main() -> Result<(), String> {
         .unwrap_or_else(|| PathBuf::from("crash.log"));
     install_panic_logger(log_path.clone());
 
-    let explicit_low_spec = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|val| val.get("low_spec").and_then(|v| v.as_bool()))
-        .is_some();
-    let mut cfg = config::AppConfig::load_from(&cfg_path);
+    let (mut cfg, explicit_low_spec) = config::AppConfig::load_with_low_spec_presence(&cfg_path);
 
     // Compact Tokio pools (1 MB thread stack reserves virtual address space with 0 extra
     // physical RSS on 64-bit while preventing STATUS_STACK_OVERFLOW inside OEM Windows audio

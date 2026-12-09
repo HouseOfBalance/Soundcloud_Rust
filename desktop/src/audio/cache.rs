@@ -12,9 +12,9 @@ use crate::models::StreamQuality;
 const MIN_AUDIO_SIZE: u64 = 8192;
 const AUDIO_SNIFF_LEN: usize = 16;
 const WRITE_BUF_CAPACITY: usize = 128 * 1024;
-const INITIAL_FAST_FLUSH_LIMIT: u64 = 256 * 1024;
-const INITIAL_FAST_FLUSH_CHUNK: usize = 16 * 1024;
-const FLUSH_THRESHOLD_BYTES: usize = 64 * 1024;
+const PLAYBACK_START_FLUSH_THRESHOLD: u64 = 72 * 1024;
+const FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
+const STALE_TEMP_FILE_MAX_AGE: Duration = Duration::from_secs(120);
 /// Generous read timeout used only during background `spawn_blocking` codec header probing.
 pub const PROBE_READ_STALL_LIMIT: Duration = Duration::from_secs(25);
 /// Steady-state read timeout on CPAL's real-time audio callback so transient Wi-Fi jitter never
@@ -484,7 +484,7 @@ fn live_registry() -> &'static Mutex<HashMap<u64, Arc<LiveDownload>>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_live_parts() -> HashSet<PathBuf> {
+pub(crate) fn active_live_parts() -> HashSet<PathBuf> {
     live_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -580,18 +580,11 @@ impl GrowingReader {
                 }
                 _ => {}
             }
-            // Flush any bytes buffered in `DiskStreamSink` before blocking on network arrival.
-            let _ = self.live.flush_pending();
-            let have = self.live.written();
-            if have >= want {
-                return Ok(have);
-            }
             let stall_limit = self.live.read_timeout();
             if started.elapsed() >= stall_limit {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
             }
             let _waiting = WaitingGuard::enter();
-            let _ = self.live.flush_pending();
             let guard = self.live.lock.lock().unwrap_or_else(|e| e.into_inner());
             let have = self.live.written();
             let state = self.live.state.load(Ordering::Acquire);
@@ -686,23 +679,18 @@ impl Seek for GrowingReader {
         }
         let target_u64 = target as u64;
         if self.live.is_running() && target_u64 > self.live.written().saturating_add(64 * 1024) {
-            let _ = self.live.flush_pending();
-            if self.live.is_running()
-                && target_u64 > self.live.written().saturating_add(64 * 1024)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "seek target beyond buffered prefix",
-                ));
-            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "seek target beyond buffered prefix",
+            ));
         }
         self.pos = target_u64;
         Ok(self.pos)
     }
 }
 
-/// Streams HTTP audio chunks into a buffered writer on disk, flushing in coalesced batches
-/// (16 KB during initial start-up, 64 KB steady-state, or immediately when a reader waits).
+/// Streams HTTP audio chunks into a buffered writer on disk, flushing eagerly every 16 KB,
+/// upon crossing the 72 KB playback start threshold, or immediately when a reader is waiting.
 pub struct DiskStreamSink {
     part_path: PathBuf,
     writer: Arc<Mutex<SinkWriterState>>,
@@ -888,10 +876,14 @@ impl StreamSink for DiskStreamSink {
                 .map_err(|e| format!("Disk cache write failed: {e}"))?;
             state.unflushed_bytes += bytes.len();
 
-            let should_flush = (state.total_flushed < INITIAL_FAST_FLUSH_LIMIT
-                && state.unflushed_bytes >= INITIAL_FAST_FLUSH_CHUNK)
-                || is_stream_waiting()
-                || state.unflushed_bytes >= FLUSH_THRESHOLD_BYTES;
+            let total_with_buf = state
+                .total_flushed
+                .saturating_add(state.unflushed_bytes as u64);
+            let crossed_playback_threshold = state.total_flushed < PLAYBACK_START_FLUSH_THRESHOLD
+                && total_with_buf >= PLAYBACK_START_FLUSH_THRESHOLD;
+            let should_flush = state.unflushed_bytes >= FLUSH_THRESHOLD_BYTES
+                || crossed_playback_threshold
+                || is_stream_waiting();
 
             if should_flush {
                 writer
@@ -1183,23 +1175,44 @@ impl AudioCache {
             return Some(pinned);
         }
         if fs::metadata(&pinned).is_ok_and(|m| m.is_file()) {
-            let _ = fs::remove_file(&pinned);
-            let _ = fs::remove_file(self.pinned_dir.join(quality_filename(track_id)));
+            self.purge_corrupt_file(&pinned, track_id);
         }
         let path = self.track_path(track_id);
         if is_valid_cached_file(&path) {
             self.inner.touch_last_used(track_id);
             return Some(path);
         }
-        if let Some(meta) = fs::metadata(&path).ok().filter(|m| m.is_file()) {
-            let dead_size = meta.len();
-            if fs::remove_file(&path).is_ok() {
-                self.inner.sub_file(dead_size);
-                self.inner.remove_last_used(track_id);
-            }
-            let _ = fs::remove_file(self.quality_path(track_id));
+        if fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            self.purge_corrupt_file(&path, track_id);
         }
         None
+    }
+
+    /// Removes a corrupt or poisoned cached/pinned audio file along with its `.q` sidecar,
+    /// unpins it from the offline manifest if pinned, and synchronizes `CacheState` stats.
+    pub fn purge_corrupt_file(&self, path: &Path, track_id: u64) {
+        let is_pinned = path.starts_with(&self.pinned_dir);
+        let dead_size = if !is_pinned && is_audio_file(path) {
+            fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
+        } else {
+            None
+        };
+        let removed = fs::remove_file(path).is_ok();
+        let _ = fs::remove_file(path.with_extension("q"));
+        if is_pinned {
+            let _ = fs::remove_file(self.pinned_dir.join(quality_filename(track_id)));
+            let _ = crate::library::offline::unpin(track_id);
+        } else {
+            let _ = fs::remove_file(self.quality_path(track_id));
+            if removed {
+                if let Some(sz) = dead_size {
+                    self.inner.sub_file(sz);
+                }
+                self.inner.remove_last_used(track_id);
+            } else if path.exists() {
+                self.inner.seed_from_disk(false);
+            }
+        }
     }
 
     pub fn sweep_temp_files(&self) {
@@ -1208,18 +1221,21 @@ impl AudioCache {
 
     /// Enforces a strict disk LRU ceiling in megabytes, never deleting the protected track.
     pub fn enforce_limit(&self, limit_mb: u64, protected_track_id: Option<u64>) {
-        if limit_mb == 0 {
-            if !self.inner.initialized.load(Ordering::Acquire) {
-                self.inner.seed_from_disk(false);
-            }
-            return;
+        match protected_track_id {
+            Some(id) => self.enforce_limit_preserving(limit_mb, &[id]),
+            None => self.enforce_limit_preserving(limit_mb, &[]),
         }
-        let limit_bytes = limit_mb * 1024 * 1024;
-        let protected_name = protected_track_id.map(track_filename);
+    }
 
+    /// Enforces a strict disk LRU ceiling in megabytes while protecting all `protected_ids`
+    /// and sweeping stale temporary files (`> 120s` old and not in `active_live_parts()`).
+    pub fn enforce_limit_preserving(&self, limit_mb: u64, protected_ids: &[u64]) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
+        let active_parts = active_live_parts();
+        let now_sys = SystemTime::now();
+        let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
 
         let last_used_map = self
             .inner
@@ -1236,24 +1252,39 @@ impl AudioCache {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if !meta.is_file() || !is_audio_file(&path) {
+            if !meta.is_file() {
+                continue;
+            }
+            if is_temp_file(&path) {
+                if !active_parts.contains(&path) {
+                    let is_stale = meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now_sys.duration_since(m).ok())
+                        .is_some_and(|age| age > STALE_TEMP_FILE_MAX_AGE);
+                    if is_stale {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+                continue;
+            }
+            if !is_audio_file(&path) {
                 continue;
             }
             let size = meta.len();
             total = total.saturating_add(size);
             count += 1;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if protected_name.as_deref() == Some(name.as_str()) {
+            let tid = parse_track_id(&path);
+            if tid.is_some_and(|id| protected_ids.contains(&id)) {
                 continue;
             }
-            let tid = parse_track_id(&path);
             let stamp = tid
                 .and_then(|id| last_used_map.get(&id).copied())
                 .unwrap_or_else(|| modified_ns(&meta));
             candidates.push((path, tid, size, stamp));
         }
 
-        if total > limit_bytes {
+        if limit_mb > 0 && total > limit_bytes {
             candidates.sort_by_key(|item| item.3);
             for (path, tid, size, _) in candidates {
                 if total <= limit_bytes {
@@ -1443,36 +1474,40 @@ mod tests {
         chunk_8k[..4].copy_from_slice(b"ID3\x04");
         let fill = vec![0x55u8; 32 * 1024];
 
-        // First 8 KB (< 16 KB initial fast-flush threshold): stays in BufWriter, 0 disk writes.
+        // First 8 KB (< 16 KB flush threshold): stays in BufWriter, 0 disk writes.
         sink.on_chunk(&chunk_8k).unwrap();
         assert_eq!(guard.live.written(), 0);
         assert_eq!(fs::metadata(&part).unwrap().len(), 0);
 
-        // Second 8 KB reaches 16 KB while total_flushed < 256 KB -> flushes immediately!
+        // Second 8 KB reaches 16 KB -> flushes immediately!
         sink.on_chunk(&fill[..8 * 1024]).unwrap();
         assert_eq!(guard.live.written(), 16 * 1024);
         assert_eq!(fs::metadata(&part).unwrap().len(), 16 * 1024);
 
-        // Advance total_flushed to 256 KB in 16 KB increments.
-        for _ in 0..15 {
+        // Advance total_flushed to 64 KB (3 * 16 KB).
+        for _ in 0..3 {
             sink.on_chunk(&fill[..16 * 1024]).unwrap();
         }
-        assert_eq!(guard.live.written(), 256 * 1024);
+        assert_eq!(guard.live.written(), 64 * 1024);
 
-        // Past 256 KB with no waiting readers: 32 KB + 16 KB (48 KB < 64 KB) must NOT flush yet.
-        sink.on_chunk(&fill[..32 * 1024]).unwrap();
-        sink.on_chunk(&fill[..16 * 1024]).unwrap();
-        assert_eq!(guard.live.written(), 256 * 1024);
-        assert_eq!(fs::metadata(&part).unwrap().len(), 256 * 1024);
+        // Next 8 KB (< 16 KB unflushed) crosses the 72 KB playback start threshold -> flushes eagerly!
+        sink.on_chunk(&fill[..8 * 1024]).unwrap();
+        assert_eq!(guard.live.written(), 72 * 1024);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 72 * 1024);
 
-        // Another 16 KB reaches 64 KB unflushed -> flushes full 64 KB batch!
-        sink.on_chunk(&fill[..16 * 1024]).unwrap();
-        assert_eq!(guard.live.written(), 320 * 1024);
-        assert_eq!(fs::metadata(&part).unwrap().len(), 320 * 1024);
+        // Past 72 KB with no waiting readers: 12 KB (< 16 KB) stays buffered in BufWriter.
+        sink.on_chunk(&fill[..12 * 1024]).unwrap();
+        assert_eq!(guard.live.written(), 72 * 1024);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 72 * 1024);
+
+        // Another 4 KB reaches 16 KB unflushed -> flushes full 16 KB batch!
+        sink.on_chunk(&fill[..4 * 1024]).unwrap();
+        assert_eq!(guard.live.written(), 88 * 1024);
+        assert_eq!(fs::metadata(&part).unwrap().len(), 88 * 1024);
 
         // Tail 12 KB stays buffered until finalize_to / finish, and ZERO Condvar wakeups occurred!
         sink.on_chunk(&fill[..12 * 1024]).unwrap();
-        assert_eq!(guard.live.written(), 320 * 1024);
+        assert_eq!(guard.live.written(), 88 * 1024);
         assert_eq!(
             guard.live.notify_count(),
             0,
@@ -1481,11 +1516,11 @@ mod tests {
 
         let live_ref = guard.live.clone();
         guard.complete();
-        assert_eq!(live_ref.written(), 332 * 1024);
+        assert_eq!(live_ref.written(), 100 * 1024);
         assert_eq!(live_ref.notify_count(), 1, "mark_finished notifies once");
 
         sink.finalize_to(&final_path).unwrap();
-        assert_eq!(cache.stats(), (332 * 1024, 1));
+        assert_eq!(cache.stats(), (100 * 1024, 1));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1678,14 +1713,17 @@ mod tests {
         assert_eq!(guard.live.read_timeout(), STEADY_READ_STALL_LIMIT);
 
         let sink = DiskStreamSink::create(part, guard.live.clone()).unwrap();
-        sink.on_chunk(b"OggS").unwrap();
+        let mut init_chunk = vec![0u8; 16 * 1024];
+        init_chunk[..4].copy_from_slice(b"OggS");
+        sink.on_chunk(&init_chunk).unwrap();
 
         let mut reader = GrowingReader::open(guard.live.clone()).unwrap();
-        let mut head = [0u8; 4];
+        let mut head = vec![0u8; 16 * 1024];
         reader.read_exact(&mut head).unwrap();
-        assert_eq!(&head, b"OggS");
+        assert_eq!(&head[..4], b"OggS");
 
-        // 1. Transient Wi-Fi jitter (~45ms) well below timeout must NOT return Ok(0) prematurely.
+        // 1. Transient Wi-Fi jitter (~45ms) well below timeout must NOT return Ok(0) prematurely,
+        // and `on_chunk` flushes sub-16KB chunks eagerly when a reader is actively waiting!
         guard.live.set_read_timeout(Duration::from_millis(500));
         let writer_sink = Arc::new(sink);
         let bg_sink = writer_sink.clone();
@@ -1790,5 +1828,38 @@ mod tests {
         assert_eq!(cache.resolve_valid_cached(999), Some(good_lru));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforce_limit_preserving_protects_active_and_prefetched_tracks_and_purges_corrupt() {
+        let dir = temp_dir("lru_multi_protect");
+        let cache = AudioCache::new(dir.clone());
+
+        let mut blob = vec![0u8; 700 * 1024];
+        blob[..4].copy_from_slice(b"ID3\x04");
+
+        let p_old = cache.track_path(10);
+        let p_cur = cache.track_path(20);
+        let p_next = cache.track_path(30);
+        fs::write(&p_old, &blob).unwrap();
+        fs::write(&p_cur, &blob).unwrap();
+        fs::write(&p_next, &blob).unwrap();
+        cache.write_quality(20, StreamQuality::Hq256);
+        cache.write_quality(30, StreamQuality::Hq256);
+
+        // Even with a 1 MB ceiling, both active (20) and prefetched (30) survive while 10 is evicted.
+        cache.enforce_limit_preserving(1, &[20, 30]);
+        assert!(!p_old.exists());
+        assert!(p_cur.exists());
+        assert!(p_next.exists());
+        assert_eq!(cache.stats(), (1_400 * 1024, 2));
+
+        // Purging corrupt file updates O(1) CacheState counters and deletes `.q` sidecar.
+        cache.purge_corrupt_file(&p_next, 30);
+        assert!(!p_next.exists());
+        assert!(!cache.quality_path(30).exists());
+        assert_eq!(cache.stats(), (700 * 1024, 1));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

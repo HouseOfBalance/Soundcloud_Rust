@@ -48,7 +48,7 @@
 
 ## Benchmarks & Footprint
 
-| | **MotlySCL (`v2.2`)** | SoundCloud Web (Browser Tab) | Electron / WebView Wrappers |
+| | **MotlySCL (`v2.3.3`)** | SoundCloud Web (Browser Tab) | Electron / WebView Wrappers |
 | :--- | :--- | :--- | :--- |
 | **Memory (Minimized to Tray, Windows)** | **5.2 MB** (`0%` CPU) | Browser process stays resident | Embedded Chromium / WebView2 stays resident |
 | **Memory (Open Window / Playback)** | **< 80 MB** (typically `35–78 MB`) | Full browser tab + JS VM + media stack | Embedded browser renderer + audio process |
@@ -229,7 +229,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi
 cargo install cargo-ndk
 
 cd android/rust-core
-cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+cargo test --locked -- --test-threads=1
+cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release --locked
 
 cd ..
 gradle assembleRelease --no-daemon

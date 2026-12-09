@@ -532,6 +532,7 @@ struct ActiveRunner {
     next_repaint: Option<Instant>,
     redraw_queued: bool,
     first_frame_shown: bool,
+    exited: bool,
     #[cfg(feature = "demo-capture")]
     frame_count: u64,
     #[cfg(feature = "demo-capture")]
@@ -588,6 +589,15 @@ impl MotlyRunner {
         let _ = idle_for_trim;
     }
 
+    fn shutdown_runner(st: &mut ActiveRunner, event_loop: &ActiveEventLoop) {
+        if !st.exited {
+            st.exited = true;
+            st.app.on_exit();
+            st.painter.destroy();
+        }
+        event_loop.exit();
+    }
+
     fn restore_from_tray(st: &mut ActiveRunner, hidden: &Arc<AtomicBool>) {
         hidden.store(false, Ordering::Release);
         st.gl_state.window.set_visible(true);
@@ -610,9 +620,7 @@ impl MotlyRunner {
             return;
         }
         if st.app.explicit_quit_requested() {
-            st.app.on_exit();
-            st.painter.destroy();
-            event_loop.exit();
+            Self::shutdown_runner(st, event_loop);
             return;
         }
 
@@ -704,9 +712,7 @@ impl MotlyRunner {
             for &id in &textures_delta.free {
                 st.painter.free_texture(id);
             }
-            st.app.on_exit();
-            st.painter.destroy();
-            event_loop.exit();
+            Self::shutdown_runner(st, event_loop);
             return;
         }
 
@@ -744,10 +750,8 @@ impl MotlyRunner {
                             img.size[1] as u32,
                             image::ColorType::Rgba8,
                         );
-                        st.app.on_exit();
-                        st.painter.destroy();
+                        Self::shutdown_runner(st, event_loop);
                         st.gl_state.release_context();
-                        event_loop.exit();
                     }
                 }
             }
@@ -856,6 +860,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             next_repaint: Some(Instant::now()),
             redraw_queued: true,
             first_frame_shown: false,
+            exited: false,
             #[cfg(feature = "demo-capture")]
             frame_count: 0,
             #[cfg(feature = "demo-capture")]
@@ -899,9 +904,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             }
             RunnerEvent::WakeFromTray => {
                 if st.app.explicit_quit_requested() {
-                    st.app.on_exit();
-                    st.painter.destroy();
-                    event_loop.exit();
+                    Self::shutdown_runner(st, event_loop);
                     return;
                 }
                 if self.window_hidden.load(Ordering::Acquire) {
@@ -939,9 +942,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         };
 
         if matches!(event, WindowEvent::Destroyed) {
-            st.app.on_exit();
-            st.painter.destroy();
-            event_loop.exit();
+            Self::shutdown_runner(st, event_loop);
             return;
         }
 
@@ -949,9 +950,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
             if st.app.should_close_to_tray() && !st.app.explicit_quit_requested() {
                 Self::enter_tray_mode(st, &self.window_hidden, event_loop);
             } else {
-                st.app.on_exit();
-                st.painter.destroy();
-                event_loop.exit();
+                Self::shutdown_runner(st, event_loop);
             }
             return;
         }
@@ -982,9 +981,7 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
         };
 
         if st.app.explicit_quit_requested() {
-            st.app.on_exit();
-            st.painter.destroy();
-            event_loop.exit();
+            Self::shutdown_runner(st, event_loop);
             return;
         }
 
@@ -1017,8 +1014,11 @@ impl ApplicationHandler<RunnerEvent> for MotlyRunner {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(mut st) = self.state.take() {
-            st.app.on_exit();
-            st.painter.destroy();
+            if !st.exited {
+                st.exited = true;
+                st.app.on_exit();
+                st.painter.destroy();
+            }
             st.gl_state.release_context();
         }
     }

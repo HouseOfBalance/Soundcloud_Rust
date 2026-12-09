@@ -6,9 +6,16 @@ plugins {
 }
 
 val keystorePathEnv = System.getenv("MOTLY_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() }
-val keystorePassEnv = System.getenv("MOTLY_KEYSTORE_PASS")?.takeIf { it.isNotEmpty() } ?: "motlyscl"
-val keyAliasEnv = System.getenv("MOTLY_KEY_ALIAS")?.takeIf { it.isNotEmpty() } ?: "motly"
-val keyPassEnv = System.getenv("MOTLY_KEY_PASS")?.takeIf { it.isNotEmpty() } ?: "motlyscl"
+val rawKeystorePassEnv = System.getenv("MOTLY_KEYSTORE_PASS")?.takeIf { it.isNotBlank() }
+val keystorePassEnv = when {
+    rawKeystorePassEnv != null -> rawKeystorePassEnv
+    keystorePathEnv != null -> throw org.gradle.api.GradleException(
+        "MOTLY_KEYSTORE_PASS must be provided when MOTLY_KEYSTORE_PATH is set."
+    )
+    else -> "motlyscl"
+}
+val keyAliasEnv = System.getenv("MOTLY_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() } ?: "motly"
+val keyPassEnv = System.getenv("MOTLY_KEY_PASS")?.takeIf { it.isNotBlank() } ?: keystorePassEnv
 
 val releaseKeystoreFile: File = if (keystorePathEnv != null) {
     val direct = File(keystorePathEnv)
@@ -30,8 +37,8 @@ android {
         applicationId = "org.motlysuana.scl"
         minSdk = 24
         targetSdk = 34
-        versionCode = 232
-        versionName = "2.3.2"
+        versionCode = 233
+        versionName = "2.3.3"
         resourceConfigurations += listOf("en", "vi")
     }
 

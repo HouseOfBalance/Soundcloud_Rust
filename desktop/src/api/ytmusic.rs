@@ -74,8 +74,10 @@ pub const INNERTUBE_NOISE_KEYS: &[&str] = &[
 pub const DEFAULT_YTM_RESOLVE_LIMIT: usize = 15;
 /// Maximum tracks resolved when opening a YouTube Music playlist or album.
 pub const DEFAULT_YTM_PLAYLIST_TRACK_LIMIT: usize = 20;
-/// High-bit marker identifying synthetic `u64` playlist IDs backed by YouTube Music `browseId`s.
-pub const YTM_PLAYLIST_ID_BIT: u64 = 1u64 << 63;
+/// Top-byte tag (`0x54`) identifying synthetic `u64` playlist IDs backed by YouTube Music `browseId`s.
+/// Kept strictly `< i64::MAX` (`0x54 << 56`, matching `0x51..=0x53` imported tags) so Android JSON & signed `Long` preserve all 64 bits.
+pub const YTM_PLAYLIST_TAG: u64 = 0x54;
+pub const YTM_PLAYLIST_ID_BIT: u64 = YTM_PLAYLIST_TAG << 56;
 
 /// Minimum score required to accept a SoundCloud candidate for a `CanonicalSong`.
 const MIN_ACCEPT_CANDIDATE_SCORE: i32 = 15;
@@ -572,19 +574,44 @@ pub fn canonical_cache_put(song: &CanonicalSong, user_query: &str, track: Track)
     unified_track_cache_put(vid, &song.title, &song.artist, mask, track);
 }
 
-/// Deterministic FNV-1a synthetic `u64` playlist ID (with bit 63 set) for a YT Music `browseId`.
+/// Synchronizes `liked` state across all cached `Track` entries in `UNIFIED_TRACK_CACHE`.
+pub fn unified_track_cache_set_liked(track_id: u64, liked: bool) {
+    let mut guard = unified_cache().lock().unwrap_or_else(|e| e.into_inner());
+    for (_, track) in guard.tracks.iter_mut() {
+        if track.id == track_id {
+            track.liked = liked;
+        }
+    }
+}
+
+/// Clears `UNIFIED_TRACK_CACHE` when auth credentials change so stale `liked` flags or
+/// signed-out `track_authorization` tokens are never served across sessions.
+pub fn unified_track_cache_clear() {
+    let mut guard = unified_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.tracks.clear();
+    guard.by_video_id.clear();
+}
+
+/// Deterministic FNV-1a synthetic `u64` playlist ID (`0x54 << 56 | 56-bit hash`, `< i64::MAX`)
+/// for a YouTube Music `browseId`.
 pub fn ytm_playlist_id(browse_id: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in browse_id.trim().as_bytes() {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    hash | YTM_PLAYLIST_ID_BIT
+    YTM_PLAYLIST_ID_BIT | (hash & 0x00FF_FFFF_FFFF_FFFF)
 }
 
 #[inline]
 pub const fn is_ytm_playlist_id(playlist_id: u64) -> bool {
-    (playlist_id & YTM_PLAYLIST_ID_BIT) != 0
+    (playlist_id >> 56) == YTM_PLAYLIST_TAG
+}
+
+#[inline]
+pub fn is_synthetic_playlist_id(playlist_id: u64) -> bool {
+    is_ytm_playlist_id(playlist_id)
+        || crate::api::external_import::is_imported_playlist_id(playlist_id)
 }
 
 fn register_ytm_playlist(
@@ -2113,7 +2140,7 @@ impl SoundCloudClient {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let encoded_q = urlencoding::encode(trimmed);
+        let encoded_q = crate::api::url_encode(trimmed);
         let access = if playable_only {
             "playable"
         } else {

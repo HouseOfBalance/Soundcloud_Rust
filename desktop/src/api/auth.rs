@@ -1,6 +1,3 @@
-use std::sync::OnceLock;
-
-use regex::Regex;
 use reqwest::{Client, Method};
 use serde::Deserialize;
 
@@ -139,53 +136,93 @@ fn me_dto_to_user(me: MeDto) -> User {
     }
 }
 
-/// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML.
+fn skip_ws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+fn strip_ws_token<'a>(s: &'a str, tok: &str) -> Option<&'a str> {
+    skip_ws(s).strip_prefix(tok)
+}
+
+/// Pulls SoundCloud's public web `client_id` from `window.__sc_hydration` HTML with zero `regex`.
 pub fn extract_client_id_from_hydration(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r#""hydratable"[ \t\r\n]*:[ \t\r\n]*"apiClient"[ \t\r\n]*,[ \t\r\n]*"data"[ \t\r\n]*:[ \t\r\n]*\{[ \t\r\n]*"id"[ \t\r\n]*:[ \t\r\n]*"([^"]+)""#,
-        )
-        .expect("valid hydration client_id regex")
-    });
-    re.captures(html)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
+    let mut rest = html;
+    while let Some(pos) = rest.find("\"hydratable\"") {
+        rest = &rest[pos + "\"hydratable\"".len()..];
+        let Some(r) = strip_ws_token(rest, ":") else { continue };
+        let Some(r) = strip_ws_token(r, "\"apiClient\"") else { continue };
+        let Some(r) = strip_ws_token(r, ",") else { continue };
+        let Some(r) = strip_ws_token(r, "\"data\"") else { continue };
+        let Some(r) = strip_ws_token(r, ":") else { continue };
+        let Some(r) = strip_ws_token(r, "{") else { continue };
+        let Some(r) = strip_ws_token(r, "\"id\"") else { continue };
+        let Some(r) = strip_ws_token(r, ":") else { continue };
+        let Some(r) = strip_ws_token(r, "\"") else { continue };
+        if let Some(end) = r.find('"') {
+            let id = &r[..end];
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
-/// Fallback: extracts SoundCloud asset script URLs from the homepage HTML.
+/// Fallback: extracts SoundCloud asset script URLs from the homepage HTML with zero `regex`.
 fn extract_asset_script_urls(html: &str) -> Vec<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#)
-            .expect("valid asset script URL regex")
-    });
-    re.captures_iter(html)
-        .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-        .collect()
+    const PREFIX: &str = "src=\"https://a-v2.sndcdn.com/assets/";
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after_quote = &rest[pos + 5..];
+        if let Some(end) = after_quote.find('"') {
+            let url = &after_quote[..end];
+            if url.ends_with(".js") {
+                out.push(url.to_string());
+            }
+            rest = &after_quote[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
-/// Fallback: extracts `client_id:"..."` from a SoundCloud JS asset bundle.
+/// Fallback: extracts `client_id:"..."` from a SoundCloud JS asset bundle with zero `regex`.
 pub fn extract_client_id_from_js(js: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"client_id[ \t\r\n]*:[ \t\r\n]*["']([a-zA-Z0-9]{24,40})["']"#)
-            .expect("valid JS client_id regex")
-    });
-    re.captures(js)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    let mut rest = js;
+    while let Some(pos) = rest.find("client_id") {
+        let prev_ok = pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        rest = &rest[pos + "client_id".len()..];
+        if !prev_ok {
+            continue;
+        }
+        let Some(r) = strip_ws_token(rest, ":") else { continue };
+        let r = skip_ws(r);
+        let Some(quote) = r.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') else {
+            continue;
+        };
+        let body = &r[1..];
+        let Some(end) = body.find(quote as char) else { continue };
+        let cand = &body[..end];
+        if (24..=40).contains(&cand.len()) && cand.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Some(cand.to_string());
+        }
+    }
+    None
 }
 
 pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
-    let html = client
+    const MAX_SCRAPE_BODY_BYTES: usize = 4 * 1024 * 1024;
+    let resp = client
         .get(SC_BASE_URL)
         .send()
         .await
-        .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?
-        .text()
+        .map_err(|e| format!("Failed to reach soundcloud.com: {e}"))?;
+    let html_bytes = crate::api::read_response_bytes_capped(resp, MAX_SCRAPE_BODY_BYTES)
         .await
         .map_err(|e| format!("Failed to read soundcloud.com body: {e}"))?;
+    let html = String::from_utf8_lossy(&html_bytes);
 
     if let Some(cid) = extract_client_id_from_hydration(&html) {
         return Ok(cid);
@@ -197,9 +234,11 @@ pub async fn scrape_client_id(client: &Client) -> Result<String, String> {
         let Ok(resp) = client.get(&script_url).send().await else {
             continue;
         };
-        let Ok(js) = resp.text().await else {
+        let Ok(js_bytes) = crate::api::read_response_bytes_capped(resp, MAX_SCRAPE_BODY_BYTES).await
+        else {
             continue;
         };
+        let js = String::from_utf8_lossy(&js_bytes);
         if let Some(cid) = extract_client_id_from_js(&js) {
             return Ok(cid);
         }

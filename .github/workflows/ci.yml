@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/build-*']
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -31,6 +34,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
+
+      - name: Generate refreshed desktop Cargo.lock
+        run: cargo generate-lockfile
+
+      - name: Upload refreshed desktop Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-cargo-lock
+          path: desktop/Cargo.lock
+          if-no-files-found: error
 
       - name: Run unit tests
         run: cargo test --locked
@@ -66,11 +79,22 @@ jobs:
         with:
           workspaces: android/rust-core -> target
 
+      - name: Generate refreshed Android Cargo.lock
+        working-directory: android/rust-core
+        run: cargo generate-lockfile
+
+      - name: Upload refreshed Android Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-cargo-lock
+          path: android/rust-core/Cargo.lock
+          if-no-files-found: error
+
       - name: Test & Clippy shared Rust core (motly_core)
         working-directory: android/rust-core
         run: |
-          cargo test -- --test-threads=1
-          cargo clippy --all-targets -- -D warnings
+          cargo test --locked -- --test-threads=1
+          cargo clippy --locked --all-targets -- -D warnings
 
       - name: Install cargo-ndk
         uses: taiki-e/install-action@v2
@@ -93,7 +117,7 @@ jobs:
             fi
           fi
           echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release --locked
           ls -lh ../app/src/main/jniLibs/*/libmotly_core.so
 
       - name: Setup Gradle 8.9

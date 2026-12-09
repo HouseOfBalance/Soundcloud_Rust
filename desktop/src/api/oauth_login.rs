@@ -38,6 +38,36 @@ pub fn login_candidate_hosts(mode: OAuthLoginMode) -> &'static [&'static str] {
     }
 }
 
+/// Validates that a remote OAuth login endpoint returned an authentic HTTPS SoundCloud
+/// authorize URL before passing it to `webbrowser::open` (`ShellExecuteW`) or the UI.
+pub fn validate_oauth_authorize_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Invalid OAuth authorize URL".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Invalid OAuth authorize URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("OAuth authorize URL must use HTTPS".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("OAuth authorize URL must not include credentials".to_string());
+    }
+    if parsed.port().is_some() {
+        return Err("OAuth authorize URL must not specify a custom port".to_string());
+    }
+    let allowed_host = parsed.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "soundcloud.com" | "secure.soundcloud.com" | "www.soundcloud.com"
+        )
+    });
+    if !allowed_host {
+        return Err("Disallowed OAuth authorize URL host".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
 #[derive(Debug, Deserialize)]
 struct StartLoginResponse {
     url: String,
@@ -74,10 +104,16 @@ pub async fn run_browser_oauth_flow(
         let endpoint = format!("{host}/auth/login");
         match http.get(&endpoint).timeout(Duration::from_secs(8)).send().await {
             Ok(resp) if resp.status().is_success() => match resp.json::<StartLoginResponse>().await {
-                Ok(parsed) => {
-                    started = Some((host, parsed));
-                    break;
-                }
+                Ok(mut parsed) => match validate_oauth_authorize_url(&parsed.url) {
+                    Ok(valid_url) => {
+                        parsed.url = valid_url;
+                        started = Some((host, parsed));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("Login endpoint returned disallowed URL: {e}");
+                    }
+                },
                 Err(e) => {
                     last_err = format!("Login endpoint JSON decode error: {e}");
                 }
@@ -110,7 +146,7 @@ pub async fn run_browser_oauth_flow(
 
     let status_url = format!(
         "{active_host}/auth/login/status?id={}",
-        urlencoding::encode(&login.login_request_id)
+        crate::api::url_encode(&login.login_request_id)
     );
     let deadline = Instant::now() + Duration::from_secs(OAUTH_TIMEOUT_SECS);
 
@@ -184,12 +220,18 @@ pub async fn run_browser_oauth_flow(
 }
 
 pub(crate) async fn fetch_scnative_me(
-    http: &Client,
+    _http: &Client,
     host: &str,
     session_id: &str,
 ) -> Result<User, String> {
+    let no_redir = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Failed to build OAuth client: {e}"))?;
     let url = format!("{host}/me");
-    let resp = http
+    let resp = no_redir
         .request(Method::GET, &url)
         .header("x-session-id", session_id)
         .timeout(Duration::from_secs(10))
@@ -454,5 +496,51 @@ mod tests {
         let fallback = login_candidate_hosts(OAuthLoginMode::FallbackOnly);
         assert_eq!(fallback, FALLBACK_OAUTH_API_HOSTS);
         assert!(!fallback.contains(&MOTLY_AUTH_API_HOST));
+    }
+
+    #[test]
+    fn validate_oauth_authorize_url_allows_soundcloud_https_and_rejects_unsafe_urls() {
+        assert_eq!(
+            validate_oauth_authorize_url(
+                "https://secure.soundcloud.com/authorize?client_id=abc&state=s1"
+            )
+            .as_deref(),
+            Ok("https://secure.soundcloud.com/authorize?client_id=abc&state=s1")
+        );
+        assert_eq!(
+            validate_oauth_authorize_url("  https://SOUNDCLOUD.COM/connect?client_id=abc  ")
+                .as_deref(),
+            Ok("https://soundcloud.com/connect?client_id=abc")
+        );
+        assert_eq!(
+            validate_oauth_authorize_url("https://www.soundcloud.com/connect?state=xyz")
+                .as_deref(),
+            Ok("https://www.soundcloud.com/connect?state=xyz")
+        );
+
+        for disallowed in [
+            "",
+            "   ",
+            r"\\attacker.example\share\payload.exe",
+            "file:///C:/Windows/System32/calc.exe",
+            "file://attacker.example/share/payload.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "javascript:alert(1)",
+            "http://secure.soundcloud.com/authorize?state=s1",
+            "https://secure.soundcloud.com@attacker.example/authorize",
+            "https://user@secure.soundcloud.com/authorize",
+            "https://:pass@secure.soundcloud.com/authorize",
+            "https://secure.soundcloud.com:8443/authorize",
+            "https://soundcloud.com.attacker.example/authorize",
+            "https://evil-soundcloud.com/authorize",
+            "https://sub.soundcloud.com/authorize",
+            "https://api.scdinternal.site/authorize",
+            "https://secure.soundcloud.com/authorize?state=a\r\nb",
+        ] {
+            assert!(
+                validate_oauth_authorize_url(disallowed).is_err(),
+                "expected Err for {disallowed:?}"
+            );
+        }
     }
 }

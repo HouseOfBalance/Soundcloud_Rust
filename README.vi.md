@@ -48,7 +48,7 @@
 
 ## Đo đạc hiệu năng & Mức chiếm tài nguyên
 
-| | **MotlySCL (`v2.2`)** | SoundCloud Web (Tab trình duyệt) | Ứng dụng Electron / WebView |
+| | **MotlySCL (`v2.3.3`)** | SoundCloud Web (Tab trình duyệt) | Ứng dụng Electron / WebView |
 | :--- | :--- | :--- | :--- |
 | **RAM (Thu nhỏ xuống Khay hệ thống, Windows)** | **5.2 MB** (`0%` CPU) | Tiến trình trình duyệt vẫn chạy nền | Runtime Chromium / WebView2 vẫn thường trực |
 | **RAM (Khi mở cửa sổ / Phát nhạc)** | **Dưới 80 MB** (thường `35–78 MB`) | Nguyên tab trình duyệt + JS VM + media stack | Tiến trình trình duyệt nhúng + âm thanh |
@@ -229,7 +229,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi
 cargo install cargo-ndk
 
 cd android/rust-core
-cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+cargo test --locked -- --test-threads=1
+cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release --locked
 
 cd ..
 gradle assembleRelease --no-daemon

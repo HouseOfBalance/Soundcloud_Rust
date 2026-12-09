@@ -207,6 +207,9 @@ pub(crate) async fn try_stream_oauth_endpoint(
                     .and_then(|base| base.join(loc).ok())
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| loc.to_string());
+                if crate::api::ensure_safe_external_media_url(&target_url).is_err() {
+                    continue;
+                }
                 if is_preview_url(&target_url) {
                     break;
                 }

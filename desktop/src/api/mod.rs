@@ -36,15 +36,14 @@ pub const SC_USER_AGENT: &str =
 const CLIENT_ID_MIN_REFRESH: Duration = Duration::from_secs(30);
 
 /// Resolves the strict OAuth API host list for an active session so credentials from
-/// `motlysuana.org` are never sent to fallback third-party hosts (and vice versa).
+/// any gateway (`motlysuana.org`, `api.scnative.space`, `api.scdinternal.site`) are
+/// strictly pinned to the host that issued them and never sent to another third-party host.
 pub fn resolve_session_hosts(pinned_host: Option<&str>) -> &'static [&'static str] {
     match pinned_host.and_then(normalize_oauth_api_host).as_deref() {
         Some(MOTLY_AUTH_API_HOST) => &[MOTLY_AUTH_API_HOST],
-        Some("https://api.scnative.space") => &[
-            "https://api.scnative.space",
-            "https://api.scdinternal.site",
-        ],
-        Some("https://api.scdinternal.site") | None | Some(_) => FALLBACK_OAUTH_API_HOSTS,
+        Some("https://api.scnative.space") => &["https://api.scnative.space"],
+        Some("https://api.scdinternal.site") => &["https://api.scdinternal.site"],
+        None | Some(_) => FALLBACK_OAUTH_API_HOSTS,
     }
 }
 
@@ -84,8 +83,6 @@ impl SoundCloudClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
-        crate::api::lyrics::register_shared_http_client(http.clone());
-
         let mut media_headers = HeaderMap::new();
         media_headers.insert(USER_AGENT, HeaderValue::from_static(SC_USER_AGENT));
         media_headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -99,6 +96,8 @@ impl SoundCloudClient {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed to build media HTTP client: {e}"))?;
+
+        crate::api::lyrics::register_shared_http_client(media_http.clone());
 
         let no_redirect_http = Client::builder()
             .default_headers(media_headers)
@@ -131,14 +130,10 @@ impl SoundCloudClient {
         self.http.clone()
     }
 
-    #[allow(dead_code)]
-    pub fn media_http_client(&self) -> Client {
-        self.media_http.clone()
-    }
-
     pub async fn set_oauth_token(&self, token: Option<String>) {
         let clean = token.as_deref().and_then(normalize_oauth_token);
         *self.oauth_token.write().await = clean;
+        crate::api::ytmusic::unified_track_cache_clear();
         if self.oauth_token.read().await.is_none() && self.oauth_session_id.read().await.is_none() {
             *self.user_id.write().await = None;
         }
@@ -149,6 +144,7 @@ impl SoundCloudClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "undefined" && s != "null");
         *self.oauth_session_id.write().await = clean;
+        crate::api::ytmusic::unified_track_cache_clear();
         if self.oauth_token.read().await.is_none() && self.oauth_session_id.read().await.is_none() {
             *self.user_id.write().await = None;
         }
@@ -166,13 +162,21 @@ impl SoundCloudClient {
 
     /// Best-effort server-side session revocation (`POST /auth/logout` on `motly-auth-api`).
     pub async fn logout_remote_session(
-        http: Client,
+        _http: Client,
         session_id: String,
         pinned_host: Option<String>,
     ) {
+        let Ok(no_redir) = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .read_timeout(Duration::from_secs(6))
+            .build()
+        else {
+            return;
+        };
         for &host in resolve_session_hosts(pinned_host.as_deref()) {
             let url = format!("{host}/auth/logout");
-            match http
+            match no_redir
                 .post(&url)
                 .header("x-session-id", &session_id)
                 .timeout(Duration::from_secs(6))
@@ -296,6 +300,7 @@ impl SoundCloudClient {
         url: &str,
         cid: &str,
     ) -> Result<T, (Option<StatusCode>, String)> {
+        ensure_trusted_sc_api_v2_url(url).map_err(|e| (None, e))?;
         let full_url = append_client_id(url, cid);
         let mut req = self.http.request(method, &full_url);
         if let Some(tok) = self.oauth_token.read().await.as_deref() {
@@ -308,7 +313,10 @@ impl SoundCloudClient {
             .map_err(|e| (None, format!("Network error: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body_bytes = read_response_bytes_capped(resp, 4096)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&body_bytes);
             let detail = if body.trim().is_empty() {
                 format!("HTTP {status}")
             } else {
@@ -328,6 +336,7 @@ impl SoundCloudClient {
         url: &str,
         cid: &str,
     ) -> Result<(), (Option<StatusCode>, String)> {
+        ensure_trusted_sc_api_v2_url(url).map_err(|e| (None, e))?;
         let full_url = append_client_id(url, cid);
         let mut req = self.http.request(method, &full_url);
         if let Some(tok) = self.oauth_token.read().await.as_deref() {
@@ -360,7 +369,7 @@ impl SoundCloudClient {
         for &host in self.active_oauth_hosts().await {
             let url = format!("{host}{path}");
             let mut req = self
-                .http
+                .no_redirect_http
                 .request(method.clone(), &url)
                 .header("x-session-id", &sid)
                 .timeout(Duration::from_secs(12));
@@ -408,7 +417,7 @@ impl SoundCloudClient {
         for &host in self.active_oauth_hosts().await {
             let url = format!("{host}{path}");
             match self
-                .http
+                .no_redirect_http
                 .request(method.clone(), &url)
                 .header("x-session-id", &sid)
                 .timeout(Duration::from_secs(10))
@@ -439,6 +448,133 @@ pub(crate) fn append_client_id(url: &str, client_id: &str) -> String {
     }
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}client_id={client_id}")
+}
+
+/// Ensures an authenticated SoundCloud `api-v2` request only targets `https://api-v2.soundcloud.com`
+/// so a poisoned `next_href` or `transcoding.url` can never exfiltrate `oauth_token`.
+pub(crate) fn ensure_trusted_sc_api_v2_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid API URL: {e}"))?;
+    #[cfg(test)]
+    if parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+    {
+        return Ok(());
+    }
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Untrusted API URL scheme or userinfo".to_string());
+    }
+    if !parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("api-v2.soundcloud.com"))
+    {
+        return Err("Refusing to send SoundCloud credentials to non-api-v2 host".to_string());
+    }
+    Ok(())
+}
+
+/// Ensures an external media/HLS URL uses HTTPS and never targets loopback, RFC1918 LAN,
+/// link-local, or unspecified IP addresses (client-side SSRF & cleartext HTTP guard).
+pub(crate) fn ensure_safe_external_media_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid media URL: {e}"))?;
+    #[cfg(test)]
+    if parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+    {
+        return Ok(parsed);
+    }
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Media URL must use HTTPS without userinfo".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("Media URL missing host".to_string());
+    };
+    match host {
+        url::Host::Domain(d) => {
+            let low = d.trim_end_matches('.').to_ascii_lowercase();
+            if low.is_empty()
+                || low == "localhost"
+                || low.ends_with(".localhost")
+                || low.ends_with(".local")
+                || low.ends_with(".internal")
+            {
+                return Err("Disallowed local media domain".to_string());
+            }
+        }
+        url::Host::Ipv4(ip) => {
+            if ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.octets()[0] == 0
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+            {
+                return Err("Disallowed non-public IPv4 media host".to_string());
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            let seg0 = ip.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_ula
+                || is_link_local
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                })
+            {
+                return Err("Disallowed non-public IPv6 media host".to_string());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Pure-Rust RFC 3986 percent-encoder (`A-Z a-z 0-9 - _ . ~` unreserved; spaces -> `%20`).
+pub fn url_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + input.len() / 4);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Pure-Rust RFC 3986 percent-decoder validating UTF-8 output.
+pub fn url_decode(input: &str) -> Result<String, std::string::FromUtf8Error> {
+    #[inline]
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
 }
 
 /// Hard byte ceiling (`2.5 MB`) for YouTube / YT Music InnerTube JSON responses.
@@ -532,19 +668,50 @@ mod tests {
     }
 
     #[test]
-    fn resolve_session_hosts_pins_motly_strictly_and_preserves_legacy_fallback() {
+    fn resolve_session_hosts_pins_every_configured_gateway_strictly() {
         assert_eq!(
             resolve_session_hosts(Some("https://motlysuana.org")),
             &["https://motlysuana.org"]
         );
         assert_eq!(
             resolve_session_hosts(Some("https://api.scnative.space")),
-            &["https://api.scnative.space", "https://api.scdinternal.site"]
+            &["https://api.scnative.space"]
+        );
+        assert_eq!(
+            resolve_session_hosts(Some("https://api.scdinternal.site")),
+            &["https://api.scdinternal.site"]
         );
         assert_eq!(resolve_session_hosts(None), FALLBACK_OAUTH_API_HOSTS);
         assert_eq!(
             resolve_session_hosts(Some("https://untrusted.example.com")),
             FALLBACK_OAUTH_API_HOSTS
+        );
+    }
+
+    #[test]
+    fn url_encode_and_ssrf_guards_enforce_rfc3986_and_public_https() {
+        let vn = "Sơn Tùng M-TP | Lạc Trôi (100%)";
+        let enc = url_encode(vn);
+        assert_eq!(
+            enc,
+            "S%C6%A1n%20T%C3%B9ng%20M-TP%20%7C%20L%E1%BA%A1c%20Tr%C3%B4i%20%28100%25%29"
+        );
+        assert_eq!(url_decode(&enc).unwrap(), vn);
+
+        assert!(ensure_trusted_sc_api_v2_url("https://api-v2.soundcloud.com/tracks/1").is_ok());
+        assert!(ensure_trusted_sc_api_v2_url("https://evil-soundcloud.com/tracks/1").is_err());
+        assert!(ensure_trusted_sc_api_v2_url("http://api-v2.soundcloud.com/tracks/1").is_err());
+
+        assert!(
+            ensure_safe_external_media_url("https://cf-hls-media.sndcdn.com/media/1.m3u8").is_ok()
+        );
+        assert!(ensure_safe_external_media_url("https://192.168.1.1/a.mp3").is_err());
+        assert!(ensure_safe_external_media_url("https://10.0.0.5/a.mp3").is_err());
+        assert!(
+            ensure_safe_external_media_url("https://169.254.169.254/latest/meta-data").is_err()
+        );
+        assert!(
+            ensure_safe_external_media_url("http://cf-hls-media.sndcdn.com/media/1.m3u8").is_err()
         );
     }
 }
