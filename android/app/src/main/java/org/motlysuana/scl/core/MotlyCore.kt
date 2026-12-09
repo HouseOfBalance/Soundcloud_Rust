@@ -52,6 +52,9 @@ object MotlyCore {
         appContext = context.applicationContext
     }
 
+    internal fun openBufferedSource(trackId: Long, source: LiveMediaSource): Boolean =
+        initialized && source.open(trackId)
+
     @Synchronized
     private fun initialize() {
         if (initialized) return

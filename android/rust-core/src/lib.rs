@@ -20,6 +20,7 @@ pub mod models;
 pub mod config_shared;
 
 pub mod config;
+mod media_source;
 
 #[path = "../../../desktop/src/api/mod.rs"]
 pub mod api;

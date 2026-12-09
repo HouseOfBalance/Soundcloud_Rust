@@ -31,6 +31,10 @@ import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +53,8 @@ import org.motlysuana.scl.R
 import org.motlysuana.scl.core.ConfigModel
 import org.motlysuana.scl.core.ImageLoader
 import org.motlysuana.scl.core.MotlyCore
+import org.motlysuana.scl.core.LiveMediaSource
+import org.motlysuana.scl.core.PreparedTrack
 import org.motlysuana.scl.core.TrackModel
 import org.motlysuana.scl.ui.MainActivity
 import java.io.File
@@ -131,6 +137,9 @@ class MediaPlaybackService : Service() {
 
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private data class LivePlayer(val source: LiveMediaSource, val download: Deferred<PreparedTrack>)
+    private val livePlayers = java.util.concurrent.ConcurrentHashMap<MediaPlayer, LivePlayer>()
+    private var pendingSeek: Job? = null
 
     private val _state = MutableStateFlow(PlaybackSnapshot())
     val state: StateFlow<PlaybackSnapshot> = _state.asStateFlow()
@@ -622,6 +631,19 @@ class MediaPlaybackService : Service() {
         val dur = _state.value.durationMs
         val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
         if (mp != null) {
+            pendingSeek?.cancel()
+            val live = livePlayers[mp]
+            if (live != null && !live.download.isCompleted) {
+                // A time-to-byte estimate for VBR or HLS is unreliable. Finish the file
+                // asynchronously before out-of-prefix user seeks; never park the extractor.
+                pendingSeek = serviceScope.launch {
+                    try {
+                        live.download.await()
+                        if (primaryPlayer === mp) mp.seekTo(clamped.toInt())
+                    } catch (_: Exception) { /* cancelled by a track change */ }
+                }
+                return
+            }
             try {
                 mp.seekTo(clamped.toInt())
             } catch (_: Throwable) {
@@ -714,10 +736,7 @@ class MediaPlaybackService : Service() {
 
         loadJob = serviceScope.launch {
             try {
-                val prepared = MotlyCore.prepareTrack(track, config.preferHq)
-                if (gen != loadGeneration) return@launch
-
-                val mp = createConfiguredMediaPlayer(track, prepared)
+                val (mp, prepared) = preparePrimaryPlayer(track, startPositionMs == 0L)
                 if (gen != loadGeneration) {
                     mp.releaseSafe()
                     return@launch
@@ -779,14 +798,58 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private suspend fun createConfiguredMediaPlayer(track: TrackModel, prepared: org.motlysuana.scl.core.PreparedTrack): MediaPlayer {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun preparePrimaryPlayer(track: TrackModel, startAtZero: Boolean): Pair<MediaPlayer, PreparedTrack> {
+        if (track.catalogSource != null || !startAtZero) {
+            val full = MotlyCore.prepareTrack(track, config.preferHq)
+            return createConfiguredMediaPlayer(track, full) to full
+        }
+        val download = serviceScope.async { MotlyCore.prepareTrack(track, config.preferHq) }
+        val source = LiveMediaSource()
+        var transferred = false
+        try {
+            while (!download.isCompleted) {
+                // Cache hits return the descriptor immediately through onAwait.
+                val full = select<PreparedTrack?> {
+                    download.onAwait { it }
+                    onTimeout(24L) { null }
+                }
+                if (full != null) return createConfiguredMediaPlayer(track, full) to full
+                if (!MotlyCore.openBufferedSource(track.id, source)) continue
+                val prefix = PreparedTrack("", "STREAM", false, track.durationMs, false, 0L)
+                try {
+                    val mp = createConfiguredMediaPlayer(track, prefix, source)
+                    livePlayers[mp] = LivePlayer(source, download)
+                    transferred = true
+                    return mp to prefix
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Extractors which require the tail index still get a complete FD.
+                    source.close()
+                    break
+                }
+            }
+            val full = download.await()
+            return createConfiguredMediaPlayer(track, full) to full
+        } finally {
+            if (!transferred) {
+                source.close()
+                download.cancel()
+            }
+        }
+    }
+
+    private suspend fun createConfiguredMediaPlayer(track: TrackModel, prepared: PreparedTrack, source: LiveMediaSource? = null): MediaPlayer {
         var created: MediaPlayer? = null
         try {
             return withContext(Dispatchers.IO) {
                 val mp = MediaPlayer()
                 created = mp
                 mp.setAudioAttributes(audioAttributes)
-                if (track.catalogSource != null) {
+                if (source != null) {
+                    mp.setDataSource(source)
+                } else if (track.catalogSource != null) {
                     mp.setDataSource(prepared.localPath)
                 } else {
                     FileInputStream(File(prepared.localPath)).use { mp.setDataSource(it.fd) }
@@ -1532,6 +1595,10 @@ class MediaPlaybackService : Service() {
 
     private fun MediaPlayer?.releaseSafe() {
         if (this == null) return
+        livePlayers.remove(this)?.let {
+            it.download.cancel()
+            it.source.close()
+        }
         try {
             reset()
         } catch (_: Throwable) {

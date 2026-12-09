@@ -541,6 +541,40 @@ pub struct GrowingReader {
 }
 
 impl GrowingReader {
+    /// Opens the same validated, reset-protected prefix as the desktop decoder.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))] // Android JNI entry point
+    pub fn open_playable_prefix(live: Arc<LiveDownload>) -> Option<Self> {
+        let writer = live.sink_writer.lock().ok()?.as_ref()?.upgrade()?;
+        let mut state = writer.lock().ok()?;
+        if state.writer.is_none() || !live.is_running() || live.is_preview()
+            || state.total_flushed < PLAYBACK_START_FLUSH_THRESHOLD
+            || !is_valid_audio(&state.sniff, state.total_flushed)
+        {
+            return None;
+        }
+        let reader = Self::open(live).ok()?;
+        state.attached_reader = true;
+        Some(reader)
+    }
+
+    /// Offset-based native extractors can request the size before the HLS length is known.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn stream_size(&self) -> Option<u64> {
+        if self.live.is_running() {
+            Some(self.live.total()).filter(|n| *n > 0)
+        } else {
+            self.live.has_playable_data().then(|| self.live.written())
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn read_at(&mut self, position: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        if position != self.pos {
+            self.seek(SeekFrom::Start(position))?;
+        }
+        self.read(bytes)
+    }
+
     pub fn open(live: Arc<LiveDownload>) -> io::Result<Self> {
         let file = File::open(&live.part_path)?;
         Ok(Self {
@@ -631,7 +665,7 @@ impl Read for GrowingReader {
         if have <= self.pos {
             return Ok(0);
         }
-        let max_read = buf.len().min((have - self.pos) as usize);
+        let max_read = (have - self.pos).min(buf.len() as u64) as usize;
         if self.cursor_pos != self.pos {
             self.file.seek(SeekFrom::Start(self.pos))?;
             self.cursor_pos = self.pos;
@@ -1387,6 +1421,31 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn extractor_reads_valid_prefix_and_seeks_after_atomic_rename() {
+        let dir = temp_dir("extractor");
+        let path = dir.join("track.part");
+        let guard = register_live(799_995, path.clone());
+        let sink = DiskStreamSink::create(path, guard.live.clone()).unwrap();
+        let mut content = vec![1; PLAYBACK_START_FLUSH_THRESHOLD as usize];
+        content[..3].copy_from_slice(b"ID3");
+        assert!(GrowingReader::open_playable_prefix(guard.live.clone()).is_none());
+        sink.on_chunk(&content).unwrap();
+        let mut reader = GrowingReader::open_playable_prefix(guard.live.clone()).unwrap();
+        assert_eq!(reader.stream_size(), None);
+        let mut bytes = [0; 3];
+        assert_eq!(reader.read_at(14, &mut bytes).unwrap(), 3);
+        assert_eq!(reader.read_at(0, &mut bytes).unwrap(), 3);
+        assert_eq!(&bytes, b"ID3");
+        assert!(sink.on_reset().is_err());
+        sink.finalize_to(&dir.join("track.audio")).unwrap();
+        guard.complete();
+        assert_eq!(reader.stream_size(), Some(content.len() as u64));
+        assert_eq!(reader.read_at(content.len() as u64, &mut bytes).unwrap(), 0);
+        drop((reader, sink));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
